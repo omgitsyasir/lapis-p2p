@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,8 @@ type daemon struct {
 	n   *Node
 	c   *control.Client
 	sub *events.Subscription
+	// stop shuts the daemon down (also run by the test's cleanup).
+	stop func()
 }
 
 func startDaemon(t *testing.T, name string, lan bool, groupPort int) *daemon {
@@ -111,7 +114,8 @@ func startDaemonWith(t *testing.T, name string, o daemonOpts) *daemon {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { d.c.Close(); cancel(); <-done })
+	d.stop = sync.OnceFunc(func() { d.c.Close(); cancel(); <-done })
+	t.Cleanup(d.stop)
 	return d
 }
 

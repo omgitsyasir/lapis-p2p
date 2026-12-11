@@ -54,10 +54,21 @@ type pullMsg struct {
 //	                  uint32 index, uint32 size, data
 //	               then uint32 endOfChunks, or uint32 chunkError +
 //	               uint32 length + message (the source changed).
+//	op "probe":    nothing more (seed requests only, see below)
+//
+// Seed requests (multi-source transfers) name no transfer ID. Instead they
+// carry "share" (a "<share>[/<path>]" reference on the source) and
+// "manifest" (the BLAKE3 hash of the manifest the receiver is assembling).
+// The source applies the same share permissions as a pull, builds (or
+// reuses) the manifest of the shared path and serves "probe" and "chunks"
+// only when its hash is the requested one; a probe's response carries the
+// source's own manifest hash. Peers without seed support answer
+// "unknown transfer".
 const (
 	bulkVersion = 1
 	opManifest  = "manifest"
 	opChunks    = "chunks"
+	opProbe     = "probe"
 
 	endOfChunks = 0xffffffff
 	chunkError  = 0xfffffffe
@@ -70,10 +81,14 @@ type bulkRequest struct {
 	ID   string `json:"id"`
 	File int    `json:"file,omitempty"`
 	Want Bitmap `json:"want,omitempty"` // chunks the receiver still needs
+
+	Share    string `json:"share,omitempty"`    // seed requests: share reference on the source
+	Manifest *Hash  `json:"manifest,omitempty"` // seed requests: wanted manifest hash
 }
 
 type bulkResponse struct {
-	Error string `json:"error,omitempty"`
+	Error    string `json:"error,omitempty"`
+	Manifest *Hash  `json:"manifest,omitempty"` // seed probes: the source's manifest hash
 }
 
 func writeJSON(w io.Writer, v any) error {

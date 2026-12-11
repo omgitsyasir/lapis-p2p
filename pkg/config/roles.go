@@ -77,7 +77,7 @@ type DiscoveryServerConfig struct {
 type RelayServerConfig struct {
 	Enabled            bool  `json:"enabled" desc:"Carry end-to-end encrypted circuits between peers that both have canRelay (blind: only TLS ciphertext passes through)."`
 	MaxCircuitsPerPeer int   `json:"maxCircuitsPerPeer" desc:"Circuits a peer may take part in at once, as either end (1-1024, default 8)."`
-	MaxBytesPerSec     int64 `json:"maxBytesPerSec,omitempty" desc:"Rate cap per circuit and direction in bytes/s; 0 = unlimited."`
+	MaxBytesPerSec     int64 `json:"maxBytesPerSec,omitempty" desc:"Rate cap in bytes/s per requesting peer and direction, shared by all of that peer's circuits; 0 = unlimited."`
 }
 
 // ExitNodeConfig lets peers use this device as a proxy exit (proxy build tag).

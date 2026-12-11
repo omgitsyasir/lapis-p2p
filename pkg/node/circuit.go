@@ -55,13 +55,74 @@ type circuit struct {
 	a, b     transport.Stream
 	bytes    atomic.Int64
 	once     sync.Once
+	done     chan struct{} // closed by close
 }
 
 func (c *circuit) close() {
 	c.once.Do(func() {
+		close(c.done)
 		c.a.Close()
 		c.b.Close()
 	})
+}
+
+// rateLimiter paces the bytes of several streams to one shared rate: the
+// relay server's maxBytesPerSec is an aggregate per requesting peer and
+// direction, over all of that peer's circuits.
+type rateLimiter struct {
+	mu   sync.Mutex
+	next time.Time // when the bytes accounted so far have been paid for
+	refs int       // circuits using it (guarded by host.mu)
+}
+
+// wait accounts for n bytes at bps bytes/s and sleeps until the shared rate
+// allows them, or done closes. Idle time earns no burst credit.
+func (l *rateLimiter) wait(n int, bps int64, done <-chan struct{}) {
+	if l == nil || bps <= 0 || n <= 0 {
+		return
+	}
+	l.mu.Lock()
+	now := time.Now()
+	if l.next.Before(now) {
+		l.next = now
+	}
+	l.next = l.next.Add(time.Duration(float64(n) / float64(bps) * float64(time.Second)))
+	until := l.next
+	l.mu.Unlock()
+	d := time.Until(until)
+	if d <= 0 {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-done:
+	}
+}
+
+// relayLimiters returns the shared limiters of a requesting peer (bytes it
+// sends, bytes sent to it) and a release func. Callers hold h.mu.
+func (h *host) relayLimiters(from identity.DeviceID) (up, down *rateLimiter, release func()) {
+	get := func(m map[identity.DeviceID]*rateLimiter) *rateLimiter {
+		l := m[from]
+		if l == nil {
+			l = &rateLimiter{}
+			m[from] = l
+		}
+		l.refs++
+		return l
+	}
+	up, down = get(h.relayUp), get(h.relayDown)
+	return up, down, func() {
+		for _, m := range []map[identity.DeviceID]*rateLimiter{h.relayUp, h.relayDown} {
+			if l := m[from]; l != nil {
+				if l.refs--; l.refs <= 0 {
+					delete(m, from)
+				}
+			}
+		}
+	}
 }
 
 // dialCircuit is the requester side, used by the node's dialer for
@@ -192,11 +253,13 @@ func (h *host) relayCircuit(ctx context.Context, ac *transport.Conn, ast transpo
 	}
 	h.perPeer[from]++
 	h.perPeer[target]++
+	up, down, releaseLimits := h.relayLimiters(from)
 	h.mu.Unlock()
 	release := func() {
 		h.mu.Lock()
 		h.perPeer[from]--
 		h.perPeer[target]--
+		releaseLimits()
 		h.mu.Unlock()
 	}
 
@@ -228,7 +291,7 @@ func (h *host) relayCircuit(ctx context.Context, ac *transport.Conn, ast transpo
 	ast.SetDeadline(time.Time{})
 	bst.SetDeadline(time.Time{})
 
-	cc := &circuit{from: from, to: target, a: ast, b: bst}
+	cc := &circuit{from: from, to: target, a: ast, b: bst, done: make(chan struct{})}
 	h.mu.Lock()
 	h.circuits[cc] = struct{}{}
 	h.mu.Unlock()
@@ -236,7 +299,8 @@ func (h *host) relayCircuit(ctx context.Context, ac *transport.Conn, ast transpo
 	h.n.logger.Info("relay circuit opened", "from", from, "to", target)
 
 	stop := context.AfterFunc(ctx, cc.close)
-	splice(ast, bst, cfg.RelayServer.MaxBytesPerSec, &cc.bytes)
+	bps := func() int64 { return h.n.snap.Load().RelayServer.MaxBytesPerSec } // applies live
+	splice(ast, bst, &cc.bytes, cc.done, limited{down, bps}, limited{up, bps})
 	stop()
 	cc.close()
 	h.mu.Lock()
@@ -268,42 +332,45 @@ func (h *host) CircuitCount() int {
 	return len(h.circuits)
 }
 
+// limited is a direction's shared limiter and its current rate.
+type limited struct {
+	l   *rateLimiter
+	bps func() int64
+}
+
 // splice copies both ways (half-closing like TCP) until both directions
-// end, optionally capped at bps bytes per second per direction.
-func splice(a, b transport.Stream, bps int64, n *atomic.Int64) {
+// end; toA paces the b→a direction and toB the a→b one.
+func splice(a, b transport.Stream, n *atomic.Int64, done <-chan struct{}, toA, toB limited) {
 	var wg sync.WaitGroup
-	cp := func(dst, src transport.Stream) {
-		copyLimited(dst, src, bps, n)
+	cp := func(dst, src transport.Stream, lim limited) {
+		copyLimited(dst, src, n, done, lim)
 		if dst.CloseWrite() != nil {
 			dst.Close()
 		}
 	}
-	wg.Go(func() { cp(a, b) })
-	wg.Go(func() { cp(b, a) })
+	wg.Go(func() { cp(a, b, toA) })
+	wg.Go(func() { cp(b, a, toB) })
 	wg.Wait()
 }
 
-func copyLimited(dst io.Writer, src io.Reader, bps int64, n *atomic.Int64) {
+func copyLimited(dst io.Writer, src io.Reader, n *atomic.Int64, done <-chan struct{}, lim limited) {
 	buf := make([]byte, 32<<10)
-	if bps > 0 && int64(len(buf)) > bps {
-		buf = buf[:max(bps, 1)]
-	}
-	start := time.Now()
-	var total int64
 	for {
-		k, err := src.Read(buf)
+		bps := int64(0)
+		if lim.bps != nil {
+			bps = lim.bps()
+		}
+		k := len(buf)
+		if bps > 0 && int64(k) > bps {
+			k = int(max(bps, 1)) // pace in pieces of at most a second
+		}
+		k, err := src.Read(buf[:k])
 		if k > 0 {
 			if _, werr := dst.Write(buf[:k]); werr != nil {
 				return
 			}
-			total += int64(k)
 			n.Add(int64(k))
-			if bps > 0 {
-				// Sleep until the average rate since start is back under bps.
-				if ahead := time.Duration(float64(total)/float64(bps)*float64(time.Second)) - time.Since(start); ahead > 0 {
-					time.Sleep(ahead)
-				}
-			}
+			lim.l.wait(k, bps, done)
 		}
 		if err != nil {
 			return

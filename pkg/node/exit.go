@@ -94,6 +94,32 @@ func (n *Node) dialExit(ctx context.Context, host string, port uint16) (net.Conn
 	return proxy.ExitHandshake(st, host, port, "exit://"+exit.String()+"/"+net.JoinHostPort(host, strconv.Itoa(int(port))))
 }
 
+// OpenExitUDP opens a UDP association through the selected exit peer.
+func (b *proxyBackend) OpenExitUDP(ctx context.Context) (*proxy.ExitUDPConn, error) {
+	return b.n.OpenExitUDP(ctx)
+}
+
+// OpenExitUDP opens a UDP association through the selected exit peer:
+// datagrams addressed per packet (names are resolved by the exit node),
+// subject to the exit node's rules. For embedders and the proxy's SOCKS5
+// UDP ASSOCIATE.
+func (n *Node) OpenExitUDP(ctx context.Context) (*proxy.ExitUDPConn, error) {
+	exit := n.snap.Load().Proxy.Exit
+	nw := n.network()
+	if exit.IsEmpty() || nw == nil {
+		return nil, proxy.ErrNoExit
+	}
+	c, err := nw.peers.WaitConn(ctx, exit)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", proxy.ErrExitUnreachable, err)
+	}
+	st, err := c.OpenStream(ctx, transport.ClassExit)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", proxy.ErrExitUnreachable, err)
+	}
+	return proxy.ExitUDPHandshake(st)
+}
+
 // DialExit connects to host:port (a name or IP literal; names are resolved
 // by the exit node) through the selected exit peer, for embedders that do
 // not go through the loopback proxy.

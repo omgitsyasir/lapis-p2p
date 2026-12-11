@@ -253,7 +253,9 @@ func (r *Router) Attach(ctx context.Context, id identity.DeviceID, link PacketLi
 			return
 		}
 		src, _, ok := endpoints(p)
-		if !ok {
+		if !ok || src.Is4In6() {
+			// IPv4-mapped addresses never appear in IPv6 headers (RFC 4291
+			// 2.5.5.2); PeerFor would otherwise judge them as IPv4.
 			r.Dropped.Add(1)
 			continue
 		}

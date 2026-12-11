@@ -46,6 +46,7 @@ type Peers interface {
 	Conn(id identity.DeviceID) *transport.Conn
 	WaitConn(ctx context.Context, id identity.DeviceID) (*transport.Conn, error)
 	IsTrusted(id identity.DeviceID) bool
+	Conns() []*transport.Conn
 	HandleControl(typ string, h peers.ControlHandler)
 }
 
@@ -72,6 +73,9 @@ type Options struct {
 	// ProgressInterval is the minimum time between transfer.progress events
 	// of one transfer (default 500ms).
 	ProgressInterval time.Duration
+	// StallTimeout drops a source that sends nothing for this long while
+	// other sources could take over (default 30s).
+	StallTimeout time.Duration
 }
 
 // Transfer states.
@@ -110,6 +114,8 @@ type Status struct {
 	Directory     string    `json:"directory,omitempty" desc:"Destination directory (incoming)."`
 	Source        string    `json:"source,omitempty" desc:"Sent path (outgoing)."`
 	Share         string    `json:"share,omitempty" desc:"Share the transfer was pulled from."`
+	Sources       []Source  `json:"sources,omitempty" desc:"Additional peers chunks are fetched from (incoming)."`
+	AutoSources   bool      `json:"autoSources,omitempty" desc:"Connected peers are probed for the same content and used as sources (incoming pulls)."`
 	Error         string    `json:"error,omitempty"`
 	CreatedAt     time.Time `json:"createdAt"`
 	UpdatedAt     time.Time `json:"updatedAt"`
@@ -119,8 +125,10 @@ type Status struct {
 type record struct {
 	Status
 	ManifestHash Hash           `json:"manifestHash"`
-	Base         string         `json:"base,omitempty"`   // out: directory manifest paths are relative to
-	Pulled       bool           `json:"pulled,omitempty"` // in: requested by us, accepted automatically
+	Base         string         `json:"base,omitempty"`     // out: directory manifest paths are relative to
+	Pulled       bool           `json:"pulled,omitempty"`   // in: requested by us, accepted automatically
+	Ref          string         `json:"ref,omitempty"`      // in: "<share>[/<path>]" of a pull, the default for sources
+	Notified     bool           `json:"notified,omitempty"` // in: transfer.done sent to the peer
 	FilesDone    Bitmap         `json:"filesDone,omitempty"`
 	Chunks       map[int]Bitmap `json:"chunks,omitempty"` // in: verified chunks of unfinished files
 }
@@ -161,6 +169,9 @@ type Manager struct {
 	manifests map[string]*Manifest // loaded manifests by transfer ID
 	raw       map[string][]byte    // outgoing manifest bytes
 	lastProg  map[string]time.Time
+
+	seedMu sync.Mutex
+	seeds  map[string]*seedEntry // manifests of shared paths served as a source
 }
 
 type worker struct {
@@ -200,6 +211,7 @@ func New(opts Options) (*Manager, error) {
 	m := &Manager{
 		opts: opts, recs: map[string]*record{}, workers: map[string]*worker{},
 		manifests: map[string]*Manifest{}, raw: map[string][]byte{}, lastProg: map[string]time.Time{},
+		seeds: map[string]*seedEntry{},
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.load()
@@ -297,7 +309,7 @@ func (m *Manager) List() []Status {
 	defer m.mu.Unlock()
 	out := make([]Status, 0, len(m.recs))
 	for _, r := range m.recs {
-		out = append(out, r.Status)
+		out = append(out, r.status())
 	}
 	slices.SortFunc(out, func(a, b Status) int {
 		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
@@ -313,10 +325,18 @@ func (m *Manager) Get(id string) (Status, bool) {
 	if !ok {
 		return Status{}, false
 	}
-	return r.Status, true
+	return r.status(), true
 }
 
 // ---- events ----
+
+// status returns a snapshot of r's status that shares no memory with r.
+// Callers hold m.mu.
+func (r *record) status() Status {
+	s := r.Status
+	s.Sources = slices.Clone(s.Sources)
+	return s
+}
 
 func (r *record) data() events.TransferData {
 	return events.TransferData{
@@ -427,7 +447,7 @@ func (m *Manager) newOutgoing(id string, peer identity.DeviceID, man *Manifest, 
 	m.recs[id] = r
 	m.manifests[id], m.raw[id] = man, raw
 	m.persist(r)
-	return r.Status, r.offer(), nil
+	return r.status(), r.offer(), nil
 }
 
 // offer builds the offer message. Callers hold m.mu.
@@ -463,24 +483,24 @@ func (m *Manager) accept(id, dir string, explicit bool) (Status, error) {
 		return Status{}, ErrNotFound
 	case r.State != StatePending:
 		m.mu.Unlock()
-		return r.Status, fmt.Errorf("%w (%s)", ErrState, r.State)
+		return r.status(), fmt.Errorf("%w (%s)", ErrState, r.State)
 	}
 	if dir != "" || r.Directory == "" {
 		d := cmp.Or(dir, m.opts.Directory())
 		abs, err := filepath.Abs(d)
 		if err != nil {
 			m.mu.Unlock()
-			return r.Status, err
+			return r.status(), err
 		}
 		r.Directory = abs
 	}
 	if err := os.MkdirAll(r.Directory, 0o755); err != nil {
 		m.mu.Unlock()
-		return r.Status, err
+		return r.status(), err
 	}
 	r.State = StateActive
 	m.persist(r)
-	st := r.Status
+	st := r.status()
 	m.opts.Bus.Publish(events.TransferAccepted, r.data())
 	m.mu.Unlock()
 	m.send(st.Peer, msgAccept, idMsg{ID: id})
@@ -499,10 +519,10 @@ func (m *Manager) Reject(id string) (Status, error) {
 	}
 	if r.State != StatePending {
 		m.mu.Unlock()
-		return r.Status, fmt.Errorf("%w (%s)", ErrState, r.State)
+		return r.status(), fmt.Errorf("%w (%s)", ErrState, r.State)
 	}
 	m.finish(r, StateRejected, "rejected by this device")
-	st := r.Status
+	st := r.status()
 	m.mu.Unlock()
 	m.send(st.Peer, msgReject, idMsg{ID: id, Reason: "rejected"})
 	return st, nil
@@ -519,11 +539,11 @@ func (m *Manager) Cancel(id string) (Status, error) {
 	}
 	if final(r.State) {
 		m.mu.Unlock()
-		return r.Status, fmt.Errorf("%w (%s)", ErrState, r.State)
+		return r.status(), fmt.Errorf("%w (%s)", ErrState, r.State)
 	}
 	man := m.cachedManifest(id)
 	m.finish(r, StateCancelled, "cancelled by this device")
-	st, filesDone, dir := r.Status, r.FilesDone, r.Directory
+	st, filesDone, dir := r.status(), r.FilesDone, r.Directory
 	m.mu.Unlock()
 	m.send(st.Peer, msgCancel, idMsg{ID: id, Reason: "cancelled"})
 	if st.Direction == "in" {
@@ -549,12 +569,24 @@ func removeStaging(man *Manifest, dir string, done Bitmap) {
 // automatically into dir (default: the configured directory) when the
 // peer's offer arrives.
 func (m *Manager) Pull(peer identity.DeviceID, ref, dir string) (Status, error) {
+	return m.PullFrom(peer, ref, dir, nil, false)
+}
+
+// PullFrom is Pull with additional sources: peers holding the same content
+// (the same manifest hash) in a share this device may pull from. Each
+// source's Share defaults to ref. With auto, every connected trusted peer
+// is probed for ref and used if it holds the same content.
+func (m *Manager) PullFrom(peer identity.DeviceID, ref, dir string, sources []Source, auto bool) (Status, error) {
 	if !m.opts.Peers.IsTrusted(peer) {
 		return Status{}, ErrUnknownPeer
 	}
-	share, sub, _ := strings.Cut(ref, "/")
-	if !config.ValidName(share) || (sub != "" && !ValidPath(sub)) {
+	share, _, _ := strings.Cut(ref, "/")
+	if !ValidShareRef(ref) {
 		return Status{}, fmt.Errorf("transfer: invalid share reference %q", ref)
+	}
+	srcs, err := m.checkSources(peer.String(), sources)
+	if err != nil {
+		return Status{}, err
 	}
 	d, err := filepath.Abs(cmp.Or(dir, m.opts.Directory()))
 	if err != nil {
@@ -562,8 +594,11 @@ func (m *Manager) Pull(peer identity.DeviceID, ref, dir string) (Status, error) 
 	}
 	now := time.Now().UTC()
 	r := &record{
-		Status: Status{ID: newID(), Direction: "in", Peer: peer.String(), Name: ref, State: StateRequested, Directory: d, Share: share, CreatedAt: now},
-		Pulled: true,
+		Status: Status{
+			ID: newID(), Direction: "in", Peer: peer.String(), Name: ref, State: StateRequested, Directory: d, Share: share,
+			Sources: srcs, AutoSources: auto, CreatedAt: now,
+		},
+		Pulled: true, Ref: ref,
 	}
 	m.mu.Lock()
 	if m.stopped {
@@ -572,7 +607,7 @@ func (m *Manager) Pull(peer identity.DeviceID, ref, dir string) (Status, error) 
 	}
 	m.recs[r.ID] = r
 	m.persist(r)
-	st, msg := r.Status, r.pull()
+	st, msg := r.status(), r.pull()
 	m.mu.Unlock()
 	m.deliverPull(peer, msg)
 	return st, nil
@@ -617,13 +652,15 @@ func (m *Manager) OnConnected(c *transport.Conn) {
 	})
 	var offers []offerMsg
 	var pulls []pullMsg
-	var resume []string
+	var resume, done []string
 	m.mu.Lock()
 	for _, r := range m.recs {
 		if r.Peer != peer {
 			continue
 		}
 		switch {
+		case r.Direction == "in" && r.State == StateCompleted && !r.Notified:
+			done = append(done, r.ID)
 		case r.Direction == "out" && r.State == StateOffered:
 			offers = append(offers, r.offer())
 		case r.Direction == "in" && r.State == StateRequested:
@@ -642,6 +679,31 @@ func (m *Manager) OnConnected(c *transport.Conn) {
 	for _, id := range resume {
 		m.startWorker(id)
 	}
+	for _, id := range done {
+		m.notifyDone(c.RemoteID(), id)
+	}
+}
+
+// notifyDone tells the sender an incoming transfer is complete, over its
+// current connection, and remembers that it did. A transfer finished with
+// the help of other sources while its own peer was away is reported when
+// the peer is back.
+func (m *Manager) notifyDone(peer identity.DeviceID, id string) {
+	c := m.opts.Peers.Conn(peer)
+	if c == nil {
+		return
+	}
+	m.goTracked(func() {
+		if c.Control().SendData(msgDone, 0, idMsg{ID: id}) != nil {
+			return
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if r := m.recs[id]; r != nil && !r.Notified {
+			r.Notified = true
+			m.persist(r)
+		}
+	})
 }
 
 // ---- control handlers (run on the peer's control loop: never block) ----

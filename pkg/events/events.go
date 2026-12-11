@@ -69,12 +69,14 @@ const (
 	TransferProgress  Type = "transfer.progress"
 	TransferCompleted Type = "transfer.completed"
 	TransferFailed    Type = "transfer.failed"
+	TransferSource    Type = "transfer.source"
 
-	PeerIntroduced Type = "peer.introduced"
-	HostDenied     Type = "host.denied"
-	AdminRequest   Type = "admin.request"
-	CircuitOpened  Type = "circuit.opened"
-	CircuitClosed  Type = "circuit.closed"
+	PeerIntroduced   Type = "peer.introduced"
+	PeerUnintroduced Type = "peer.unintroduced"
+	HostDenied       Type = "host.denied"
+	AdminRequest     Type = "admin.request"
+	CircuitOpened    Type = "circuit.opened"
+	CircuitClosed    Type = "circuit.closed"
 )
 
 // DaemonStartedData is the payload of DaemonStarted.
@@ -177,7 +179,9 @@ var descriptors = []Descriptor{
 	{TransferProgress, "Transfer progress (at most every 500ms per transfer).", TransferData{}},
 	{TransferCompleted, "Every file of a transfer is verified and in place.", TransferData{}},
 	{TransferFailed, "A transfer ended without completing: failed, cancelled or rejected (by either side).", TransferFailedData{}},
+	{TransferSource, "An additional source of an incoming transfer changed state (added, unavailable, refused, mismatch, failed).", TransferSourceData{}},
 	{PeerIntroduced, "An introducer added a peer from its own peer list (always as restricted).", PeerIntroducedData{}},
+	{PeerUnintroduced, "An introducer no longer lists a peer it added, and the peer (never pinned here) was removed.", PeerIntroducedData{}},
 	{HostDenied, "A peer asked for a host module (discovery, relay, exit, admin) it may not use, or a limit refused it.", HostDeniedData{}},
 	{AdminRequest, "An admin peer called a control method remotely (audit trail).", AdminRequestData{}},
 	{CircuitOpened, "This device's relay server joined two peers with a circuit.", CircuitData{}},
@@ -343,7 +347,16 @@ type TransferFailedData struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
-// PeerIntroducedData is the payload of PeerIntroduced.
+// TransferSourceData is the payload of TransferSource.
+type TransferSourceData struct {
+	ID       string `json:"id" desc:"Incoming transfer."`
+	DeviceID string `json:"deviceId" desc:"The source peer."`
+	Share    string `json:"share,omitempty" desc:"Share reference used on the source."`
+	State    string `json:"state" enum:"active,unavailable,mismatch,refused,failed"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// PeerIntroducedData is the payload of PeerIntroduced and PeerUnintroduced.
 type PeerIntroducedData struct {
 	DeviceID   string `json:"deviceId"`
 	Name       string `json:"name,omitempty"`

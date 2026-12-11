@@ -53,6 +53,10 @@ func (m *Manager) serveBulk(c *transport.Conn, st transport.Stream) {
 		return
 	}
 	st.SetReadDeadline(time.Time{})
+	if req.ID == "" && req.Share != "" {
+		m.serveSeed(c, st, req)
+		return
+	}
 
 	m.mu.Lock()
 	r := m.peerRecord(c, req.ID)
@@ -98,7 +102,7 @@ func (m *Manager) serveBulk(c *transport.Conn, st transport.Stream) {
 
 // sendChunks streams the wanted chunks of one file, checking each against
 // the manifest so a file changed since the offer is never sent as if it
-// were the offered one.
+// were the offered one. r is nil when serving as an additional source.
 func (m *Manager) sendChunks(st transport.Stream, r *record, fe *FileEntry, src string, want Bitmap) {
 	fail := func(msg string) {
 		b := binary.BigEndian.AppendUint32(nil, chunkError)
@@ -127,13 +131,17 @@ func (m *Manager) sendChunks(st transport.Stream, r *record, fe *FileEntry, src 
 		if _, err := st.Write(buf[:8+ch.Size]); err != nil {
 			return
 		}
-		m.mu.Lock()
-		r.BytesDone += int64(ch.Size)
-		m.progress(r, false)
-		m.mu.Unlock()
+		if r != nil {
+			m.mu.Lock()
+			r.BytesDone += int64(ch.Size)
+			m.progress(r, false)
+			m.mu.Unlock()
+		}
 	}
 	st.Write(binary.BigEndian.AppendUint32(nil, endOfChunks))
-	m.mu.Lock()
-	m.persist(r)
-	m.mu.Unlock()
+	if r != nil {
+		m.mu.Lock()
+		m.persist(r)
+		m.mu.Unlock()
+	}
 }

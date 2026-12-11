@@ -425,7 +425,11 @@ func (m *Manager) runUDPSession(f *forward, pc *net.UDPConn, src netip.AddrPort,
 	idle := newIdleTimer(m.opts.UDPIdle, func() { st.Close() })
 	defer idle.stop()
 	sctx, scancel := context.WithCancel(f.ctx)
-	defer scancel()
+	var fwg sync.WaitGroup // the flow reader; cancelled, then joined
+	defer func() {
+		scancel()
+		fwg.Wait()
+	}()
 	stop := context.AfterFunc(sctx, func() { st.Close() })
 	defer stop()
 	done := make(chan struct{})
@@ -442,7 +446,7 @@ func (m *Manager) runUDPSession(f *forward, pc *net.UDPConn, src netip.AddrPort,
 		}
 	}()
 	if flow != nil {
-		go func() {
+		fwg.Go(func() {
 			for {
 				p, err := flow.Receive(sctx)
 				if err != nil {
@@ -451,7 +455,7 @@ func (m *Manager) runUDPSession(f *forward, pc *net.UDPConn, src netip.AddrPort,
 				idle.touch()
 				pc.WriteToUDPAddrPort(p, src)
 			}
-		}()
+		})
 	}
 	for {
 		select {

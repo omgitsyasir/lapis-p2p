@@ -107,15 +107,19 @@ func (m *Manifest) Validate() error {
 	if len(m.Files) > maxFiles || len(m.Dirs) > maxFiles {
 		return errors.New("transfer: too many entries")
 	}
+	// Everything lives under the transfer's own name (the sent file, or the
+	// sent directory's tree), so an offer can never write beside it in the
+	// destination directory.
+	inside := func(p string) bool { return p == m.Name || strings.HasPrefix(p, m.Name+"/") }
 	seen := map[string]bool{}
 	for _, d := range m.Dirs {
-		if !ValidPath(d) {
+		if !ValidPath(d) || !inside(d) {
 			return fmt.Errorf("transfer: invalid directory %q", d)
 		}
 		seen[strings.ToLower(d)] = true
 	}
 	for _, f := range m.Files {
-		if !ValidPath(f.Path) {
+		if !ValidPath(f.Path) || !inside(f.Path) {
 			return fmt.Errorf("transfer: invalid path %q", f.Path)
 		}
 		key := strings.ToLower(f.Path) // case-insensitive file systems
@@ -177,7 +181,7 @@ func Build(root string) (*Manifest, string, error) {
 		if err != nil {
 			return err
 		}
-		fe.Path, fe.ModTime, fe.Exec = rel, fi.ModTime().UTC(), fi.Mode()&0o111 != 0
+		fe.Path, fe.ModTime, fe.Exec = rel, modTime(fi.ModTime()), fi.Mode()&0o111 != 0
 		m.Files = append(m.Files, fe)
 		return nil
 	}
@@ -222,6 +226,13 @@ func Build(root string) (*Manifest, string, error) {
 	}
 	return m, base, nil
 }
+
+// modTime is a file time as manifests record it: UTC, truncated to whole
+// microseconds. Every supported file system stores that exactly (NTFS keeps
+// 100ns units, ext4 and btrfs nanoseconds), so a received copy, whose times
+// are set from the manifest, builds the identical manifest on any platform
+// and can serve as a source of a multi-source transfer.
+func modTime(t time.Time) time.Time { return t.UTC().Truncate(time.Microsecond) }
 
 // chunkFile chunks and hashes one file.
 func chunkFile(p string) (FileEntry, error) {

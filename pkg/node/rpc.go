@@ -184,21 +184,13 @@ func newMux(n *Node) *control.Mux {
 			if p.Path == "" || len(p.Value) == 0 {
 				return OK{}, control.Errorf(control.CodeInvalidParams, "path and value are required")
 			}
-			c, err := n.Config().Set(p.Path, p.Value)
-			if err != nil {
-				return OK{}, invalid(err)
-			}
-			return OK{true}, n.setConfig(ctx, c, "rpc")
+			return OK{true}, n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.Set(p.Path, p.Value) })
 		}),
 		control.Typed("v1.config.unset", "Remove a map key or array element.", func(ctx context.Context, p ConfigPathParams) (OK, error) {
 			if p.Path == "" {
 				return OK{}, control.Errorf(control.CodeInvalidParams, "path is required")
 			}
-			c, err := n.Config().Unset(p.Path)
-			if err != nil {
-				return OK{}, invalid(err)
-			}
-			return OK{true}, n.setConfig(ctx, c, "rpc")
+			return OK{true}, n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.Unset(p.Path) })
 		}),
 		control.Typed("v1.config.replace", "Replace the whole config; it is validated and saved atomically.", func(ctx context.Context, p ConfigReplaceParams) (OK, error) {
 			if p.Config == nil {
@@ -220,21 +212,13 @@ func newMux(n *Node) *control.Mux {
 				return peers.Status{}, control.Errorf(control.CodeInvalidParams, "cannot add this device as its own peer")
 			}
 			pc := config.PeerConfig{DeviceID: p.DeviceID, Name: p.Name, Addresses: p.Addresses, AutoAccept: p.AutoAccept}
-			c, err := n.Config().AddPeer(pc)
-			if err != nil {
-				return peers.Status{}, invalid(err)
-			}
-			if err := n.setConfig(ctx, c, "rpc"); err != nil {
+			if err := n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.AddPeer(pc) }); err != nil {
 				return peers.Status{}, err
 			}
 			return n.peerStatus(p.DeviceID), nil
 		}),
 		control.Typed("v1.peers.remove", "Stop trusting a peer and drop its connection.", func(ctx context.Context, p PeerParams) (OK, error) {
-			c, err := n.Config().RemovePeer(p.DeviceID)
-			if err != nil {
-				return OK{}, invalid(err)
-			}
-			return OK{true}, n.setConfig(ctx, c, "rpc")
+			return OK{true}, n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.RemovePeer(p.DeviceID) })
 		}),
 		control.Typed("v1.peers.ping", "Measure round-trip time to a connected peer over its control stream.", func(ctx context.Context, p PeerParams) (PingResult, error) {
 			m := n.Peers()

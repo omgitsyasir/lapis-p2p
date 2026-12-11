@@ -29,6 +29,7 @@ pkg=github.com/omgitsyasir/lapis-p2p/pkg/version
 ldflags="-s -w -X ${pkg}.Version=${VERSION} -X ${pkg}.Commit=${COMMIT} -X ${pkg}.BuildDate=${BUILD_DATE}"
 
 mkdir -p "$OUT"
+built=()
 for tier in "${tiers[@]}"; do
   [[ -n ${TIER_NAME[$tier]+x} ]] || { echo "unknown tier: $tier" >&2; exit 2; }
   for target in $TARGETS; do
@@ -38,8 +39,12 @@ for tier in "${tiers[@]}"; do
     echo "building $out (tags: ${TIER_TAGS[$tier]:-none})"
     CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
       -tags "${TIER_TAGS[$tier]}" -ldflags "$ldflags" -o "$out" ./cmd/lapis-p2p
+    built+=("$(basename "$out")")
   done
 done
 
-(cd "$OUT" && sha256sum lapis-p2p* > SHA256SUMS)
-echo "done: $OUT/SHA256SUMS"
+# Checksums of exactly this run's binaries (dist/ may hold older builds).
+sum=(sha256sum)
+command -v sha256sum >/dev/null || sum=(shasum -a 256)
+(cd "$OUT" && "${sum[@]}" "${built[@]}" > SHA256SUMS)
+echo "done: $OUT/SHA256SUMS (${#built[@]} binaries)"

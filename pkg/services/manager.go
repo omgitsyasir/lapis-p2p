@@ -382,7 +382,11 @@ func (m *Manager) allows(svc config.ServiceConfig, id identity.DeviceID) bool {
 // is idle for UDPIdle.
 func (m *Manager) relayUDP(st transport.Stream, flow *transport.Flow, dst net.Conn) {
 	ctx, cancel := context.WithCancel(m.ctx)
-	defer cancel()
+	var fwg sync.WaitGroup // the flow reader; cancelled, then joined
+	defer func() {
+		cancel()
+		fwg.Wait()
+	}()
 	defer st.Close()
 	defer dst.Close()
 	if flow != nil {
@@ -408,7 +412,7 @@ func (m *Manager) relayUDP(st transport.Stream, flow *transport.Flow, dst net.Co
 		}
 	}()
 	if flow != nil {
-		go func() {
+		fwg.Go(func() {
 			for {
 				p, err := flow.Receive(ctx)
 				if err != nil {
@@ -417,7 +421,7 @@ func (m *Manager) relayUDP(st transport.Stream, flow *transport.Flow, dst net.Co
 				idle.touch()
 				dst.Write(p)
 			}
-		}()
+		})
 	}
 	buf := make([]byte, maxDatagram)
 	for {

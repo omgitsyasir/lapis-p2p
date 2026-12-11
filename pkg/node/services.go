@@ -30,6 +30,23 @@ func (n *Node) editConfig(ctx context.Context, source string, f func(*config.Con
 	return n.setConfig(ctx, c, source)
 }
 
+// editRPC is editConfig for RPC handlers: an error from f (the edit itself
+// is invalid) is an invalid-params error. Every read-modify-write of the
+// config goes through editConfig, so concurrent edits (RPC, pairing,
+// introducers) never overwrite each other.
+func (n *Node) editRPC(ctx context.Context, f func(*config.Config) (*config.Config, error)) error {
+	var editErr error
+	err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
+		next, err := f(c)
+		editErr = err
+		return next, err
+	})
+	if editErr != nil {
+		return invalid(editErr)
+	}
+	return err
+}
+
 func (n *Node) servicesList() ServicesList {
 	cfg := n.Config()
 	out := ServicesList{Exposed: cfg.Services, Available: []RemoteServices{}, Forwards: []services.ForwardStatus{}}

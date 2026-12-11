@@ -7,6 +7,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -41,14 +42,61 @@ func (c *SendCmd) Run(app *App) error {
 
 // PullCmd asks a peer to send something from one of its shares.
 type PullCmd struct {
-	Peer  string `arg:"" help:"Peer name, short ID or DeviceID."`
-	Share string `arg:"" help:"<share> or <share>/<path inside the share>."`
-	Dir   string `type:"path" help:"Destination directory (default: transfer.directory)."`
-	Wait  bool   `help:"Wait until everything has arrived (or the transfer ends otherwise)."`
+	Peer        string   `arg:"" help:"Peer name, short ID or DeviceID."`
+	Share       string   `arg:"" help:"<share> or <share>/<path inside the share>."`
+	Dir         string   `type:"path" help:"Destination directory (default: transfer.directory)."`
+	Sources     []string `sep:"," help:"Additional peers with identical content to fetch chunks from in parallel: <peer> or <peer>=<share>[/<path>] (comma-separated or repeated)."`
+	AutoSources bool     `help:"Also use every connected peer that has the same share reference with identical content."`
+	Wait        bool     `help:"Wait until everything has arrived (or the transfer ends otherwise)."`
 }
 
 func (c *PullCmd) Run(app *App) error {
-	return runTransfer(app, c.Wait, "v1.transfer.pull", node.TransferPullParams{Peer: c.Peer, Share: c.Share, Directory: c.Dir})
+	return runTransfer(app, c.Wait, "v1.transfer.pull", node.TransferPullParams{
+		Peer: c.Peer, Share: c.Share, Directory: c.Dir, Sources: c.Sources, AutoSources: c.AutoSources,
+	})
+}
+
+// SourcesCmd adds sources to an incoming transfer.
+type SourcesCmd struct {
+	ID          string   `arg:"" help:"Transfer ID (see 'transfers')."`
+	Sources     []string `arg:"" optional:"" help:"<peer> (the pull's share reference) or <peer>=<share>[/<path>]."`
+	AutoSources bool     `name:"auto" help:"Probe every connected peer for the pull's share reference."`
+}
+
+func (c *SourcesCmd) Run(app *App) error {
+	if len(c.Sources) == 0 && !c.AutoSources {
+		return &exitErr{code: ExitUsage, kind: "usage", err: errors.New("name at least one source, or --auto")}
+	}
+	ctx := context.Background()
+	cl, err := app.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	var st transfer.Status
+	if err := cl.Call(ctx, "v1.transfer.sources", node.TransferSourcesParams{ID: c.ID, Sources: c.Sources, AutoSources: c.AutoSources}, &st); err != nil {
+		return err
+	}
+	return app.output(st, func(w io.Writer) { describeSources(w, st) })
+}
+
+func describeSources(w io.Writer, st transfer.Status) {
+	if len(st.Sources) == 0 && !st.AutoSources {
+		fmt.Fprintf(w, "Transfer %s has no additional sources.\n", st.ID)
+		return
+	}
+	fmt.Fprintf(w, "Sources of transfer %s:\n", st.ID)
+	for _, s := range st.Sources {
+		id, _ := identity.ParseDeviceID(s.Peer)
+		state := cmp.Or(s.State, "pending")
+		if s.Error != "" {
+			state += ": " + s.Error
+		}
+		fmt.Fprintf(w, "  %s %s (%s received) %s\n", id.Short(), s.Share, size(s.Bytes), state)
+	}
+	if st.AutoSources {
+		fmt.Fprintln(w, "  + connected peers with the same content (auto)")
+	}
 }
 
 // runTransfer starts a transfer and optionally follows it to the end.
@@ -127,6 +175,9 @@ func describeStart(w io.Writer, st transfer.Status) {
 		return
 	}
 	fmt.Fprintf(w, "Asked %s for %s; transfer %s will be saved in %s.\n", id.Short(), st.Name, st.ID, st.Directory)
+	if len(st.Sources) > 0 || st.AutoSources {
+		describeSources(w, st)
+	}
 }
 
 func size(n int64) string {
@@ -164,7 +215,11 @@ func (c *TransfersCmd) Run(app *App) error {
 			if t.Error != "" {
 				state += ": " + t.Error
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s / %s\n", t.ID, t.Direction, id.Short(), t.Name, state, size(t.BytesDone), size(t.BytesTotal))
+			peer := id.Short().String()
+			if n := len(t.Sources); n > 0 {
+				peer += fmt.Sprintf(" (+%d)", n)
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s / %s\n", t.ID, t.Direction, peer, t.Name, state, size(t.BytesDone), size(t.BytesTotal))
 		}
 		tw.Flush()
 	})

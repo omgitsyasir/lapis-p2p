@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -71,7 +72,7 @@ func (s quicSession) openStream(ctx context.Context, class StreamClass) (Stream,
 		return nil, err
 	}
 	st.SetPriority(quicUrgency(class))
-	return quicStream{st}, nil
+	return &quicStream{Stream: st}, nil
 }
 
 func (s quicSession) acceptStream(ctx context.Context) (Stream, error) {
@@ -79,7 +80,7 @@ func (s quicSession) acceptStream(ctx context.Context) (Stream, error) {
 	if err != nil {
 		return nil, err
 	}
-	return quicStream{st}, nil
+	return &quicStream{Stream: st}, nil
 }
 
 func (s quicSession) sendDatagram(p []byte) error { return s.c.SendDatagram(p) }
@@ -100,14 +101,33 @@ func (s quicSession) tlsState() tls.ConnectionState {
 }
 
 // quicStream makes Close close both directions, like a net.Conn.
-type quicStream struct{ *quic.Stream }
+//
+// quic-go's Close only queues a FIN: a Write blocked on flow control (the
+// peer stopped reading) stays blocked. A Close that races a Write is an
+// abort (a context ended, a peer lost a permission, the node is stopping),
+// so it resets the write side, which wakes the writer. A Close after the
+// writes returned keeps the graceful FIN, so buffered data still arrives.
+type quicStream struct {
+	*quic.Stream
+	writing atomic.Int32
+}
 
-func (s quicStream) Close() error {
+func (s *quicStream) Write(p []byte) (int, error) {
+	s.writing.Add(1)
+	defer s.writing.Add(-1)
+	return s.Stream.Write(p)
+}
+
+func (s *quicStream) Close() error {
 	s.CancelRead(0)
+	if s.writing.Load() > 0 {
+		s.CancelWrite(0)
+		return nil
+	}
 	return s.Stream.Close()
 }
 
-func (s quicStream) CloseWrite() error { return s.Stream.Close() }
+func (s *quicStream) CloseWrite() error { return s.Stream.Close() }
 
 // yamuxStream adds CloseWrite; yamux's Close already only half-closes (it
 // sends FIN and reads continue until the peer's FIN).

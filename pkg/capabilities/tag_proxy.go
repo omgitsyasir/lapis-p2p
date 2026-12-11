@@ -11,9 +11,9 @@ package capabilities
 func init() {
 	register("proxy", Feature{
 		Name: "proxy", Status: StatusExperimental, Tag: "proxy",
-		Description: "Loopback SOCKS5 and HTTP CONNECT proxy to <peer>.lapis names and mesh addresses, and to the internet through a selected exit peer.",
+		Description: "Loopback SOCKS5 (CONNECT, UDP ASSOCIATE) and HTTP proxy to <peer>.lapis names and mesh addresses, and to the internet through a selected exit peer.",
 	}, Feature{
 		Name: "exitNode", Status: StatusExperimental, Tag: "proxy",
-		Description: "Exit node for peers with canExit: remote DNS resolution, loopback and private ranges blocked unless allowLAN (off by default).",
+		Description: "Exit node for peers with canExit (TCP and UDP): remote DNS resolution, loopback and private ranges blocked unless allowLAN (off by default).",
 	})
 }

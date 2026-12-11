@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"strings"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
 	"github.com/omgitsyasir/lapis-p2p/pkg/transfer"
@@ -27,6 +28,16 @@ type TransferPullParams struct {
 	Peer      string `json:"peer" desc:"Peer DeviceID, short ID or name."`
 	Share     string `json:"share" desc:"<share> or <share>/<path inside the share>."`
 	Directory string `json:"directory,omitempty" desc:"Absolute destination directory; default transfer.directory."`
+	// Sources and AutoSources make it a multi-source transfer.
+	Sources     []string `json:"sources,omitempty" desc:"Additional peers holding identical content (same manifest hash): \"<peer>\" (same share reference) or \"<peer>=<share>[/<path>]\"."`
+	AutoSources bool     `json:"autoSources,omitempty" desc:"Also probe every connected trusted peer for the same share reference and use those with identical content."`
+}
+
+// TransferSourcesParams adds sources to an incoming transfer.
+type TransferSourcesParams struct {
+	ID          string   `json:"id"`
+	Sources     []string `json:"sources,omitempty" desc:"\"<peer>\" (the pull's share reference) or \"<peer>=<share>[/<path>]\" (required for transfers the peer pushed)."`
+	AutoSources bool     `json:"autoSources,omitempty" desc:"Probe every connected trusted peer for the pull's share reference."`
 }
 
 // TransferApproveParams accepts a pending incoming transfer.
@@ -61,6 +72,26 @@ func transferErr(err error) error {
 	default:
 		return err
 	}
+}
+
+// transferSources resolves "<peer>[=<share>[/<path>]]" source specs.
+func (n *Node) transferSources(specs []string) ([]transfer.Source, error) {
+	if len(specs) > transfer.MaxSources {
+		return nil, control.Errorf(control.CodeInvalidParams, "at most %d sources", transfer.MaxSources)
+	}
+	out := make([]transfer.Source, 0, len(specs))
+	for _, spec := range specs {
+		name, ref, _ := strings.Cut(spec, "=")
+		id, ok := n.resolvePeer(name)
+		if !ok {
+			return nil, control.Errorf(control.CodeInvalidParams, "unknown or ambiguous peer %q", name)
+		}
+		if ref != "" && !transfer.ValidShareRef(ref) {
+			return nil, control.Errorf(control.CodeInvalidParams, "invalid share reference %q", ref)
+		}
+		out = append(out, transfer.Source{Peer: id.String(), Share: ref})
+	}
+	return out, nil
 }
 
 func absDir(d string) error {
@@ -99,8 +130,27 @@ func transferMethods(n *Node) []control.Method {
 			if err := absDir(p.Directory); err != nil {
 				return transfer.Status{}, err
 			}
-			st, err := m.Pull(id, p.Share, p.Directory)
+			srcs, err := n.transferSources(p.Sources)
+			if err != nil {
+				return transfer.Status{}, err
+			}
+			st, err := m.PullFrom(id, p.Share, p.Directory, srcs, p.AutoSources)
 			if err != nil && !errors.Is(err, transfer.ErrUnknownPeer) && !errors.Is(err, transfer.ErrNotRunning) {
+				return st, control.Errorf(control.CodeInvalidParams, "%v", err)
+			}
+			return st, transferErr(err)
+		}),
+		control.Typed("v1.transfer.sources", "Add sources (peers holding identical content) to an unfinished incoming transfer; a running transfer uses them from its next file on.", func(ctx context.Context, p TransferSourcesParams) (transfer.Status, error) {
+			m, err := n.transferManager()
+			if err != nil {
+				return transfer.Status{}, err
+			}
+			srcs, err := n.transferSources(p.Sources)
+			if err != nil {
+				return transfer.Status{}, err
+			}
+			st, err := m.AddSources(p.ID, srcs, p.AutoSources)
+			if err != nil && !errors.Is(err, transfer.ErrState) && !errors.Is(err, transfer.ErrNotFound) {
 				return st, control.Errorf(control.CodeInvalidParams, "%v", err)
 			}
 			return st, transferErr(err)

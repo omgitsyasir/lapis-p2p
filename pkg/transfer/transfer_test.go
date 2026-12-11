@@ -164,9 +164,31 @@ func TestBuildAndValidate(t *testing.T) {
 	if bad.Validate() == nil {
 		t.Fatal("escaping path accepted")
 	}
-	bad.Files[0].Path = "GAME/CONFIG.INI"
+	// Paths outside the transfer's own name would land beside it in the
+	// receiver's destination directory (and could replace other files there).
+	for _, p := range []string{"other/bin/game.exe", "gamex/config.ini", "GAME/config.ini", "config.ini"} {
+		bad.Files[0].Path = p
+		if bad.Validate() == nil {
+			t.Fatalf("path %q outside the transfer accepted", p)
+		}
+	}
+	bad.Files[0].Path = "game/config.ini"
+	bad.Dirs = append([]string{}, m.Dirs...)
+	bad.Dirs[0] = "elsewhere"
+	if bad.Validate() == nil {
+		t.Fatal("directory outside the transfer accepted")
+	}
+	bad.Dirs = m.Dirs
+	bad.Files[0].Path = "game/CONFIG.INI"
 	bad.Files = append(bad.Files, m.Files[0])
 	if bad.Validate() == nil {
 		t.Fatal("case-insensitive duplicate accepted")
+	}
+	// A single file is its own name.
+	single := filepath.Join(t.TempDir(), "save.dat")
+	os.WriteFile(single, []byte("x"), 0o644)
+	sm, _, err := Build(single)
+	if err != nil || sm.Validate() != nil || sm.Files[0].Path != "save.dat" {
+		t.Fatalf("single file manifest: %+v %v", sm, err)
 	}
 }

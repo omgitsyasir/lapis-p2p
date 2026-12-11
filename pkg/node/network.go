@@ -118,6 +118,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		},
 	})
 	nw.host = newHost(n, nw)
+	nw.host.ctx, nw.host.wg = ctx, wg
 	nw.services = services.New(services.Options{
 		Peers: nw.peers, Bus: n.bus, Logger: n.logger.With("component", "services"),
 		FullAccess: func(id identity.DeviceID) bool { return n.perms(id).AllServices },
@@ -132,7 +133,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		Directory:  n.receiveDirectory,
 		AutoAccept: func(id identity.DeviceID) bool { return n.perms(id).AutoAcceptTransfers },
 		FullAccess: func(id identity.DeviceID) bool { return n.perms(id).AllServices },
-		Shares:     func() []config.ShareConfig { return n.Config().Shares },
+		Shares:     func() []config.ShareConfig { return n.snap.Load().Shares },
 		RateLimit:  n.testTransferRate,
 	})
 	if err != nil {
@@ -155,7 +156,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		},
 		OnReject: nw.peers.OnReject,
 		Hello: func() transport.Hello {
-			return transport.Hello{DeviceName: n.Config().Device.Name, Version: version.Version, Tier: capabilities.Get().Tier}
+			return transport.Hello{DeviceName: n.snap.Load().Device.Name, Version: version.Version, Tier: capabilities.Get().Tier}
 		},
 		Logger: n.logger.With("component", "transport"),
 	})
@@ -254,7 +255,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		Self:      n.DeviceID(),
 		Dial:      dial,
 		Addresses: nw.inviteAddresses,
-		Name:      func() string { return n.Config().Device.Name },
+		Name:      func() string { return n.snap.Load().Device.Name },
 		IsTrusted: nw.peers.IsTrusted,
 		Paired: func(p config.PeerConfig, c *transport.Conn) error {
 			if err := n.addPairedPeer(p); err != nil {
@@ -371,6 +372,7 @@ func (n *Node) addPairedPeer(p config.PeerConfig) error {
 		// what the peer may do here (role, overrides, introducer, autoAccept).
 		next, err := c.UpdatePeer(p.DeviceID, func(old *config.PeerConfig) error {
 			old.Name = cmp.Or(old.Name, p.Name)
+			old.IntroducedBy = identity.DeviceID{} // paired here: pinned
 			for _, a := range p.Addresses {
 				if !slices.Contains(old.Addresses, a) {
 					old.Addresses = append(old.Addresses, a)
@@ -506,7 +508,7 @@ func (n *Node) MeshStack() *mesh.Stack {
 
 // receiveDirectory is where incoming transfers go unless approved elsewhere.
 func (n *Node) receiveDirectory() string {
-	if d := n.Config().Transfer.Directory; d != "" {
+	if d := n.snap.Load().Transfer.Directory; d != "" {
 		return d
 	}
 	return filepath.Join(n.paths.StateDir, "received")

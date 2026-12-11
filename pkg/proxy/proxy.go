@@ -310,7 +310,11 @@ func (s *Server) socks(ctx context.Context, c net.Conn) {
 	if _, err := io.ReadFull(c, pb[:]); err != nil {
 		return
 	}
-	if req[1] != 1 { // only CONNECT
+	if req[1] == 3 { // UDP ASSOCIATE: through the exit node only
+		s.associate(ctx, c, host, binary.BigEndian.Uint16(pb[:]))
+		return
+	}
+	if req[1] != 1 { // otherwise only CONNECT
 		socksReply(c, socksCmdUnsupp)
 		return
 	}
@@ -332,8 +336,10 @@ func (s *Server) socks(ctx context.Context, c net.Conn) {
 
 func socksCode(err error) byte {
 	switch {
-	case errors.Is(err, ErrNotMesh), errors.Is(err, ErrExitNotAllowed):
+	case errors.Is(err, ErrNotMesh), errors.Is(err, ErrExitNotAllowed), errors.Is(err, ErrNoExit):
 		return socksNotAllowed
+	case errors.Is(err, ErrExitUDPUnsupported):
+		return socksCmdUnsupp
 	case errors.Is(err, ErrExitUnreachable):
 		return socksHostUnreach
 	case errors.Is(err, ErrExitRefused):
@@ -350,6 +356,146 @@ func socksCode(err error) byte {
 func socksReply(c net.Conn, code byte) error {
 	_, err := c.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0})
 	return err
+}
+
+// socksReplyAddr answers with a bound address (UDP ASSOCIATE).
+func socksReplyAddr(c net.Conn, code byte, a netip.AddrPort) error {
+	b := []byte{5, code, 0}
+	if ip := a.Addr().Unmap(); ip.Is4() {
+		v := ip.As4()
+		b = append(append(b, 1), v[:]...)
+	} else {
+		v := ip.As16()
+		b = append(append(b, 4), v[:]...)
+	}
+	_, err := c.Write(binary.BigEndian.AppendUint16(b, a.Port()))
+	return err
+}
+
+// associate serves SOCKS5 UDP ASSOCIATE (RFC 1928 §7) through the selected
+// exit node: datagrams to destinations outside the mesh go to the exit
+// node, which resolves names and applies its own rules. Mesh and .lapis
+// destinations are not carried (use a datagram-mode forward). The relay
+// socket listens on the loopback address the client connected to and
+// accepts datagrams only from the client's address (and port, once the
+// first datagram or the request named it). The association ends with the
+// TCP connection.
+func (s *Server) associate(ctx context.Context, c net.Conn, host string, port uint16) {
+	ub, ok := s.opts.Backend.(UDPExitBackend)
+	if !ok {
+		socksReply(c, socksCmdUnsupp)
+		return
+	}
+	local, err1 := netip.ParseAddrPort(c.LocalAddr().String())
+	remote, err2 := netip.ParseAddrPort(c.RemoteAddr().String())
+	if err1 != nil || err2 != nil {
+		socksReply(c, socksFailure)
+		return
+	}
+	dctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	eu, err := ub.OpenExitUDP(dctx)
+	cancel()
+	if err != nil {
+		s.opts.Logger.Debug("socks5 UDP associate refused", "err", err)
+		socksReply(c, socksCode(err))
+		return
+	}
+	defer eu.Close()
+	pc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(local.Addr(), 0)))
+	if err != nil {
+		socksReply(c, socksFailure)
+		return
+	}
+	defer pc.Close()
+	bound, _ := netip.ParseAddrPort(pc.LocalAddr().String())
+	if socksReplyAddr(c, socksOK, bound) != nil {
+		return
+	}
+	c.SetReadDeadline(time.Time{})
+
+	// The client: its control connection's address; the port from the
+	// request if it gave one, else from its first datagram.
+	var mu sync.Mutex
+	client := netip.AddrPort{}
+	if ip, err := netip.ParseAddr(host); err == nil && !ip.IsUnspecified() && port != 0 {
+		client = netip.AddrPortFrom(ip.Unmap(), port)
+	}
+	clientIP := remote.Addr().Unmap()
+
+	ctx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+	stop := context.AfterFunc(ctx, func() { c.Close(); pc.Close(); eu.Close() })
+	defer stop()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancelAll()
+	// Client → exit.
+	wg.Go(func() {
+		defer cancelAll()
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := pc.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+			mu.Lock()
+			if from.Addr() != clientIP || (client.IsValid() && from != client) {
+				mu.Unlock()
+				continue
+			}
+			client = from
+			mu.Unlock()
+			// RSV(2) FRAG(1) then a SOCKS address; fragments are dropped.
+			if n < 4 || buf[2] != 0 {
+				continue
+			}
+			dh, dp, payload, err := parseDatagram(buf[3:n])
+			if err != nil || dp == 0 || s.inMesh(dh) {
+				continue
+			}
+			if eu.WriteTo(payload, dh, dp) != nil {
+				return
+			}
+		}
+	})
+	// Exit → client.
+	wg.Go(func() {
+		defer cancelAll()
+		var out []byte
+		for {
+			payload, from, err := eu.ReadFrom()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			to := client
+			mu.Unlock()
+			if !to.IsValid() {
+				continue
+			}
+			b, err := appendDatagram(append(out[:0], 0, 0, 0), from.Addr().String(), from.Port(), payload)
+			if err != nil {
+				continue
+			}
+			out = b
+			// appendDatagram put a length where SOCKS5 has nothing: drop it.
+			pkt := append(out[:3:3], out[5:]...)
+			pc.WriteToUDPAddrPort(pkt, to)
+		}
+	})
+	io.Copy(io.Discard, c) // until the client closes the TCP connection
+}
+
+// inMesh reports destinations the exit node must not see: .lapis names
+// and mesh addresses.
+func (s *Server) inMesh(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	if h == "lapis" || strings.HasSuffix(h, ".lapis") {
+		return true
+	}
+	a, err := netip.ParseAddr(h)
+	return err == nil && s.opts.Backend.IsMeshAddr(a.Unmap())
 }
 
 // ---- HTTP ----

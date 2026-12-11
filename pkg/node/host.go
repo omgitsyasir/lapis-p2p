@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -74,6 +75,10 @@ type introducedPeer struct {
 
 type introduceMsg struct {
 	Peers []introducedPeer `json:"peers"`
+	// Complete marks the introducer's whole peer list (not truncated), so a
+	// receiver may remove peers this introducer added that are no longer in
+	// it. Older introducers never set it, and nothing is removed then.
+	Complete bool `json:"complete,omitempty"`
 }
 
 type found struct {
@@ -86,34 +91,60 @@ type host struct {
 	n  *Node
 	nw *network
 
-	mu        sync.Mutex
-	announced map[identity.DeviceID][]string        // as discovery host: what peers announced
-	offers    map[identity.DeviceID]HostOffer       // as client: what each peer offers us
-	hostConns map[identity.DeviceID]*transport.Conn // as client: connection each offer came on
-	found     map[identity.DeviceID]found           // as client: rendezvous results
-	asked     map[identity.DeviceID]time.Time       // as client: last lookup per target
-	seq       uint64                                // lookup message IDs
-	pending   map[uint64]identity.DeviceID          // lookup ID → target
-	introSent map[*transport.Conn]bool              // introduce.request sent on this connection
-	circuits  map[*circuit]struct{}                 // as relay host
-	perPeer   map[identity.DeviceID]int             // as relay host: circuits per peer
-	exits     map[transport.Stream]exitSession      // as exit host
-	admin     *admin
+	mu         sync.Mutex
+	announced  map[identity.DeviceID][]string                   // as discovery host: what peers announced
+	offers     map[identity.DeviceID]HostOffer                  // as client: what each peer offers us
+	hostConns  map[identity.DeviceID]*transport.Conn            // as client: connection each offer came on
+	found      map[identity.DeviceID]found                      // as client: rendezvous results
+	asked      map[identity.DeviceID]time.Time                  // as client: last lookup per target
+	seq        uint64                                           // lookup message IDs
+	pending    map[uint64]identity.DeviceID                     // lookup ID → target
+	introSent  map[*transport.Conn]bool                         // introduce.request sent on this connection
+	introAsked map[*transport.Conn]bool                         // as introducer: connections that asked for our list
+	introSig   string                                           // as introducer: peer list last sent
+	introLists map[identity.DeviceID]map[identity.DeviceID]bool // last complete list per introducer
+	circuits   map[*circuit]struct{}                            // as relay host
+	perPeer    map[identity.DeviceID]int                        // as relay host: circuits per peer
+	relayUp    map[identity.DeviceID]*rateLimiter               // as relay host: bytes each requester sends
+	relayDown  map[identity.DeviceID]*rateLimiter               // as relay host: bytes sent to each requester
+	exits      map[transport.Stream]exitSession                 // as exit host
+	admin      *admin
+
+	// ctx and wg are the network's: background work (config edits from
+	// control messages) is tracked so nothing outlives the node.
+	ctx context.Context
+	wg  *sync.WaitGroup
+}
+
+// goTracked runs f on the network's wait group unless it is stopping.
+func (h *host) goTracked(f func()) {
+	if h.ctx == nil || h.wg == nil {
+		go f() // not started by startNetwork (unit tests)
+		return
+	}
+	if h.ctx.Err() != nil {
+		return
+	}
+	h.wg.Go(f)
 }
 
 func newHost(n *Node, nw *network) *host {
 	h := &host{
 		n: n, nw: nw,
-		announced: map[identity.DeviceID][]string{},
-		offers:    map[identity.DeviceID]HostOffer{},
-		hostConns: map[identity.DeviceID]*transport.Conn{},
-		found:     map[identity.DeviceID]found{},
-		asked:     map[identity.DeviceID]time.Time{},
-		pending:   map[uint64]identity.DeviceID{},
-		introSent: map[*transport.Conn]bool{},
-		circuits:  map[*circuit]struct{}{},
-		perPeer:   map[identity.DeviceID]int{},
-		exits:     map[transport.Stream]exitSession{},
+		announced:  map[identity.DeviceID][]string{},
+		offers:     map[identity.DeviceID]HostOffer{},
+		hostConns:  map[identity.DeviceID]*transport.Conn{},
+		found:      map[identity.DeviceID]found{},
+		asked:      map[identity.DeviceID]time.Time{},
+		pending:    map[uint64]identity.DeviceID{},
+		introSent:  map[*transport.Conn]bool{},
+		introAsked: map[*transport.Conn]bool{},
+		introLists: map[identity.DeviceID]map[identity.DeviceID]bool{},
+		circuits:   map[*circuit]struct{}{},
+		perPeer:    map[identity.DeviceID]int{},
+		relayUp:    map[identity.DeviceID]*rateLimiter{},
+		relayDown:  map[identity.DeviceID]*rateLimiter{},
+		exits:      map[transport.Stream]exitSession{},
 	}
 	h.admin = &admin{n: n, sessions: map[transport.Stream]identity.DeviceID{}}
 	pm := nw.peers
@@ -162,6 +193,7 @@ func (h *host) apply() {
 		go h.sendOffer(c)
 		h.maybeIntroduce(c)
 	}
+	h.pushIntroductions()
 	h.admin.revoke()
 	h.revokeCircuits()
 	h.revokeExits()
@@ -419,17 +451,31 @@ func (h *host) maybeIntroduce(c *transport.Conn) {
 	}
 }
 
-// handleIntroduceRequest shares our peer list with a peer allowed to discover.
+// handleIntroduceRequest shares our peer list with a peer allowed to discover,
+// and remembers to send it again whenever the list changes.
 func (h *host) handleIntroduceRequest(c *transport.Conn, _ transport.Message) {
 	id := c.RemoteID()
 	if !h.n.perms(id).CanDiscover {
 		h.n.bus.Publish(events.HostDenied, events.HostDeniedData{DeviceID: id.String(), Module: "discovery", Reason: "introductions not permitted"})
 		return
 	}
-	var out introduceMsg
-	for _, p := range h.n.snap.Load().Peers {
-		if p.DeviceID == id || len(out.Peers) == maxIntroducedPeers {
+	h.mu.Lock()
+	h.introAsked[c] = true
+	h.mu.Unlock()
+	out := introductionsFor(h.n.snap.Load(), id)
+	go c.Control().SendData(introducePeersType, 0, out)
+}
+
+// introductionsFor is our peer list as introduced to id.
+func introductionsFor(cfg *config.Config, id identity.DeviceID) introduceMsg {
+	out := introduceMsg{Peers: []introducedPeer{}, Complete: true}
+	for _, p := range cfg.Peers {
+		if p.DeviceID == id {
 			continue
+		}
+		if len(out.Peers) == maxIntroducedPeers {
+			out.Complete = false
+			break
 		}
 		ip := introducedPeer{DeviceID: p.DeviceID, Name: p.Name}
 		for _, a := range p.Addresses {
@@ -439,25 +485,98 @@ func (h *host) handleIntroduceRequest(c *transport.Conn, _ transport.Message) {
 		}
 		out.Peers = append(out.Peers, ip)
 	}
-	go c.Control().SendData(introducePeersType, 0, out)
+	return out
+}
+
+// pushIntroductions sends the updated peer list to every connected peer that
+// asked for it (and may still discover) when the list changed, so removals
+// propagate. Called from apply: never blocks.
+func (h *host) pushIntroductions() {
+	cfg := h.n.snap.Load()
+	var sig strings.Builder
+	for _, p := range cfg.Peers {
+		sig.WriteString(p.DeviceID.String())
+		sig.WriteString(p.Name)
+		sig.WriteString(strings.Join(p.Addresses, ","))
+		sig.WriteByte(0)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if sig.String() == h.introSig {
+		return
+	}
+	first := h.introSig == ""
+	h.introSig = sig.String()
+	if first {
+		return // the list at start-up: askers got it on request
+	}
+	for c := range h.introAsked {
+		id := c.RemoteID()
+		if c.Err() != nil {
+			delete(h.introAsked, c)
+			continue
+		}
+		if !cfg.Permissions(id).CanDiscover {
+			continue
+		}
+		out := introductionsFor(cfg, id)
+		go c.Control().SendData(introducePeersType, 0, out)
+	}
 }
 
 // handleIntroducePeers adds the introducer's peers we do not know yet, always
 // as restricted: an introducer can never grant a role, override or admin.
+// With a complete list it also removes the peers this introducer added that
+// it no longer has, unless they were pinned here (see removableIntroduced);
+// a peer another introducer still lists is handed over to that one instead.
 func (h *host) handleIntroducePeers(c *transport.Conn, msg transport.Message) {
 	var m introduceMsg
 	if json.Unmarshal(msg.Data, &m) != nil || len(m.Peers) > maxIntroducedPerMsg {
 		return
 	}
 	introducer := c.RemoteID()
-	go func() {
-		var added []config.PeerConfig
+	listed := map[identity.DeviceID]bool{}
+	for _, ip := range m.Peers {
+		listed[ip.DeviceID] = true
+	}
+	h.goTracked(func() {
+		if p, ok := h.n.snap.Load().Peer(introducer); !ok || !p.Introducer {
+			return
+		}
+		h.mu.Lock()
+		if m.Complete {
+			h.introLists[introducer] = listed
+		} else {
+			delete(h.introLists, introducer)
+		}
+		lists := maps.Clone(h.introLists)
+		h.mu.Unlock()
+		var added, removed []config.PeerConfig
 		err := h.n.editConfig(context.Background(), "introducer", func(cfg *config.Config) (*config.Config, error) {
-			added = nil
+			added, removed = nil, nil
 			if p, ok := cfg.Peer(introducer); !ok || !p.Introducer {
 				return nil, errNoChange
 			}
 			out := cfg
+			if m.Complete {
+				for _, p := range cfg.Peers {
+					if p.IntroducedBy != introducer || listed[p.DeviceID] || !removableIntroduced(p) {
+						continue
+					}
+					if other := otherIntroducer(cfg, lists, introducer, p.DeviceID); !other.IsEmpty() {
+						next, err := out.UpdatePeer(p.DeviceID, func(pc *config.PeerConfig) error { pc.IntroducedBy = other; return nil })
+						if err == nil {
+							out = next
+						}
+						continue
+					}
+					next, err := out.RemovePeer(p.DeviceID)
+					if err != nil {
+						continue
+					}
+					out, removed = next, append(removed, p)
+				}
+			}
 			for _, ip := range m.Peers {
 				if ip.DeviceID.IsEmpty() || ip.DeviceID == h.n.DeviceID() {
 					continue
@@ -477,7 +596,7 @@ func (h *host) handleIntroducePeers(c *transport.Conn, msg transport.Message) {
 				}
 				out, added = next, append(added, pc)
 			}
-			if len(added) == 0 {
+			if out == cfg {
 				return nil, errNoChange
 			}
 			return out, nil
@@ -485,11 +604,39 @@ func (h *host) handleIntroducePeers(c *transport.Conn, msg transport.Message) {
 		if err != nil {
 			return
 		}
+		for _, p := range removed {
+			h.n.logger.Info("peer removed by introducer", "device", p.DeviceID, "introducer", introducer)
+			h.n.bus.Publish(events.PeerUnintroduced, events.PeerIntroducedData{DeviceID: p.DeviceID.String(), Name: p.Name, Introducer: introducer.String()})
+		}
 		for _, p := range added {
 			h.n.logger.Info("peer added by introducer", "device", p.DeviceID, "introducer", introducer)
 			h.n.bus.Publish(events.PeerIntroduced, events.PeerIntroducedData{DeviceID: p.DeviceID.String(), Name: p.Name, Introducer: introducer.String()})
 		}
-	}()
+	})
+}
+
+// removableIntroduced reports whether an introduced peer is still exactly as
+// its introduction left it. Peers given a role, overrides, the introducer
+// flag or autoAccept here are kept when their introducer drops them; so are
+// peers edited with v1.peer.set/role or paired here, which clears
+// introducedBy (the peer is then pinned).
+func removableIntroduced(p config.PeerConfig) bool {
+	return !p.IntroducedBy.IsEmpty() && (p.Role == "" || p.Role == config.RoleRestricted) &&
+		p.Overrides == nil && !p.Introducer && !p.AutoAccept
+}
+
+// otherIntroducer returns another configured introducer whose last
+// complete list still has id.
+func otherIntroducer(cfg *config.Config, lists map[identity.DeviceID]map[identity.DeviceID]bool, except, id identity.DeviceID) identity.DeviceID {
+	for intro, l := range lists {
+		if intro == except || !l[id] {
+			continue
+		}
+		if p, ok := cfg.Peer(intro); ok && p.Introducer {
+			return intro
+		}
+	}
+	return identity.DeviceID{}
 }
 
 // errNoChange aborts an editConfig callback without saving.

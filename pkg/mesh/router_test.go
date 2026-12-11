@@ -122,6 +122,21 @@ func TestRouterTCPAndSpoofing(t *testing.T) {
 	if id, ok := a.PeerFor(dst16(dst)); !ok || id != ids[1] {
 		t.Fatal("PeerFor")
 	}
+
+	// An IPv6 packet whose source is the sender's own IPv4 address in
+	// IPv4-mapped form is dropped as well.
+	own := Addresses(prefix, cidr, ids[0])[1]
+	mapped := netip.AddrFrom16(own.As16()).As16()
+	copy(pkt[8:24], mapped[:])
+	before = b.Dropped.Load()
+	la.SendPacket(pkt)
+	deadline = time.Now().Add(5 * time.Second)
+	for b.Dropped.Load() == before {
+		if time.Now().After(deadline) {
+			t.Fatal("packet with an IPv4-mapped source not dropped")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func dst16(b [16]byte) netip.Addr { return netip.AddrFrom16(b) }

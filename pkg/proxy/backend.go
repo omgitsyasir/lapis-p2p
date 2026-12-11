@@ -62,6 +62,15 @@ type Backend interface {
 	DialExit(ctx context.Context, host string, port uint16) (net.Conn, error)
 }
 
+// UDPExitBackend is implemented by backends that can open UDP associations
+// through the selected exit node (SOCKS5 UDP ASSOCIATE). It is separate from
+// Backend so existing implementations keep compiling.
+type UDPExitBackend interface {
+	// OpenExitUDP opens a UDP association through the selected exit node.
+	// It returns ErrNoExit when none is selected.
+	OpenExitUDP(ctx context.Context) (*ExitUDPConn, error)
+}
+
 // Options configures a Server.
 type Options struct {
 	Address string // loopback host:port

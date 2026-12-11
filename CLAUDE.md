@@ -24,11 +24,16 @@ same change.
   7. Roles & embedding milestone: peer roles (`restricted`/`full`/`admin`) + overrides, introducers, remote
      admin over the peer connection, peer-hosted discovery server and relay server (circuits), proxy exit node
      with remote DNS and LAN blocking, and the `pkg/lapis` embedding API (§8.9).
+  8. Release-prep milestone: multi-source transfer swarming (§8.4), introducer removal propagation, aggregate
+     per-peer relay rate caps, UDP through the exit node (SOCKS5 UDP ASSOCIATE), a security/concurrency audit
+     with regression tests, the `docs/` split, and the tag-triggered release workflow (§11).
 
-  Milestones 1–6 are committed and pushed. Milestone 7 was finished on `dev` (check `git log`/`git status`: it
-  may still be uncommitted when you arrive; do not commit unless the maintainer asks). `-race` runs happen in
-  CI only (the Windows dev box has no C compiler).
-- **Next milestone:** §14 (not designed yet: multi-source transfers and the other open items listed there).
+  **Ready for release** (the first `vX.Y.Z` tag goes on `release` once the maintainer has reviewed). Milestones 1–7 are
+  committed; milestone 8 was finished on `dev` and may still be uncommitted when you arrive (do not commit or
+  tag unless the maintainer asks). `-race` runs happen in CI only (the Windows dev box has no C compiler).
+- **Next milestone:** §14 (not designed yet).
+- **User docs** live in `README.md` (landing page) and `docs/` (architecture, CLI reference, configuration,
+  embedding, deployment). Update them in the same change as any user-visible contract.
 - **Where things are:** layout in §5, settled designs in §8, every public contract (RPC, events, CLI, config) in
   §9, conventions + CI in §10, platform gotchas in §12.
 - **Hard rules in one line each:** never touch `_upstream/`; never run `gofmt -w .` (scope to `cmd pkg internal`);
@@ -181,7 +186,9 @@ pkg/lapis/              in-process embedding API over pkg/node (Open(profileDir,
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
 scripts/build.sh        release builds
-.github/workflows/ci.yml
+docs/                   user docs: architecture, cli-reference, configuration, embedding, deployment
+.github/workflows/ci.yml       lint + test matrix + build (also callable: workflow_call)
+.github/workflows/release.yml  on v* tags: ci.yml, then build and publish a GitHub Release
 ```
 Future packages: `pkg/webrtc`.
 
@@ -265,7 +272,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   mode** (Wintun/`CAP_NET_ADMIN`) is a later opt-in.
 - **Router** (`mesh.Router`, all tiers; runs when `mesh.enabled` and the mesh tag): one netstack per node with
   its own IPv6 + IPv4-candidate addresses; outbound packets go to the peer owning the destination, inbound
-  packets are accepted only if the source belongs to the link's peer (anti-spoofing). Links attach on every
+  packets are accepted only if the source belongs to the link's peer (anti-spoofing; IPv6 packets with an
+  IPv4-mapped source are always dropped). Links attach on every
   `peers` OnConnected (including upgrades); packets to a peer without a link wake its dialer. Nothing listens on
   the netstack by default: embedders use `Node.MeshStack()`. The router consumes `Conn.ReceivePacket`, so
   don't also `mesh.Pump` a connection while the mesh is enabled.
@@ -316,11 +324,16 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   independently (delta sync), so they are pinned by `TestSplitBoundsAndDeterminism` and never change within
   manifest `v: 1`.
 - **Hashes:** BLAKE3-256 per chunk (chunk ID) and over the whole file (`hash`); the manifest itself is
-  identified by the BLAKE3 of its JSON bytes. Bao/verified streaming is not used yet (single source).
+  identified by the BLAKE3 of its JSON bytes. Bao/verified streaming is not used (multi-source verifies whole chunks).
 - **Manifest** `{v:1, name, files:[{path, size, modTime, exec?, hash, chunks:[{h, s}]}], dirs}`: slash paths
   relative to the destination, the sent directory's own name first. `ValidPath` rejects absolute paths, `..`,
   empty/`.` parts, backslashes, `:` (drive letters, ADS), NUL, trailing dots/spaces, reserved Windows names and
   `.lapis-tmp` names; duplicates are checked case-insensitively. Symlinks and special files are not sent.
+  Every file and dir must be `name` itself or start with `name + "/"` (containment: a manifest can never write
+  beside its own tree), and the receiver refuses a manifest whose name, file count or total size differ from
+  the offer it approved (`manifest does not match the offer`). `modTime` is UTC truncated to the microsecond
+  (NTFS keeps 100 ns, ext4 ns), so copies of a tree on different filesystems build the same manifest hash,
+  which multi-source depends on.
 - **Wire:** control messages `transfer.offer {id, name, files, bytes, manifest, share?}`, `transfer.accept`,
   `transfer.reject`, `transfer.cancel`, `transfer.done` (all `{id, reason?}`), `transfer.pull {id, share,
   path?}`. The **manifest goes over a bulk stream**, not control (deviation from the brief, for a reason: a
@@ -342,7 +355,26 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   list or we pulled it (`requested` → auto). Shares (`config.shares`) say what peers may pull; unknown and
   forbidden shares get the same `share not available`, and resolved paths must stay inside the share after
   `EvalSymlinks`.
+- **Multi-source (milestone 8, `pkg/transfer/swarm.go`):** an *incoming* transfer may have up to 16 extra
+  sources (`v1.transfer.pull {sources, autoSources}`, `v1.transfer.sources {id, sources, autoSources}`;
+  spec `<peer>` = the pull's own share reference, or `<peer>=<share>[/<path>]`). A source is reached with a
+  **seed request** on a bulk stream: `{v:1, op: "probe"|"chunks", share, manifest, file?, want?}` with no
+  `id`. The seed resolves `share` exactly like a pull (`resolveShare`: permission re-checked on *every*
+  request, same `share not available` refusal), builds or reuses (cache ≤32, invalidated by size/mtime) the
+  manifest of the shared path, and answers `{error: "different content", manifest: <its hash>}` unless the
+  hashes match; the receiver checks the returned hash as well. Probes run in parallel; states `active`,
+  `unavailable` (not connected), `mismatch`, `refused`, `failed`, each published as `transfer.source` and
+  listed in `Status.sources` (auto sources only while active). Per file, the missing chunks are cut into
+  non-overlapping batches (missing/(4×sources), 1–32 chunks; one batch when there is one source) handed to idle sources, the
+  primary included. A batch's unfinished chunks return to the queue when its source fails or stalls (no data
+  for `StallTimeout`, 30s, only while another source exists); bad data bans the source for the run; a
+  permanent error from the primary still fails the transfer. Every chunk is BLAKE3-verified whatever its
+  source. Secondary sources keep a transfer going while the primary is offline (the run is retried while the
+  connection lives); completion is reported to the primary when it returns (`record.Notified`).
 - Bulk streams carry RFC 9218 urgency 5 on QUIC, so transfers never starve control, mesh or service traffic.
+- **Stream close semantics (transport):** quic-go's `SendStream.Close` does not wake a `Write` blocked on flow
+  control, so `quicStream.Close` aborts (`CancelWrite`) when a write is in progress and closes gracefully
+  otherwise. Code that aborts a stream by closing it (serveBulk on shutdown, failover) relies on this.
   `Node.testTransferRate` (tests only) rate-limits received chunk data so a test can cut the link midway.
 
 ### 8.9 Roles, host modules, exit node and embedding (milestone 7)
@@ -374,10 +406,17 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   Client side is a non-blocking lookup source for the peer manager (cache 5 min, ≤1 lookup per target per 15s,
   reset on a new offer). **Introductions** use the same permission: `introduce.request` → `introduce.peers`
   (the introducer's peer list with static addresses); the receiver adds unknown peers as restricted with
-  `introducedBy`, never edits existing peers, and only while it marks the sender `introducer`. Removals are
-  not propagated.
+  `introducedBy`, never edits existing peers, and only while it marks the sender `introducer`.
+  **Removals propagate (milestone 8):** `introduce.peers` carries `complete: true` when the list is whole (≤
+  `maxIntroducedPeers`); the introducer re-sends it to every connection that asked (and may still discover)
+  whenever its peer list changes. On a complete list the receiver removes peers it got from that introducer
+  that are no longer listed, but only while they are still *unpinned* (`removableIntroduced`: `introducedBy`
+  set, role restricted, no overrides, not `introducer`, not `autoAccept`); if another introducer's last
+  complete list still has the peer, `introducedBy` moves to it instead. Event `peer.unintroduced`. **Pinning:**
+  `v1.peer.role`, `v1.peer.set` and re-pairing clear `introducedBy`, so a peer the user touched is never removed.
 - **Relay server** (`relayServer.enabled`, `canRelay` on **both** ends, `maxCircuitsPerPeer` default 8 counted
-  per peer as either end, optional `maxBytesPerSec` per circuit and direction): circuits run over existing peer
+  per peer as either end, optional `maxBytesPerSec` = an **aggregate cap per requesting peer and direction**,
+  shared by all of that peer's circuits through one limiter, read live from config): circuits run over existing peer
   connections (stream class `5`, no new port, not the strelaysrv protocol). Frames `{v:1, target}` A→H,
   `{v:1, source}` H→B, `{error?}` replies, then H splices; A/B run normal pinned TLS+yamux over it
   (`Transport.DialRelayed/AcceptRelayed`), so the transport is `relay` (rank 0, state `relayed`) and the
@@ -388,10 +427,20 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `{v:1, host, port}` → `{error?, code?, address?}` → raw TCP. The client proxy sends every non-`.lapis`,
   non-mesh destination (SOCKS5 domain/IP, HTTP CONNECT, absolute-form http) to `proxy.exit` *unresolved*; the
   exit resolves it, filters with `proxy.ExitAllowed` and re-checks the dialed address in `net.Dialer.Control`.
-  Always refused: unspecified, multicast, broadcast, 0/8. Refused unless `allowLAN`: loopback, RFC 1918, ULA,
-  link-local, 100.64/10. Changing `proxy.exit` drops the proxy's pooled keep-alive connections; losing
+  Always refused: unspecified, multicast, broadcast, 0/8, IPv4-compatible `::/96` (except `::1`). Refused
+  unless `allowLAN`: loopback, RFC 1918, ULA, link-local, site-local `fec0::/10`, 100.64/10. IPv4-mapped
+  (`::ffff:0:0/96`) and NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) addresses are judged by their embedded IPv4.
+  Changing `proxy.exit` drops the proxy's pooled keep-alive connections; losing
   `canExit` (or `allowLAN` for connections opened with it) closes exit connections. Without `proxy.exit` the
   proxy refuses as before.
+- **UDP through the exit (milestone 8):** the exit request gains `proto` (`tcp` default, `udp`; `host`/`port`
+  omitted for UDP). A UDP association is one exit stream: frames `uint16 len` + SOCKS5-style address (`atyp`
+  1/3/4, addr, port) + payload (≤ `MaxExitDatagram`) both ways. The exit uses one UDP socket per association,
+  resolves names itself (1 min cache), applies `ExitAllowed` to every destination, passes back only replies
+  from endpoints the client has sent to, idles out after 2 min and reports `host.denied` once per destination.
+  An exit that predates UDP fails the request (no host) → `ErrExitUDPUnsupported`. The proxy's **SOCKS5 UDP ASSOCIATE** binds
+  a loopback relay socket, locks it to the client's IP (and port, once known), drops fragments and
+  `.lapis`/mesh destinations, and ends with the TCP control connection. Embedders: `Node.OpenExitUDP`.
 - **`pkg/lapis`**: `Open(profileDir, opts…)` = `ResolvePaths(parent, base)` (so the CLI's `--home/--profile`
   layout), init on first use, optional `WithConfig`, `node.Options.NoControlSocket` unless
   `WithControlSocket(true)`, returns when `daemon.started` fires. Typed wrappers call the node's own RPC
@@ -598,6 +647,13 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   offered, available, proxy?, compiled}`. `peers.Status` gained `role`, `overrides?`, `introducer?`,
   `introducedBy?`. `Node.Call` runs any method in-process.
 
+  Milestone 8 adds: `v1.transfer.pull` gains `sources?: ["<peer>" | "<peer>=<share>[/<path>]"]` and
+  `autoSources?`; `v1.transfer.sources {id, sources?, autoSources?}` → `transfer.Status` (incoming transfers
+  only, ≤16 sources, `-32002` when finished or outgoing, `-32602` for bad specs or unknown IDs).
+  `transfer.Status` gained `sources?: [{peer, share, auto?, state (active/unavailable/mismatch/refused/failed),
+  bytes, error?}]` and `autoSources?`. `v1.config.set/unset`, `v1.peers.add/remove` now edit through
+  `editConfig` (serialized read-modify-write; no lost updates under concurrent callers).
+
   Embedders may add methods via `Node.Mux()` in their own `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
@@ -619,7 +675,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `transfer.completed`, `transfer.failed` (`state`: failed/cancelled/rejected); `service.denied` gained
   `mesh`, manifest entries gained `mode`; milestone 7: `peer.introduced`, `host.denied {deviceId, module
   (discovery/relay/exit/admin), reason, target?}`, `admin.request {deviceId, method, allowed, error?}`,
-  `circuit.opened`, `circuit.closed {from, to, bytes?}`. Types and fields are a
+  `circuit.opened`, `circuit.closed {from, to, bytes?}`; milestone 8: `transfer.source {id, deviceId, share?,
+  state, reason?}`, `peer.unintroduced` (payload of `peer.introduced`). Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI
@@ -638,8 +695,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   [--[no-]introducer] [--[no-]auto-accept] [--override name=true|false|default …]`, `peer permissions <peer>`;
   daemon only: `peer call <peer> <method> [params-json]`, `exit use <peer|off>`, `exit [status]`. `peer`
   (singular) is per-peer management; `peers` stays the list/add/remove command.
-  Transfers (need the daemon): `send <peer> <path> [--wait]`, `pull <peer> <share>[/<path>] [--dir] [--wait]`,
-  `transfers`, `approve <id> [--dir]`, `reject <id>`, `cancel <id>`. Incoming-offer approval is `approve`,
+  Transfers (need the daemon): `send <peer> <path> [--wait]`, `pull <peer> <share>[/<path>] [--dir]
+  [--sources spec,…] [--auto-sources] [--wait]`, `sources <id> [spec…] [--auto]`, `transfers`, `approve <id> [--dir]`, `reject <id>`, `cancel <id>`. Incoming-offer approval is `approve`,
   because `accept` is the pairing verb.
   `peers add/remove` go through the daemon when it holds the lock, otherwise edit config offline (same rule as
   `config set`). Don't add stub commands before they work.
@@ -740,8 +797,13 @@ scripts/build.sh                                  # all tiers × targets
 - `dev` is the default branch for active work. `release` is the stable branch. Merge `dev` → `release` to release;
   tags `vX.Y.Z` go on `release`.
 - GitHub Releases is the binary source of truth: three tiers × {linux/amd64, linux/arm64, windows/amd64} plus
-  `SHA256SUMS` (`scripts/build.sh`). CI uploads the same set as artifacts. A tag-triggered release workflow is
-  still to do.
+  `SHA256SUMS` (`scripts/build.sh`, which checksums exactly the binaries of its own run). CI uploads the same
+  set as artifacts.
+- **Release workflow** (`.github/workflows/release.yml`, milestone 8): a pushed `v*` tag runs `ci.yml` (via
+  `workflow_call`) first; then it checks the tag matches `vX.Y.Z[-pre]` and is an ancestor of `origin/release`,
+  builds every tier with `VERSION=<tag>` into a clean `dist/`, and runs `gh release create --verify-tag
+  --generate-notes` with all binaries + `SHA256SUMS` (`--prerelease` when the tag contains `-`). Only the
+  release job has `contents: write`. Tag only on the maintainer's instruction.
 - The later VPS (`stdiscosrv` + `strelaysrv` + optional rendezvous) is **never compiled in**. It ships as an
   optional config preset a user or parent app opts into.
 - Never commit `_upstream/`, `dist/`, binaries, or `.dev-profiles/`.
@@ -784,31 +846,37 @@ scripts/build.sh                                  # all tiers × targets
 4. ✅ **Pairing** (delivered with Phase 3): LAN short codes, `lapis://pair` invites, PAKE + TLS channel binding,
    `pair`/`accept`, `v1.pair.*`. Internet short codes via rendezvous move to the extras.
 5. ✅ **Transfer** (milestone 6): FastCDC + BLAKE3 manifests, `send`/`pull`/shares, resume, delta sync, bulk
-   streams at low priority. Still to do: multi-source (Bao), a separate low-priority connection if shared
-   congestion control hurts game latency.
+   streams at low priority. ✅ multi-source swarming (milestone 8). Still to do: Bao verified streaming
+   (sub-chunk verification), a separate low-priority connection if shared congestion control hurts game latency.
 6. ✅ **Services milestone** (items 6 and 7 below were delivered together; see §8.8).
    **Mesh (`mesh`):** ✅ packet router (datagrams + stream fallback, anti-spoofing), ✅ port forwards
    (`expose`/`connect`, in core; ✅ datagram mode), ✅ broadcast/multicast bridge (core), ✅ IPv4 collision
    negotiation, ✅ services on the netstack. Still to do: per-game bridge profiles.
-7. **Proxy (`proxy`):** ✅ loopback SOCKS5 / HTTP CONNECT into the mesh and services. Still to do: SOCKS5 UDP
-   ASSOCIATE, an opt-in internet *exit* through a peer, WebDAV/Range.
+7. ✅ **Proxy (`proxy`):** loopback SOCKS5 / HTTP CONNECT into the mesh and services, ✅ exit through a peer
+   (TCP + SOCKS5 UDP ASSOCIATE). Still to do: WebDAV/Range.
 8. **Extras:** mDNS, WebRTC gateway (`webrtc`), privileged TUN mode, standard WireGuard endpoint (`wireguard`),
-   firewall helper, internet rendezvous, tag-triggered release workflow.
+   firewall helper, internet rendezvous. (✅ tag-triggered release workflow, milestone 8.)
 9. ✅ **Roles & embedding** (milestone 7, §8.9): roles/overrides, introducers, remote admin, peer-hosted
-   discovery + relay servers, exit node, `pkg/lapis`. Still to do: propagating introducer removals, per-peer
-   (not per-circuit) relay rate caps, UDP through the exit node (SOCKS5 UDP ASSOCIATE).
+   discovery + relay servers, exit node, `pkg/lapis`.
+10. ✅ **Release prep** (milestone 8): multi-source swarming, introducer removal propagation, aggregate per-peer
+   relay rate caps, exit UDP, audit fixes (below), docs split, release workflow.
+   Audit fixes worth knowing: QUIC stream close aborts blocked writers (§8.4); config RPC edits serialized
+   through `editConfig`; peer callbacks read `n.snap`, never `n.Config()`; introducer/flow-reader goroutines
+   are tracked and joined; manifest containment + offer binding; mapped-IPv6 mesh sources dropped;
+   `ExitAllowed` handles NAT64, IPv4-compatible and site-local addresses.
 
 ---
 
 ## 14. Next milestone (not designed yet)
 
-Milestones 6 (datagram mode, services on the mesh + IPv4 negotiation, transfers) and 7 (roles, host modules,
-exit node, `pkg/lapis`) are done; their decisions are in §8.2, §8.4, §8.8 and §8.9 and their contracts in §9. Candidates for the next milestone, to settle with the maintainer:
+Milestones 6–8 are done; their decisions are in §8.2, §8.4, §8.8 and §8.9 and their contracts in §9. The tree is
+ready for its first release. Candidates for the next milestone, to settle with the maintainer:
 
-1. **Multi-source transfers:** fetch chunks of one manifest from several peers that have them (Bao verified
-   streaming from `lukechampine.com/blake3/bao`), and a transfer "seed" concept.
+1. **Bao verified streaming** (`lukechampine.com/blake3/bao`) so multi-source can verify below chunk size, and
+   a long-lived "seed" role (announce what a device can serve instead of probing).
 2. **UDP sessions across upgrades:** move an open stream-mode UDP session onto datagrams when its peer
-   connection is upgraded from TCP/relay to QUIC (today only new sessions get datagrams).
+   connection is upgraded from TCP/relay to QUIC (today only new sessions get datagrams). Exit UDP
+   associations could use datagram flows too.
 3. **Persisted IPv4 attempt** so a device keeps its negotiated mesh IPv4 address across restarts.
-4. Extras from §13: SOCKS5 UDP ASSOCIATE (could use datagram flows), per-game bridge profiles, mDNS, TUN mode,
-   WireGuard endpoint, WebRTC gateway, firewall helper, internet rendezvous, release workflow.
+4. Extras from §13: per-game bridge profiles, mDNS, TUN mode, WireGuard endpoint, WebRTC gateway, firewall
+   helper, internet rendezvous, WebDAV/Range.

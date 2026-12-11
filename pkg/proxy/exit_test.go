@@ -7,7 +7,9 @@
 package proxy
 
 import (
+	"bytes"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -41,6 +43,22 @@ func TestExitAllowed(t *testing.T) {
 		{"224.0.0.1", false, false},
 		{"ff02::1", false, false},
 		{"255.255.255.255", false, false},
+		// IPv4 inside IPv6: mapped, NAT64 (well-known and local-use) and
+		// the deprecated IPv4-compatible form.
+		{"::ffff:10.0.0.1", false, true},
+		{"::ffff:8.8.8.8", true, true},
+		{"64:ff9b::7f00:1", false, true},
+		{"64:ff9b::c0a8:101", false, true},
+		{"64:ff9b::a9fe:a9fe", false, true},
+		{"64:ff9b::808:808", true, true},
+		{"64:ff9b:1::a00:1", false, true},
+		{"64:ff9b::e000:1", false, false},
+		{"64:ff9b::", false, false},
+		{"::7f00:1", false, false},
+		{"::a00:1", false, false},
+		{"::808:808", false, false},
+		{"fec0::1", false, true},
+		{"fdff:ffff::1", false, true},
 	}
 	for _, tt := range tests {
 		ip := netip.MustParseAddr(tt.ip)
@@ -53,5 +71,37 @@ func TestExitAllowed(t *testing.T) {
 	}
 	if ExitAllowed(netip.Addr{}, true) {
 		t.Error("invalid address allowed")
+	}
+}
+
+func TestExitDatagramFraming(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		port uint16
+	}{{"192.0.2.1", 53}, {"2001:db8::1", 443}, {"example.com", 27015}, {"::ffff:198.51.100.7", 1}} {
+		b, err := appendDatagram(nil, tc.host, tc.port, []byte("payload"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := readDatagram(bytes.NewReader(b), make([]byte, 65535))
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, port, payload, err := parseDatagram(f)
+		want := tc.host
+		if ip, err := netip.ParseAddr(tc.host); err == nil {
+			want = ip.Unmap().String()
+		}
+		if err != nil || host != want || port != tc.port || string(payload) != "payload" {
+			t.Errorf("%+v: got %q %d %q %v", tc, host, port, payload, err)
+		}
+	}
+	if _, err := appendDatagram(nil, strings.Repeat("a", 256), 1, nil); err == nil {
+		t.Error("over-long name accepted")
+	}
+	for _, f := range [][]byte{{}, {1, 1, 2}, {3, 0, 0, 0}, {3, 5, 'a'}, {4, 1}, {9, 0, 0}} {
+		if _, _, _, err := parseDatagram(f); err == nil {
+			t.Errorf("malformed %x accepted", f)
+		}
 	}
 }

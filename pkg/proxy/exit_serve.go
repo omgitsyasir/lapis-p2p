@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -66,7 +67,10 @@ func ServeExit(ctx context.Context, st transport.Stream, opts ExitOptions) error
 		}
 		return errors.New(msg)
 	}
-	if req.V != ExitVersion || req.Host == "" || req.Port == 0 || len(req.Host) > 255 {
+	if req.V == ExitVersion && req.Proto == ExitUDP && req.Host == "" && req.Port == 0 {
+		return serveExitUDP(ctx, st, req, opts)
+	}
+	if req.V != ExitVersion || req.Host == "" || req.Port == 0 || len(req.Host) > 255 || (req.Proto != "" && req.Proto != ExitTCP) {
 		return fail(ExitCodeFailed, "bad request")
 	}
 
@@ -124,4 +128,159 @@ func ServeExit(ctx context.Context, st transport.Stream, opts ExitOptions) error
 	defer stop()
 	pipe(transport.NetConn(st, "exit"), dst)
 	return nil
+}
+
+const (
+	exitUDPIdle     = 2 * time.Minute
+	exitUDPMaxPeers = 4096 // remote endpoints remembered per association
+	exitDNSTTL      = time.Minute
+)
+
+// serveExitUDP serves a UDP association: datagrams from the client go out
+// of one UDP socket to destinations ExitAllowed accepts (names resolved
+// here); replies come back only from endpoints the client has sent to.
+func serveExitUDP(ctx context.Context, st transport.Stream, req ExitRequest, opts ExitOptions) error {
+	pc, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		transport.WriteFrame(st, ExitResponse{Error: "cannot open a UDP socket", Code: ExitCodeFailed})
+		return err
+	}
+	defer pc.Close()
+	if err := transport.WriteFrame(st, ExitResponse{}); err != nil {
+		return err
+	}
+	st.SetDeadline(time.Time{})
+	opts.Logger.Debug("exit UDP association opened")
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { st.Close(); pc.Close() })
+	defer stop()
+
+	var mu sync.Mutex
+	contacted := map[netip.AddrPort]bool{}
+	last := time.Now()
+	touch := func() {
+		mu.Lock()
+		last = time.Now()
+		mu.Unlock()
+	}
+	type dnsEntry struct {
+		addr    netip.Addr
+		expires time.Time
+	}
+	dns := map[string]dnsEntry{}
+	denied := map[string]bool{}
+	deny := func(host string, port uint16, reason string) {
+		key := net.JoinHostPort(host, strconv.Itoa(int(port)))
+		if !denied[key] && len(denied) < 1024 {
+			denied[key] = true
+			if opts.OnDenied != nil {
+				opts.OnDenied(ExitRequest{V: req.V, Host: host, Port: port, Proto: ExitUDP}, reason)
+			}
+		}
+	}
+	resolve := func(host string) (netip.Addr, string) {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if !ExitAllowed(ip, opts.AllowLAN) {
+				return netip.Addr{}, "destination not allowed"
+			}
+			return ip.Unmap(), ""
+		}
+		if e, ok := dns[host]; ok && time.Now().Before(e.expires) {
+			return e.addr, ""
+		}
+		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+		ips, err := opts.Resolve(rctx, host)
+		rcancel()
+		if err != nil || len(ips) == 0 {
+			return netip.Addr{}, ""
+		}
+		for _, ip := range ips {
+			if ExitAllowed(ip, opts.AllowLAN) {
+				if len(dns) >= 1024 {
+					clear(dns)
+				}
+				dns[host] = dnsEntry{ip.Unmap(), time.Now().Add(exitDNSTTL)}
+				return ip.Unmap(), ""
+			}
+		}
+		return netip.Addr{}, host + " resolves only to addresses this exit node does not serve"
+	}
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	// Replies: only from endpoints the client sent to.
+	wg.Go(func() {
+		defer cancel()
+		buf := make([]byte, 65535)
+		var out []byte
+		for {
+			n, from, err := pc.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+			mu.Lock()
+			ok := contacted[from]
+			mu.Unlock()
+			if !ok {
+				continue
+			}
+			touch()
+			if out, err = appendDatagram(out[:0], from.Addr().String(), from.Port(), buf[:n]); err != nil {
+				continue
+			}
+			if _, err := st.Write(out); err != nil {
+				return
+			}
+		}
+	})
+	// Idle timeout.
+	wg.Go(func() {
+		t := time.NewTicker(exitUDPIdle / 4)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				mu.Lock()
+				idle := time.Since(last) > exitUDPIdle
+				mu.Unlock()
+				if idle {
+					cancel()
+					return
+				}
+			}
+		}
+	})
+	buf := make([]byte, 65535)
+	for {
+		f, err := readDatagram(st, buf)
+		if err != nil {
+			return nil
+		}
+		host, port, payload, err := parseDatagram(f)
+		if err != nil || port == 0 {
+			continue
+		}
+		ip, reason := resolve(host)
+		if !ip.IsValid() {
+			if reason != "" {
+				deny(host, port, reason)
+			}
+			continue
+		}
+		dst := netip.AddrPortFrom(ip, port)
+		mu.Lock()
+		if !contacted[dst] && len(contacted) >= exitUDPMaxPeers {
+			clear(contacted)
+		}
+		contacted[dst] = true
+		mu.Unlock()
+		touch()
+		pc.WriteToUDPAddrPort(payload, dst)
+	}
 }

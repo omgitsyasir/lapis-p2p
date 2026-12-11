@@ -251,4 +251,97 @@ func TestIntroducer(t *testing.T) {
 	if s := bob.peer(t, carol); s.IntroducedBy != alice.id().String() {
 		t.Fatalf("status: %+v", s)
 	}
+
+	// Removal propagates: alice adds dave and erin (introduced to bob at
+	// once), bob pins erin with a local edit, then alice removes carol, dave
+	// and erin. Bob drops carol and dave but keeps the pinned erin.
+	dave, _ := identity.Generate()
+	erin, _ := identity.Generate()
+	for _, id := range []identity.DeviceID{dave.DeviceID(), erin.DeviceID()} {
+		if err := alice.c.Call(t.Context(), "v1.peers.add", PeerAddParams{DeviceID: id}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "dave and erin introduced", 10*time.Second, func() bool {
+		_, d := bob.n.Config().Peer(dave.DeviceID())
+		_, e := bob.n.Config().Peer(erin.DeviceID())
+		return d && e
+	})
+	if err := bob.c.Call(t.Context(), "v1.peer.set", PeerSetParams{Peer: erin.DeviceID().String(), Name: new("erin")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := bob.n.Config().Peer(erin.DeviceID()); !p.IntroducedBy.IsEmpty() {
+		t.Fatalf("edited peer not pinned: %+v", p)
+	}
+	for _, id := range []identity.DeviceID{carol.id(), dave.DeviceID(), erin.DeviceID()} {
+		if err := alice.c.Call(t.Context(), "v1.peers.remove", PeerParams{DeviceID: id}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "carol and dave removed on bob", 10*time.Second, func() bool {
+		_, c := bob.n.Config().Peer(carol.id())
+		_, d := bob.n.Config().Peer(dave.DeviceID())
+		return !c && !d
+	})
+	ev = bob.waitEvent(t, events.PeerUnintroduced, nil)
+	if d := ev.Data.(events.PeerIntroducedData); d.Introducer != alice.id().String() {
+		t.Fatalf("unintroduced: %+v", d)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, ok := bob.n.Config().Peer(erin.DeviceID()); !ok {
+		t.Fatal("pinned peer removed by the introducer")
+	}
+	if _, ok := bob.n.Config().Peer(alice.id()); !ok {
+		t.Fatal("the introducer itself was removed")
+	}
+}
+
+// TestIntroducerHandover: a peer that two introducers list is not removed
+// when one of them drops it; the other one becomes its introducer.
+func TestIntroducerHandover(t *testing.T) {
+	disc := func(c *config.Config) { c.DiscoveryServer.Enabled = true }
+	alice := startDaemonWith(t, "alice", daemonOpts{mod: disc})
+	frank := startDaemonWith(t, "frank", daemonOpts{mod: disc})
+	bob := startDaemon(t, "bob", false, 0)
+	carol, _ := identity.Generate()
+	for _, intro := range []*daemon{alice, frank} {
+		if err := intro.c.Call(t.Context(), "v1.peers.add", PeerAddParams{DeviceID: carol.DeviceID()}, nil); err != nil {
+			t.Fatal(err)
+		}
+		intro.addPeerNamed(t, bob, "bob")
+		intro.setRole(t, bob, config.RoleFull)
+		bob.addPeerNamed(t, intro, "intro", intro.addr("quic"))
+		if err := bob.c.Call(t.Context(), "v1.peer.set", PeerSetParams{Peer: intro.id().String(), Introducer: new(true)}, nil); err != nil {
+			t.Fatal(err)
+		}
+		connected(t, intro, bob)
+	}
+	eventually(t, "carol introduced", 10*time.Second, func() bool {
+		_, ok := bob.n.Config().Peer(carol.DeviceID())
+		return ok
+	})
+	// Both lists must have reached bob before alice drops carol.
+	eventually(t, "both lists known", 10*time.Second, func() bool {
+		bob.n.mu.Lock()
+		nw := bob.n.net
+		bob.n.mu.Unlock()
+		nw.host.mu.Lock()
+		defer nw.host.mu.Unlock()
+		return nw.host.introLists[alice.id()][carol.DeviceID()] && nw.host.introLists[frank.id()][carol.DeviceID()]
+	})
+	first, _ := bob.n.Config().Peer(carol.DeviceID())
+	dropper, keeper := alice, frank
+	if first.IntroducedBy == frank.id() {
+		dropper, keeper = frank, alice
+	}
+	if err := dropper.c.Call(t.Context(), "v1.peers.remove", PeerParams{DeviceID: carol.DeviceID()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "carol handed over", 10*time.Second, func() bool {
+		p, ok := bob.n.Config().Peer(carol.DeviceID())
+		if !ok {
+			t.Fatal("peer still listed by another introducer was removed")
+		}
+		return p.IntroducedBy == keeper.id()
+	})
 }

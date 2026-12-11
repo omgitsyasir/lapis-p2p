@@ -38,6 +38,7 @@ type CLI struct {
 	Send         SendCmd         `cmd:"" help:"Send a file or directory to a peer (resumable, delta sync)."`
 	Pull         PullCmd         `cmd:"" help:"Fetch a file or directory from a peer's share."`
 	Transfers    TransfersCmd    `cmd:"" help:"List transfers."`
+	Sources      SourcesCmd      `cmd:"" help:"Add peers with identical content as sources of an incoming transfer."`
 	Approve      ApproveCmd      `cmd:"" help:"Accept an incoming transfer."`
 	Reject       RejectCmd       `cmd:"" help:"Refuse an incoming transfer."`
 	Cancel       CancelCmd       `cmd:"" help:"Stop a transfer in either direction."`

@@ -52,6 +52,7 @@ func (m *Manager) startWorker(id string) {
 
 func (m *Manager) runWorker(ctx context.Context, id string, w *worker) {
 	defer w.cancel()
+	retries := 0
 	for {
 		m.mu.Lock()
 		r := m.recs[id]
@@ -85,9 +86,22 @@ func (m *Manager) runWorker(ctx context.Context, id string, w *worker) {
 			return
 		}
 		// Transient: retry at once if a new connection arrived meanwhile,
+		// after a pause if the connection is still up (a stalled source),
 		// otherwise wait for OnConnected.
-		if c2 := m.opts.Peers.Conn(peer); w.kick || (c2 != nil && c2 != c && c2.Err() == nil) {
+		c2 := m.opts.Peers.Conn(peer)
+		if w.kick || (c2 != nil && c2 != c && c2.Err() == nil) {
 			m.mu.Unlock()
+			continue
+		}
+		if c2 != nil && c2 == c && c.Err() == nil && retries < 3 {
+			retries++
+			m.mu.Unlock()
+			t := time.NewTimer(2 * time.Second)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+			}
 			continue
 		}
 		if r.State == StateActive {
@@ -128,6 +142,8 @@ func (m *Manager) receive(ctx context.Context, c *transport.Conn, id string) err
 	m.persist(r)
 	dir := r.Directory
 	m.mu.Unlock()
+	sw := m.newSwarm(c, r)
+	sw.refresh(ctx)
 
 	for _, d := range man.Dirs {
 		if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(d)), 0o755); err != nil {
@@ -141,7 +157,8 @@ func (m *Manager) receive(ctx context.Context, c *transport.Conn, id string) err
 		if done {
 			continue
 		}
-		if err := m.receiveFile(ctx, c, r, man, dir, i); err != nil {
+		sw.refresh(ctx)
+		if err := m.receiveFile(ctx, sw, r, man, dir, i); err != nil {
 			return err
 		}
 		m.mu.Lock()
@@ -161,7 +178,7 @@ func (m *Manager) receive(ctx context.Context, c *transport.Conn, id string) err
 	name, received, reused := r.Name, r.BytesReceived, r.BytesReused
 	m.mu.Unlock()
 	m.opts.Logger.Info("transfer complete", "id", id, "name", name, "directory", dir, "received", received, "reused", reused)
-	c.Control().SendData(msgDone, 0, idMsg{ID: id})
+	m.notifyDone(c.RemoteID(), id)
 	return nil
 }
 
@@ -190,6 +207,7 @@ func (m *Manager) incomingManifest(ctx context.Context, c *transport.Conn, id st
 	m.mu.Lock()
 	r := m.recs[id]
 	want := r.ManifestHash
+	offered := offerMsg{Name: r.Name, Files: r.Files, Bytes: r.BytesTotal}
 	if man := m.manifests[id]; man != nil {
 		m.mu.Unlock()
 		return man, nil
@@ -215,6 +233,11 @@ func (m *Manager) incomingManifest(ctx context.Context, c *transport.Conn, id st
 	}
 	if err := man.Validate(); err != nil {
 		return nil, permanent("%w", err)
+	}
+	// The manifest must be what was offered (and approved): same name, file
+	// count and size.
+	if man.Name != offered.Name || len(man.Files) != offered.Files || man.TotalSize() != offered.Bytes {
+		return nil, permanent("transfer: manifest does not match the offer")
 	}
 	m.mu.Lock()
 	m.manifests[id] = man
@@ -272,7 +295,7 @@ func (l *limiter) wait(ctx context.Context, n int) {
 // receiveFile completes one file: verify what a previous attempt left,
 // reuse chunks of the existing local copy, pull the rest, check the whole
 // file and rename it into place.
-func (m *Manager) receiveFile(ctx context.Context, c *transport.Conn, r *record, man *Manifest, dir string, i int) error {
+func (m *Manager) receiveFile(ctx context.Context, sw *swarm, r *record, man *Manifest, dir string, i int) error {
 	fe := &man.Files[i]
 	n := len(fe.Chunks)
 	dst := filepath.Join(dir, filepath.FromSlash(fe.Path))
@@ -351,7 +374,7 @@ func (m *Manager) receiveFile(ctx context.Context, c *transport.Conn, r *record,
 	m.mu.Unlock()
 
 	if have.Count() < n {
-		if err := m.pullChunks(ctx, c, r, man, i, f, have, buf); err != nil {
+		if err := m.fetchChunks(ctx, sw, man, i, f, have); err != nil {
 			return err
 		}
 	}
@@ -388,96 +411,6 @@ func (m *Manager) receiveFile(ctx context.Context, c *transport.Conn, r *record,
 		os.Chmod(dst, 0o755)
 	}
 	return nil
-}
-
-// pullChunks asks the sender for the chunks of file i not in have and
-// writes them into f as they arrive.
-func (m *Manager) pullChunks(ctx context.Context, c *transport.Conn, r *record, man *Manifest, i int, f *os.File, have Bitmap, buf []byte) error {
-	fe := &man.Files[i]
-	n := len(fe.Chunks)
-	offs := fe.Offsets()
-	want := NewBitmap(n)
-	for k := range n {
-		if !have.Has(k) {
-			want.Set(k)
-		}
-	}
-	st, err := c.OpenBulk(ctx)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-	stop := context.AfterFunc(ctx, func() { st.Close() })
-	defer stop()
-	if err := writeJSON(st, bulkRequest{V: bulkVersion, Op: opChunks, ID: r.ID, File: i, Want: want}); err != nil {
-		return err
-	}
-	var resp bulkResponse
-	if err := readJSON(st, &resp); err != nil {
-		return err
-	}
-	if resp.Error != "" {
-		return permanent("transfer: sender: %s", resp.Error)
-	}
-
-	lim := limiter{rate: m.opts.RateLimit}
-	lastSave := time.Now()
-	save := func(force bool) {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		r.Chunks[i] = slices.Clone(have)
-		m.recount(r, man)
-		if force || time.Since(lastSave) >= persistEvery {
-			m.persist(r)
-			lastSave = time.Now()
-		}
-		m.progress(r, false)
-	}
-	defer save(true)
-	for {
-		idx, err := readU32(st)
-		if err != nil {
-			return err
-		}
-		switch idx {
-		case endOfChunks:
-			if have.Count() != n {
-				return permanent("transfer: sender skipped chunks of %s", fe.Path)
-			}
-			return nil
-		case chunkError:
-			msg, _ := readBlob(st, 4096)
-			return permanent("transfer: sender: %s", msg)
-		}
-		size, err := readU32(st)
-		if err != nil {
-			return err
-		}
-		k := int(idx)
-		if k >= n || !want.Has(k) || have.Has(k) || size != uint32(fe.Chunks[k].Size) {
-			return permanent("transfer: protocol error: unexpected chunk %d of %s", k, fe.Path)
-		}
-		b := buf[:size]
-		for p := 0; p < len(b); {
-			q := min(readPiece, len(b)-p)
-			if _, err := io.ReadFull(st, b[p:p+q]); err != nil {
-				return err
-			}
-			p += q
-			m.mu.Lock()
-			r.BytesReceived += int64(q)
-			m.mu.Unlock()
-			lim.wait(ctx, q)
-		}
-		if HashOf(b) != fe.Chunks[k].Hash {
-			return permanent("transfer: chunk %d of %s does not match its hash", k, fe.Path)
-		}
-		if _, err := f.WriteAt(b, offs[k]); err != nil {
-			return permanent("transfer: %w", err)
-		}
-		have.Set(k)
-		save(false)
-	}
 }
 
 // cachedManifest returns a loaded or stored manifest without fetching.

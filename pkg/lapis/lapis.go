@@ -399,6 +399,23 @@ func (l *Node) Pull(ctx context.Context, peer, share, dir string) (Transfer, err
 	return t, l.Call(ctx, "v1.transfer.pull", node.TransferPullParams{Peer: peer, Share: share, Directory: dir}, &t)
 }
 
+// PullFrom is Pull from several sources at once: sources are peers holding
+// identical content ("<peer>" for the same share reference, or
+// "<peer>=<share>[/<path>]"); with auto, connected peers are probed too.
+// Chunks are fetched in parallel and fail over between sources.
+func (l *Node) PullFrom(ctx context.Context, peer, share, dir string, sources []string, auto bool) (Transfer, error) {
+	var t Transfer
+	return t, l.Call(ctx, "v1.transfer.pull", node.TransferPullParams{
+		Peer: peer, Share: share, Directory: dir, Sources: sources, AutoSources: auto,
+	}, &t)
+}
+
+// AddSources adds sources to an unfinished incoming transfer.
+func (l *Node) AddSources(ctx context.Context, id string, sources []string, auto bool) (Transfer, error) {
+	var t Transfer
+	return t, l.Call(ctx, "v1.transfer.sources", node.TransferSourcesParams{ID: id, Sources: sources, AutoSources: auto}, &t)
+}
+
 // Transfers lists transfers in both directions.
 func (l *Node) Transfers(ctx context.Context) ([]Transfer, error) {
 	var out []Transfer

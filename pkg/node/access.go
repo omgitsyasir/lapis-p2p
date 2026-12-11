@@ -101,7 +101,11 @@ func peerMethods(n *Node) []control.Method {
 				return peers.Status{}, errAdminLocalOnly(caller)
 			}
 			err = n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
-				return c.UpdatePeer(id, func(pc *config.PeerConfig) error { pc.Role = p.Role; return nil })
+				return c.UpdatePeer(id, func(pc *config.PeerConfig) error {
+					pc.Role = p.Role
+					pc.IntroducedBy = identity.DeviceID{} // edited here: pinned
+					return nil
+				})
 			})
 			if err != nil {
 				return peers.Status{}, rpcErr(err)
@@ -115,6 +119,7 @@ func peerMethods(n *Node) []control.Method {
 			}
 			err = n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
 				return c.UpdatePeer(id, func(pc *config.PeerConfig) error {
+					pc.IntroducedBy = identity.DeviceID{} // edited here: pinned
 					if p.Name != nil {
 						pc.Name = *p.Name
 					}
