@@ -1,0 +1,5 @@
+_upstream/
+*.exe
+/lapis-p2p
+/lapis-p2p-*
+.dev-profiles/
