@@ -26,6 +26,7 @@ type CLI struct {
 	Daemon       DaemonCmd       `cmd:"" help:"Run the daemon for a profile in the foreground."`
 	Status       StatusCmd       `cmd:"" help:"Show the running daemon's status."`
 	Config       ConfigCmd       `cmd:"" help:"Read and modify the profile config."`
+	Peers        PeersCmd        `cmd:"" help:"List, add and remove trusted peers."`
 	Events       EventsCmd       `cmd:"" help:"Stream daemon events (NDJSON with --json)."`
 	Capabilities CapabilitiesCmd `cmd:"" help:"Show what this binary was built with."`
 	Schema       SchemaCmd       `cmd:"" help:"Print JSON Schemas for config, events, RPC and capabilities."`

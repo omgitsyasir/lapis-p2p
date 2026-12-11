@@ -54,6 +54,7 @@ type Node struct {
 	cfg      *config.Config
 	started  time.Time
 	httpAddr string
+	net      *network
 
 	shutdown     chan string
 	shutdownOnce sync.Once
@@ -128,6 +129,9 @@ func (n *Node) SetConfig(c *config.Config, source string) error {
 		return err
 	}
 	n.cfg = c.Clone()
+	if n.net != nil {
+		n.net.peers.SetPeers(n.cfg.Peers)
+	}
 	n.bus.Publish(events.ConfigChanged, events.ConfigChangedData{Source: source})
 	return nil
 }
@@ -191,17 +195,23 @@ func (n *Node) Run(ctx context.Context) error {
 		})
 	}
 
+	if _, err := n.startNetwork(ctx, &wg); err != nil {
+		return err
+	}
+
 	n.mu.Lock()
 	n.started = time.Now()
 	n.mu.Unlock()
+	listen := n.listenAddresses()
 	n.bus.Publish(events.DaemonStarted, events.DaemonStartedData{
-		DeviceID:       n.DeviceID().String(),
-		Profile:        n.paths.Profile,
-		Version:        version.Version,
-		ControlAddress: n.paths.ControlAddress,
-		HTTPAddress:    n.httpAddress(),
+		DeviceID:        n.DeviceID().String(),
+		Profile:         n.paths.Profile,
+		Version:         version.Version,
+		ControlAddress:  n.paths.ControlAddress,
+		HTTPAddress:     n.httpAddress(),
+		ListenAddresses: listen,
 	})
-	n.logger.Info("daemon started", "device", n.DeviceID().String(), "profile", n.paths.Profile, "control", n.paths.ControlAddress)
+	n.logger.Info("daemon started", "device", n.DeviceID().String(), "profile", n.paths.Profile, "control", n.paths.ControlAddress, "listen", listen)
 
 	reason := "signal"
 	select {

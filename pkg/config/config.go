@@ -86,9 +86,20 @@ type MeshConfig struct {
 
 // PeerConfig is a trusted peer, pinned by DeviceID.
 type PeerConfig struct {
-	DeviceID  identity.DeviceID `json:"deviceId"`
-	Name      string            `json:"name,omitempty"`
-	Addresses []string          `json:"addresses" desc:"\"dynamic\" (use discovery) and/or explicit quic://, tcp:// or relay:// URLs."`
+	DeviceID   identity.DeviceID `json:"deviceId"`
+	Name       string            `json:"name,omitempty"`
+	Addresses  []string          `json:"addresses" desc:"\"dynamic\" (use discovery) and/or explicit quic://, tcp:// or relay:// URLs."`
+	AutoAccept bool              `json:"autoAccept,omitempty" desc:"Accept transfers and tunnel requests from this peer without asking (used from Phase 4 on)."`
+}
+
+// HasDynamic reports whether the peer's addresses include "dynamic".
+func (p PeerConfig) HasDynamic() bool {
+	for _, a := range p.Addresses {
+		if a == "dynamic" {
+			return true
+		}
+	}
+	return false
 }
 
 // normalize replaces nil slices with empty ones so JSON output is stable.

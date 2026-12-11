@@ -42,6 +42,12 @@ const (
 	DaemonStopping Type = "daemon.stopping"
 	ConfigChanged  Type = "config.changed"
 	EventsDropped  Type = "events.dropped"
+
+	PeerDiscovered   Type = "peer.discovered"
+	PeerLost         Type = "peer.lost"
+	PeerConnected    Type = "peer.connected"
+	PeerDisconnected Type = "peer.disconnected"
+	PeerRejected     Type = "peer.rejected"
 )
 
 // DaemonStartedData is the payload of DaemonStarted.
@@ -51,6 +57,8 @@ type DaemonStartedData struct {
 	Version        string `json:"version"`
 	ControlAddress string `json:"controlAddress"`
 	HTTPAddress    string `json:"httpAddress,omitempty"`
+	// ListenAddresses are the bound transport URLs (actual ports).
+	ListenAddresses []string `json:"listenAddresses,omitempty"`
 }
 
 // DaemonStoppingData is the payload of DaemonStopping.
@@ -69,6 +77,46 @@ type EventsDroppedData struct {
 	Count uint64 `json:"count"`
 }
 
+// PeerDiscoveredData is the payload of PeerDiscovered. It is emitted for any
+// device seen on the LAN, trusted or not (pairing UIs list nearby devices).
+type PeerDiscoveredData struct {
+	DeviceID   string   `json:"deviceId"`
+	Addresses  []string `json:"addresses"`
+	InstanceID int64    `json:"instanceId" desc:"Random per daemon start; a change means the device restarted."`
+	Source     string   `json:"source" enum:"lan"`
+	Trusted    bool     `json:"trusted"`
+}
+
+// PeerLostData is the payload of PeerLost.
+type PeerLostData struct {
+	DeviceID string `json:"deviceId"`
+	Source   string `json:"source" enum:"lan"`
+}
+
+// PeerConnectedData is the payload of PeerConnected.
+type PeerConnectedData struct {
+	DeviceID      string `json:"deviceId"`
+	Name          string `json:"name,omitempty" desc:"Name the peer announced in its hello."`
+	State         string `json:"state" enum:"connected-lan,connected-wan,relayed"`
+	Transport     string `json:"transport" enum:"quic,tcp"`
+	RemoteAddress string `json:"remoteAddress"`
+	Outbound      bool   `json:"outbound"`
+}
+
+// PeerDisconnectedData is the payload of PeerDisconnected.
+type PeerDisconnectedData struct {
+	DeviceID string `json:"deviceId"`
+	Reason   string `json:"reason"`
+}
+
+// PeerRejectedData is the payload of PeerRejected: a device that is not
+// trusted tried to connect, or presented the wrong identity.
+type PeerRejectedData struct {
+	DeviceID string `json:"deviceId"`
+	Inbound  bool   `json:"inbound"`
+	Reason   string `json:"reason"`
+}
+
 // Descriptor documents one event type.
 type Descriptor struct {
 	Type        Type
@@ -81,6 +129,11 @@ var descriptors = []Descriptor{
 	{DaemonStopping, "The daemon is shutting down.", DaemonStoppingData{}},
 	{ConfigChanged, "The running configuration was replaced and saved.", ConfigChangedData{}},
 	{EventsDropped, "This subscriber was too slow and missed events.", EventsDroppedData{}},
+	{PeerDiscovered, "A device was seen (or restarted) on the LAN.", PeerDiscoveredData{}},
+	{PeerLost, "A LAN device stopped announcing itself.", PeerLostData{}},
+	{PeerConnected, "An authenticated connection to a trusted peer is up.", PeerConnectedData{}},
+	{PeerDisconnected, "The connection to a peer ended.", PeerDisconnectedData{}},
+	{PeerRejected, "A connection was refused during the TLS handshake.", PeerRejectedData{}},
 }
 
 // Descriptors lists every event type this build can emit.

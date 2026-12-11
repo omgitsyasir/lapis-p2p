@@ -92,9 +92,7 @@ func startNode(t *testing.T, p *config.Paths) (*Node, chan error) {
 
 func TestDaemonLifecycle(t *testing.T) {
 	p := testPaths(t)
-	if _, err := Init(p, InitOptions{DeviceName: "a"}); err != nil {
-		t.Fatal(err)
-	}
+	initTestProfile(t, p, "a", false, 0)
 	n, done := startNode(t, p)
 
 	// A second daemon on the same profile is refused.

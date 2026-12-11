@@ -78,9 +78,10 @@ launchers, save syncers, co-op LAN tools, and self-hosted file or game servers.
   `lib/events`, suture, prometheus and slogutil, and the module pulls in the AWS SDK. Copy and adapt leaf packages
   (§7).
 - **Current direct dependencies:** `github.com/alecthomas/kong` (CLI), `github.com/Microsoft/go-winio` (Windows
-  pipes), `golang.org/x/sys`, and `gvisor.dev/gvisor` (pinned).
-- **Approved for upcoming phases** (add to `NOTICE` when they land): `github.com/quic-go/quic-go`,
-  `github.com/calmh/xdr`, `github.com/jackpal/go-nat-pmp`, `github.com/huin/goupnp` (or adapted Syncthing `upnp`),
+  pipes), `golang.org/x/sys`, `golang.org/x/net` (multicast `ipv4`/`ipv6`), `gvisor.dev/gvisor` (pinned),
+  `github.com/quic-go/quic-go` (QUIC, MIT; requires go 1.26), and `github.com/hashicorp/yamux` (MPL-2.0, stream
+  multiplexing over TLS-over-TCP, zero dependencies; added in Phase 2, pending maintainer sign-off).
+- **Approved for upcoming phases** (add to `NOTICE` when they land): `github.com/calmh/xdr`, `github.com/jackpal/go-nat-pmp`, `github.com/huin/goupnp` (or adapted Syncthing `upnp`),
   `github.com/ccding/go-stun`, `github.com/schollz/pake/v3` (or `schollz/pqpake`), `lukechampine.com/blake3`,
   `golang.zx2c4.com/wireguard` (`wireguard` tag only), and `github.com/pion/webrtc/v4` (`webrtc` tag only).
   Ask before adding anything else, especially anything with a large transitive tree.
@@ -119,14 +120,17 @@ pkg/config/             versioned config, defaults, validation, atomic store, mi
 pkg/events/             event envelope + type registry, non-blocking bus, NDJSON encoder, JSON Schema
 pkg/control/            JSON-RPC 2.0/NDJSON server+client, Unix socket / named pipe, loopback HTTP API
 pkg/capabilities/       compiled-feature report and tier; tag_*.go register tagged features
-pkg/mesh/               addressing (all tiers); gVisor netstack (mesh tag) + stub
+pkg/mesh/               addressing, PacketLink (all tiers); gVisor netstack + Pump (mesh tag) + stubs
+pkg/transport/          QUIC + TLS-over-TCP (yamux), DeviceID-pinned mTLS, stream classes, datagrams, shared UDP socket
+pkg/discovery/          LAN multicast discovery (beacon + announcement cache, peer.discovered/lost)
+pkg/peers/              trusted-peer manager: authorize, dial/backoff, duplicate tie-break, RTT, peer events
 pkg/node/               composition root for one profile: Init, Open, Run, RPC methods, RPCSchema
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
 scripts/build.sh        release builds
 .github/workflows/ci.yml
 ```
-Future packages: `pkg/transport`, `pkg/discovery`, `pkg/nat`, `pkg/relay`, `pkg/pair`, `pkg/transfer`,
+Future packages: `pkg/nat`, `pkg/relay`, `pkg/pair`, `pkg/transfer`,
 `pkg/proxy`, `pkg/webrtc`.
 
 ---
@@ -152,7 +156,9 @@ Future packages: `pkg/transport`, `pkg/discovery`, `pkg/nat`, `pkg/relay`, `pkg/
   with existing interfaces and tell the user to pick another `mesh.ipv4Cidr`.
 - **STUN must share the QUIC listener's UDP socket.** Use one `quic.Transport` per address family, and use it to
   listen, to dial, and to send STUN packets (Syncthing's `transportPacketConn` pattern). Outbound dials **must**
-  reuse the listener's transport, or hole punching fails.
+  reuse the listener's transport, or hole punching fails. Implemented: `Transport.PacketConn(family)`.
+  quic-go **drops non-QUIC packets until `ReadNonQUICPacket` has been called once**, so the STUN reader must be
+  running before the first request is sent.
 - **Global discovery** is HTTPS + JSON with **mTLS**: the server derives the DeviceID from the client cert; there
   are no separate signatures. `POST /` announces, `GET /?device=<id>` looks up. Honour `Retry-After`.
 - **Relays** carry TCP byte streams only. Over a relay there are no QUIC datagrams (see §8.2 for the fallback).
@@ -197,8 +203,11 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   carries packets when (a) the connection is relayed, or (b) a packet exceeds the current QUIC datagram limit.
   This is why the virtual link MTU can stay at **1280** (IPv6 minimum, enforced) even on paths where datagrams
   cap out near 1150 bytes.
-- **Bulk vs realtime:** file transfers run on a separate low-priority QUIC connection (or a prioritised stream
-  scheme), so transfers don't add latency to game packets that share congestion control.
+- **Bulk vs realtime (Phase 2 decision):** one connection per peer, with RFC 9218 stream priorities instead of a
+  second connection. Each stream starts with a class byte: control `1` (urgency 0), packets `2` (urgency 1,
+  incremental), bulk `3` (urgency 5, incremental). Over TCP (yamux) there are no priorities; window limits keep
+  control responsive (tested with 8 MiB bulk alongside control traffic). Revisit with a separate low-priority
+  QUIC connection in Phase 5 if shared congestion control hurts game latency under real transfers.
 - The netstack is **inside our process**. The OS and games **cannot see** mesh addresses. Games reach the mesh
   through local port forwards (`tunnel`) and the broadcast bridge (per-game port profiles). A privileged **TUN
   mode** (Wintun/`CAP_NET_ADMIN`) is a later opt-in.
@@ -228,6 +237,32 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - mDNS comes later. It overlaps the beacon, and port 5353 is shared with avahi and the Windows DNS client, so use
   SO_REUSEADDR/SO_REUSEPORT and never bind exclusively.
 
+
+### 8.6 Transport, LAN discovery and peers (Phase 2)
+- TLS 1.3 only, `RequireAnyClientCert`, Ed25519-only peer certs, self-connections refused, and
+  **session tickets disabled** so resumption can never skip the pinning callback. ALPN is checked after the
+  handshake on both QUIC and TCP. The `Authorizer` callback is the single point where pairing (Phase 4) will add a
+  temporary exception; today only configured peers pass, in both directions.
+- Connection setup: the dialer opens the control stream and both sides exchange a JSON `hello`
+  (`deviceName`, `version`, `tier`) with a 10s handshake timeout. Control messages are uint32-length-prefixed
+  JSON `{type, id, data}` (max 1 MiB). Packet-stream frames are uint16-length-prefixed.
+- **Duplicate connections** (simultaneous dial) resolve without negotiation: keep the connection *dialed by the
+  smaller DeviceID*.
+- Peer states: `disconnected`, `dialing`, `connected-lan` (remote IP loopback/private/link-local),
+  `connected-wan`, `relayed` (reserved for Phase 3). Dial order: QUIC before TCP, static addresses before
+  discovered. Backoff 1s→2m doubling with ±20% jitter; LAN discovery of a trusted peer resets it.
+- LAN packet: magic `0x4C503250` ("LP2P") + version byte `1` + JSON `{id, addresses, instance}`, ≤1400 bytes,
+  ≤16 addresses. Unspecified listen hosts are announced as-is (receiver substitutes the source IP) plus concrete
+  interface addresses. Receivers reject hostnames, and loopback addresses from other machines. Devices expire
+  after 3× interval (`peer.lost`); a new `instance` means a restart and re-fires `peer.discovered`. Beacons skip
+  loopback and point-to-point interfaces (e.g. `tailscale0`), which also keeps announcements off VPN tunnels.
+  Missing multicast is a warning, not an error.
+- Listen and discovery settings are read at daemon start (restart to change); the peer list applies live.
+- Config stays **JSON** (`config.json`). TOML was suggested in the Phase 2 brief, but strict unknown-field
+  rejection, JSON Pointer editing and schema generation all depend on JSON; switching needs maintainer agreement.
+- Tests use loopback listeners and a random multicast port on the real group addresses, never the default port,
+  so they don't interact with running daemons. The dev machine runs Tailscale (`100.x`, `fd7a:115c:a1e0::/48`),
+  which confirms the §6 non-collision rules matter in practice.
 ---
 
 ## 9. Control plane contracts (IPC / CLI / config) — implemented in Phase 1
@@ -258,8 +293,10 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Error codes: the JSON-RPC standard set plus `-32001` notCompiled, `-32002` conflict, `-32003` unavailable.
 - Events: after `v1.events.subscribe {types?, buffer?}` the server pushes
   `{"jsonrpc":"2.0","method":"v1.event","params":<Event>}`. Notifications may arrive before the subscribe response.
-- Phase 1 methods: `v1.methods`, `v1.status`, `v1.capabilities`, `v1.config.get|set|unset|replace`,
-  `v1.daemon.shutdown`, `v1.events.subscribe|unsubscribe`. Embedders may add methods via `Node.Mux()` in their own
+- Methods: `v1.methods`, `v1.status`, `v1.capabilities`, `v1.config.get|set|unset|replace`,
+  `v1.daemon.shutdown`, `v1.events.subscribe|unsubscribe`; Phase 2: `v1.peers.list|add|remove|ping`,
+  `v1.discovery.lan`. `v1.status` includes `listen` (bound URLs with real ports), `lanDiscovery`,
+  `peersConnected`, `peersTotal`. Embedders may add methods via `Node.Mux()` in their own
   `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
@@ -271,13 +308,16 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 ### Events (`pkg/events`)
 - Envelope `{seq, time, type, data}`. `seq` increases by one per published event; a gap means the subscriber was
   slow. A slow subscriber then gets `events.dropped {count}` (seq 0) before its next event. Publish never blocks.
-- Current types: `daemon.started`, `daemon.stopping`, `config.changed`, `events.dropped`. Types and fields are a
+- Current types: `daemon.started` (now with `listenAddresses`), `daemon.stopping`, `config.changed`,
+  `events.dropped`, `peer.discovered`, `peer.lost`, `peer.connected`, `peer.disconnected`, `peer.rejected`. Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI
 - Commands: `init`, `daemon [--init]`, `status`, `config show|get|set|unset|path|validate`,
+  `peers [list] | add <id> [--name] [--addr ...] [--no-discovery] [--auto-accept] | remove <id>`,
   `events [-t types]`, `capabilities`, `schema [all|config|events|rpc|capabilities]`, `version`.
-  Later: `peers`, `pair`, `send`, `pull`, `tunnel`, `proxy`. Don't add stub commands before they work.
+  `peers add/remove` go through the daemon when it holds the lock, otherwise edit config offline (same rule as
+  `config set`). Later: `pair`, `send`, `pull`, `tunnel`, `proxy`. Don't add stub commands before they work.
 - `--json`: stdout carries **only** machine output, either one JSON object or NDJSON for streams (`daemon --json`
   streams every event, `events --json`). Logs go to stderr (JSON-formatted in `--json` mode). Errors in `--json`
   mode are `{"error":{"kind","exitCode","message"}}` on stdout, even for parse errors.
@@ -358,8 +398,9 @@ scripts/build.sh                                  # all tiers × targets
 1. ✅ **Foundation:** version, identity, config/profiles/schema, events, control (socket/pipe + HTTP), capabilities,
    mesh addressing + netstack scaffold, node (init/run/RPC), CLI
    (`init`/`daemon`/`status`/`config`/`events`/`capabilities`/`schema`/`version`), CI, build script.
-2. **Transport + LAN:** QUIC (datagrams on) / TCP+TLS with ALPN `lapis-p2p/1` and DeviceID pinning, transport
-   registry, multicast beacon, `peers` add/list/remove, connection events.
+2. ✅ **Transport + LAN:** QUIC (datagrams on) / TCP+TLS(yamux) with ALPN `lapis-p2p/1` and DeviceID pinning,
+   stream classes + priorities, datagram→stream packet fallback, multicast beacon (v4+v6), peer manager with
+   backoff and duplicate tie-break, `peers` add/list/remove, peer events, `mesh.Pump` over a peer connection.
 3. **Internet reachability:** STUN on the QUIC socket, UPnP/NAT-PMP, global discovery client, relay client,
    connection ranking (LAN > direct > relay).
 4. **Pairing:** invite tokens, LAN PAKE, channel binding, `pair`.

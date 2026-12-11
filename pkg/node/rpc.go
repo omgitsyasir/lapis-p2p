@@ -16,7 +16,10 @@ import (
 	"github.com/omgitsyasir/lapis-p2p/pkg/capabilities"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
+	"github.com/omgitsyasir/lapis-p2p/pkg/discovery"
+	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/mesh"
+	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
 	"github.com/omgitsyasir/lapis-p2p/pkg/version"
 )
 
@@ -31,6 +34,10 @@ type Status struct {
 	UptimeSeconds  int64       `json:"uptimeSeconds"`
 	ControlAddress string      `json:"controlAddress"`
 	HTTPAddress    string      `json:"httpAddress,omitempty"`
+	Listen         []string    `json:"listen" desc:"Bound transport URLs with actual ports."`
+	LANDiscovery   bool        `json:"lanDiscovery"`
+	PeersConnected int         `json:"peersConnected"`
+	PeersTotal     int         `json:"peersTotal"`
 	Mesh           MeshAddress `json:"mesh"`
 }
 
@@ -55,6 +62,24 @@ type ConfigSetParams struct {
 // ConfigReplaceParams replaces the whole config.
 type ConfigReplaceParams struct {
 	Config *config.Config `json:"config"`
+}
+
+// PeerAddParams adds a trusted peer.
+type PeerAddParams struct {
+	DeviceID   identity.DeviceID `json:"deviceId"`
+	Name       string            `json:"name,omitempty"`
+	Addresses  []string          `json:"addresses,omitempty" desc:"Default [\"dynamic\"] (LAN/global discovery)."`
+	AutoAccept bool              `json:"autoAccept,omitempty"`
+}
+
+// PeerParams names one peer.
+type PeerParams struct {
+	DeviceID identity.DeviceID `json:"deviceId"`
+}
+
+// PingResult is the result of v1.peers.ping.
+type PingResult struct {
+	RTTMillis float64 `json:"rttMillis"`
 }
 
 // OK is a generic acknowledgement.
@@ -107,6 +132,47 @@ func newMux(n *Node) *control.Mux {
 			}
 			return OK{true}, nil
 		}),
+		control.Typed("v1.peers.list", "Configured peers with live connection state.", func(context.Context, struct{}) ([]peers.Status, error) {
+			return n.peerList(), nil
+		}),
+		control.Typed("v1.peers.add", "Trust a peer (persisted); it is dialed when discovered or via static addresses.", func(_ context.Context, p PeerAddParams) (peers.Status, error) {
+			if p.DeviceID.IsEmpty() {
+				return peers.Status{}, control.Errorf(control.CodeInvalidParams, "deviceId is required")
+			}
+			if p.DeviceID == n.DeviceID() {
+				return peers.Status{}, control.Errorf(control.CodeInvalidParams, "cannot add this device as its own peer")
+			}
+			pc := config.PeerConfig{DeviceID: p.DeviceID, Name: p.Name, Addresses: p.Addresses, AutoAccept: p.AutoAccept}
+			c, err := n.Config().AddPeer(pc)
+			if err != nil {
+				return peers.Status{}, invalid(err)
+			}
+			if err := n.SetConfig(c, "rpc"); err != nil {
+				return peers.Status{}, err
+			}
+			return n.peerStatus(p.DeviceID), nil
+		}),
+		control.Typed("v1.peers.remove", "Stop trusting a peer and drop its connection.", func(_ context.Context, p PeerParams) (OK, error) {
+			c, err := n.Config().RemovePeer(p.DeviceID)
+			if err != nil {
+				return OK{}, invalid(err)
+			}
+			return OK{true}, n.SetConfig(c, "rpc")
+		}),
+		control.Typed("v1.peers.ping", "Measure round-trip time to a connected peer over its control stream.", func(ctx context.Context, p PeerParams) (PingResult, error) {
+			m := n.Peers()
+			if m == nil {
+				return PingResult{}, control.Errorf(control.CodeUnavailable, "networking is not running")
+			}
+			rtt, err := m.Ping(ctx, p.DeviceID)
+			if errors.Is(err, peers.ErrNotConnected) {
+				return PingResult{}, control.Errorf(control.CodeUnavailable, "%v", err)
+			}
+			return PingResult{RTTMillis: float64(rtt.Microseconds()) / 1000}, err
+		}),
+		control.Typed("v1.discovery.lan", "Devices currently announcing themselves on the LAN, trusted or not.", func(context.Context, struct{}) ([]discovery.Entry, error) {
+			return n.LANDevices(), nil
+		}),
 		control.Typed("v1.daemon.shutdown", "Stop the daemon gracefully.", func(context.Context, struct{}) (OK, error) {
 			n.Shutdown("rpc")
 			return OK{true}, nil
@@ -133,7 +199,15 @@ func (n *Node) status() Status {
 		StartedAt:      started.UTC(),
 		ControlAddress: n.paths.ControlAddress,
 		HTTPAddress:    n.httpAddress(),
+		Listen:         n.listenAddresses(),
+		LANDiscovery:   cfg.Discovery.Local.Enabled,
 		Mesh:           MeshAddress{Enabled: cfg.Mesh.Enabled},
+	}
+	for _, p := range n.peerList() {
+		st.PeersTotal++
+		if p.ConnectedAt != nil {
+			st.PeersConnected++
+		}
 	}
 	if !started.IsZero() {
 		st.UptimeSeconds = int64(time.Since(started).Seconds())
@@ -149,6 +223,29 @@ func (n *Node) status() Status {
 		}
 	}
 	return st
+}
+
+// peerList returns live peer status, or config-only status before networking starts.
+func (n *Node) peerList() []peers.Status {
+	if m := n.Peers(); m != nil {
+		return m.List()
+	}
+	out := []peers.Status{}
+	for _, p := range n.Config().Peers {
+		out = append(out, peers.StatusFromConfig(p))
+	}
+	peers.SortStatuses(out)
+	return out
+}
+
+func (n *Node) peerStatus(id identity.DeviceID) peers.Status {
+	if m := n.Peers(); m != nil {
+		if s, ok := m.Get(id); ok {
+			return s
+		}
+	}
+	p, _ := n.Config().Peer(id)
+	return peers.StatusFromConfig(p)
 }
 
 // RPCSchema returns the JSON Schema of every control method a daemon serves,

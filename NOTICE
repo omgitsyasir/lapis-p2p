@@ -16,6 +16,9 @@ Syncthing (https://syncthing.net) — MPL-2.0
     pkg/identity/deviceid.go  (lib/protocol/deviceid.go)
     pkg/identity/luhn.go      (lib/protocol/luhn.go)
     pkg/identity/cert.go      (lib/tlsutil/tlsutil.go)
+    pkg/transport/packetconn.go  (lib/connections/quic_misc.go)
+    pkg/discovery/beacon.go   (lib/beacon/multicast.go)
+    pkg/discovery/local.go    (lib/discover/local.go)
 
 wireguard-go (https://git.zx2c4.com/wireguard-go) — MIT
   Copyright (C) 2017-2025 WireGuard LLC.
@@ -36,7 +39,14 @@ go-winio (https://github.com/microsoft/go-winio) — MIT
 kong (https://github.com/alecthomas/kong) — MIT
   Copyright (C) 2018 Alec Thomas. Command-line parsing.
 
-Go extended libraries golang.org/x/sys, golang.org/x/time — BSD-3-Clause
+quic-go (https://github.com/quic-go/quic-go) — MIT
+  Copyright (c) 2016 the quic-go authors & Google, Inc. QUIC transport.
+
+yamux (https://github.com/hashicorp/yamux) — MPL-2.0
+  Copyright (c) 2014 HashiCorp, Inc. Stream multiplexing over TLS-over-TCP.
+
+Go extended libraries golang.org/x/sys, golang.org/x/time, golang.org/x/net,
+golang.org/x/crypto — BSD-3-Clause
   Copyright 2009 The Go Authors.
 
 google/btree (https://github.com/google/btree) — Apache License 2.0

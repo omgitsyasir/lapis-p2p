@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 )
 
 const testPeer = "P56IOI7-MZJNU2Y-IQGDREY-DM2MGTI-MGL3BXN-PQ6W5BM-TBBZ4TJ-XZWICQ2"
@@ -207,4 +209,38 @@ func TestSchemaMentionsAllTopLevelFields(t *testing.T) {
 			t.Errorf("schema missing %q", k)
 		}
 	}
+}
+
+func TestAddRemovePeer(t *testing.T) {
+	id, _ := identity.ParseDeviceID(testPeer)
+	c, err := Default().AddPeer(PeerConfig{DeviceID: id, Name: "deck"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, ok := c.Peer(id)
+	if !ok || !p.HasDynamic() {
+		t.Fatalf("peer not added with dynamic default: %+v", p)
+	}
+	if _, err := c.AddPeer(PeerConfig{DeviceID: id}); !errors.Is(err, ErrPeerExists) {
+		t.Fatalf("duplicate add: %v", err)
+	}
+	if _, err := c.AddPeer(PeerConfig{DeviceID: testID(t), Addresses: []string{"http://x:1"}}); err == nil {
+		t.Fatal("invalid address accepted")
+	}
+	c2, err := c.RemovePeer(id)
+	if err != nil || len(c2.Peers) != 0 || len(c.Peers) != 1 {
+		t.Fatalf("remove: %v peers=%d original=%d", err, len(c2.Peers), len(c.Peers))
+	}
+	if _, err := c2.RemovePeer(id); !errors.Is(err, ErrPeerNotFound) {
+		t.Fatalf("remove missing: %v", err)
+	}
+}
+
+func testID(t *testing.T) identity.DeviceID {
+	t.Helper()
+	id, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id.DeviceID()
 }

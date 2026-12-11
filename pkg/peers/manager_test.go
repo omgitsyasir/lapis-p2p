@@ -1,0 +1,239 @@
+// Copyright (C) 2026 The lapis-p2p Authors.
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package peers
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/omgitsyasir/lapis-p2p/pkg/config"
+	"github.com/omgitsyasir/lapis-p2p/pkg/events"
+	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
+	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
+)
+
+type tnode struct {
+	id  *identity.Identity
+	m   *Manager
+	tr  *transport.Transport
+	bus *events.Bus
+	sub *events.Subscription
+}
+
+func newTNode(t *testing.T, name string) *tnode {
+	t.Helper()
+	id, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &tnode{id: id, bus: events.NewBus()}
+	n.sub = n.bus.Subscribe(256)
+	n.m = New(Options{
+		Self: id.DeviceID(), Bus: n.bus,
+		BackoffMin: 100 * time.Millisecond, BackoffMax: time.Second, PingInterval: time.Hour,
+		DialTimeout: 3 * time.Second,
+	})
+	n.tr, err = transport.New(transport.Options{
+		Identity:  id,
+		Listen:    []string{"quic://127.0.0.1:0", "tcp://127.0.0.1:0"},
+		Authorize: n.m.Authorize,
+		OnReject:  n.m.OnReject,
+		Hello:     func() transport.Hello { return transport.Hello{DeviceName: name} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.m.SetDialer(n.tr)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{}, 2)
+	go func() { n.tr.Serve(ctx, n.m.Attach); done <- struct{}{} }()
+	go func() { n.m.Run(ctx); done <- struct{}{} }()
+	t.Cleanup(func() { cancel(); <-done; <-done })
+	return n
+}
+
+func (n *tnode) addr(scheme string) string {
+	for _, a := range n.tr.ListenAddrs() {
+		if strings.HasPrefix(a, scheme) {
+			return a
+		}
+	}
+	panic(scheme)
+}
+
+// trust adds other to n's peer list with the given addresses.
+func (n *tnode) trust(other *tnode, addrs ...string) {
+	cur := n.m.List()
+	var list []config.PeerConfig
+	for _, s := range cur {
+		id, _ := identity.ParseDeviceID(s.DeviceID)
+		list = append(list, config.PeerConfig{DeviceID: id, Name: s.Name, Addresses: s.Addresses})
+	}
+	list = append(list, config.PeerConfig{DeviceID: other.id.DeviceID(), Name: "peer", Addresses: addrs})
+	n.m.SetPeers(list)
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func connected(n, other *tnode) func() bool {
+	return func() bool {
+		s, ok := n.m.Get(other.id.DeviceID())
+		return ok && s.State == StateConnectedLAN
+	}
+}
+
+func TestConnectAndPing(t *testing.T) {
+	a, b := newTNode(t, "alice"), newTNode(t, "bob")
+	b.trust(a) // b accepts a but never dials (no addresses)
+	a.trust(b, b.addr("quic"))
+	waitFor(t, "a→b connected", connected(a, b))
+	waitFor(t, "b sees a", connected(b, a))
+
+	s, _ := a.m.Get(b.id.DeviceID())
+	if s.Transport != "quic" || !s.Datagrams || !s.Outbound || s.RemoteName != "bob" || s.ConnectedAt == nil {
+		t.Fatalf("status: %+v", s)
+	}
+	rtt, err := a.m.Ping(t.Context(), b.id.DeviceID())
+	if err != nil || rtt <= 0 {
+		t.Fatalf("ping: %v %v", rtt, err)
+	}
+	if s, _ := a.m.Get(b.id.DeviceID()); s.RTTMillis <= 0 {
+		t.Fatal("RTT not recorded")
+	}
+}
+
+func TestTCPOnlyPeer(t *testing.T) {
+	a, b := newTNode(t, "alice"), newTNode(t, "bob")
+	b.trust(a)
+	a.trust(b, b.addr("tcp"))
+	waitFor(t, "connected over tcp", connected(a, b))
+	if s, _ := a.m.Get(b.id.DeviceID()); s.Transport != "tcp" || s.Datagrams {
+		t.Fatalf("status: %+v", s)
+	}
+}
+
+func TestSimultaneousDialKeepsOneConnection(t *testing.T) {
+	a, b := newTNode(t, "alice"), newTNode(t, "bob")
+	a.trust(b, b.addr("quic"))
+	b.trust(a, a.addr("quic"))
+	waitFor(t, "both connected", func() bool { return connected(a, b)() && connected(b, a)() })
+	// Let any duplicate resolution settle, then both sides must hold the same connection.
+	time.Sleep(300 * time.Millisecond)
+	ca, cb := a.m.Conn(b.id.DeviceID()), b.m.Conn(a.id.DeviceID())
+	if ca == nil || cb == nil {
+		t.Fatal("connection lost during duplicate resolution")
+	}
+	if ca.LocalAddr().String() != cb.RemoteAddr().String() || ca.RemoteAddr().String() != cb.LocalAddr().String() {
+		t.Fatalf("sides kept different connections: a %v→%v, b %v→%v", ca.LocalAddr(), ca.RemoteAddr(), cb.LocalAddr(), cb.RemoteAddr())
+	}
+	// The survivor is the one dialed by the smaller DeviceID.
+	smaller := a
+	if b.id.DeviceID().Compare(a.id.DeviceID()) < 0 {
+		smaller = b
+	}
+	if c := smaller.m.Conn(otherOf(smaller, a, b).id.DeviceID()); !c.Outbound() {
+		t.Fatal("kept connection was not dialed by the smaller DeviceID")
+	}
+}
+
+func otherOf(n, a, b *tnode) *tnode {
+	if n == a {
+		return b
+	}
+	return a
+}
+
+func TestReconnectAfterDrop(t *testing.T) {
+	a, b := newTNode(t, "alice"), newTNode(t, "bob")
+	b.trust(a)
+	a.trust(b, b.addr("quic"))
+	waitFor(t, "connected", connected(a, b))
+	first := a.m.Conn(b.id.DeviceID())
+	first.Close("simulated drop")
+	waitFor(t, "reconnected", func() bool {
+		c := a.m.Conn(b.id.DeviceID())
+		return c != nil && c != first && c.Err() == nil
+	})
+	var sawDisconnect bool
+	for len(a.sub.C()) > 0 {
+		if ev := <-a.sub.C(); ev.Type == events.PeerDisconnected {
+			sawDisconnect = true
+		}
+	}
+	if !sawDisconnect {
+		t.Fatal("no peer.disconnected event")
+	}
+}
+
+func TestRemovePeerDisconnectsAndRejects(t *testing.T) {
+	a, b := newTNode(t, "alice"), newTNode(t, "bob")
+	b.trust(a)
+	a.trust(b, b.addr("quic"))
+	waitFor(t, "connected", connected(a, b))
+	b.m.SetPeers(nil)
+	waitFor(t, "a sees disconnect", func() bool {
+		s, _ := a.m.Get(b.id.DeviceID())
+		return s.State != StateConnectedLAN
+	})
+	if err := b.m.Authorize(a.id.DeviceID(), true); !errors.Is(err, ErrNotTrusted) {
+		t.Fatalf("removed peer still authorized: %v", err)
+	}
+	// a keeps redialing and b keeps refusing, publishing peer.rejected.
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case ev := <-b.sub.C():
+			if ev.Type == events.PeerRejected && ev.Data.(events.PeerRejectedData).DeviceID == a.id.DeviceID().String() {
+				return
+			}
+		case <-deadline:
+			t.Fatal("no peer.rejected after removal")
+		}
+	}
+}
+
+func TestBackoffGrows(t *testing.T) {
+	a := newTNode(t, "alice")
+	// A port nobody listens on.
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	dead := "tcp://" + l.Addr().String()
+	l.Close()
+	ghost, _ := identity.Generate()
+	a.m.SetPeers([]config.PeerConfig{{DeviceID: ghost.DeviceID(), Addresses: []string{dead}}})
+
+	var gaps []time.Duration
+	var last time.Time
+	waitFor(t, "three failed attempts", func() bool {
+		s, _ := a.m.Get(ghost.DeviceID())
+		if s.NextDialAt != nil && !s.NextDialAt.Equal(last) {
+			if !last.IsZero() {
+				gaps = append(gaps, s.NextDialAt.Sub(last))
+			}
+			last = *s.NextDialAt
+		}
+		return len(gaps) >= 2
+	})
+	if gaps[1] <= gaps[0] {
+		t.Fatalf("backoff did not grow: %v", gaps)
+	}
+	if s, _ := a.m.Get(ghost.DeviceID()); s.LastError == "" || s.State != StateDisconnected {
+		t.Fatalf("status after failures: %+v", s)
+	}
+}
