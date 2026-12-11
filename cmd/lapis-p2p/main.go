@@ -34,6 +34,12 @@ type CLI struct {
 	Disconnect   DisconnectCmd   `cmd:"" help:"Close a local forward."`
 	Pair         PairCmd         `cmd:"" help:"Show a pairing code (or invite) for another device to accept."`
 	Accept       AcceptCmd       `cmd:"" help:"Pair with the device that showed a code or invite."`
+	Send         SendCmd         `cmd:"" help:"Send a file or directory to a peer (resumable, delta sync)."`
+	Pull         PullCmd         `cmd:"" help:"Fetch a file or directory from a peer's share."`
+	Transfers    TransfersCmd    `cmd:"" help:"List transfers."`
+	Approve      ApproveCmd      `cmd:"" help:"Accept an incoming transfer."`
+	Reject       RejectCmd       `cmd:"" help:"Refuse an incoming transfer."`
+	Cancel       CancelCmd       `cmd:"" help:"Stop a transfer in either direction."`
 	Events       EventsCmd       `cmd:"" help:"Stream daemon events (NDJSON with --json)."`
 	Capabilities CapabilitiesCmd `cmd:"" help:"Show what this binary was built with."`
 	Schema       SchemaCmd       `cmd:"" help:"Print JSON Schemas for config, events, RPC and capabilities."`

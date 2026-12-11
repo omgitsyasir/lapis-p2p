@@ -33,6 +33,8 @@ type Config struct {
 	Forwards   []ForwardConfig `json:"forwards" desc:"Persisted local port forwards to peers' services (lapis-p2p connect --persist)."`
 	Bridges    []BridgeConfig  `json:"bridges" desc:"UDP broadcast/multicast discovery bridges (LAN games)."`
 	Proxy      ProxyConfig     `json:"proxy"`
+	Shares     []ShareConfig   `json:"shares" desc:"Local files or directories peers may pull (lapis-p2p pull)."`
+	Transfer   TransferConfig  `json:"transfer"`
 	// Extensions holds opaque data owned by embedding applications. Keys should
 	// be reverse-DNS names (com.example.launcher). lapis-p2p never interprets it.
 	Extensions map[string]json.RawMessage `json:"extensions,omitempty" desc:"Opaque data owned by embedding applications, keyed by reverse-DNS name."`
@@ -137,6 +139,14 @@ func (c *Config) normalize() {
 	}
 	if c.Proxy.Address == "" {
 		c.Proxy.Address = DefaultProxyAddress
+	}
+	if c.Shares == nil {
+		c.Shares = []ShareConfig{}
+	}
+	for i := range c.Shares {
+		if c.Shares[i].Allow == nil {
+			c.Shares[i].Allow = []identity.DeviceID{}
+		}
 	}
 	for i := range c.Peers {
 		if c.Peers[i].Addresses == nil {

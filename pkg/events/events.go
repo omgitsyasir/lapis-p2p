@@ -61,6 +61,14 @@ const (
 	ServiceDenied    Type = "service.denied"
 	ForwardFailed    Type = "forward.failed"
 	BridgeDropped    Type = "bridge.dropped"
+
+	MeshIPv4Changed Type = "mesh.ipv4.changed"
+
+	TransferOffered   Type = "transfer.offered"
+	TransferAccepted  Type = "transfer.accepted"
+	TransferProgress  Type = "transfer.progress"
+	TransferCompleted Type = "transfer.completed"
+	TransferFailed    Type = "transfer.failed"
 )
 
 // DaemonStartedData is the payload of DaemonStarted.
@@ -158,6 +166,12 @@ var descriptors = []Descriptor{
 	{ServiceDenied, "A peer asked for a service it may not use (or that does not exist).", ServiceDeniedData{}},
 	{ForwardFailed, "A local connection to a forward could not reach the peer's service.", ForwardFailedData{}},
 	{BridgeDropped, "Bridge packets were dropped by the rate limit (reported at most every 10s).", BridgeDroppedData{}},
+	{TransferOffered, "A peer offered files to this device; approve or reject unless it was accepted automatically.", TransferOfferedData{}},
+	{TransferAccepted, "A transfer was accepted and chunks are moving (either direction).", TransferData{}},
+	{TransferProgress, "Transfer progress (at most every 500ms per transfer).", TransferData{}},
+	{TransferCompleted, "Every file of a transfer is verified and in place.", TransferData{}},
+	{TransferFailed, "A transfer ended without completing: failed, cancelled or rejected (by either side).", TransferFailedData{}},
+	{MeshIPv4Changed, "This device moved to another mesh IPv4 address because a peer with a smaller DeviceID claimed the same one.", MeshIPv4ChangedData{}},
 }
 
 // NATChangedData is the payload of NATChanged.
@@ -246,6 +260,7 @@ type ServiceEntry struct {
 	Protocols []string `json:"protocols"`
 	Port      uint16   `json:"port" desc:"First target port on the exposing device."`
 	Count     int      `json:"count" desc:"Number of consecutive ports."`
+	Mode      string   `json:"mode,omitempty" enum:"stream,datagram" desc:"Default UDP delivery for forwards to this service."`
 }
 
 // ServicesManifestData is the payload of ServicesManifest.
@@ -256,9 +271,10 @@ type ServicesManifestData struct {
 
 // ServiceDeniedData is the payload of ServiceDenied.
 type ServiceDeniedData struct {
-	DeviceID string `json:"deviceId"`
+	DeviceID string `json:"deviceId" desc:"Empty when a mesh caller's address belongs to no trusted peer."`
 	Service  string `json:"service"`
 	Proto    string `json:"proto"`
+	Mesh     bool   `json:"mesh,omitempty" desc:"The request came over the mesh netstack rather than a service stream."`
 }
 
 // ForwardFailedData is the payload of ForwardFailed.
@@ -274,4 +290,44 @@ type ForwardFailedData struct {
 type BridgeDroppedData struct {
 	Bridge string `json:"bridge"`
 	Count  int    `json:"count"`
+}
+
+// MeshIPv4ChangedData is the payload of MeshIPv4Changed.
+type MeshIPv4ChangedData struct {
+	Address  string `json:"address"`
+	Previous string `json:"previous"`
+	DeviceID string `json:"deviceId,omitempty" desc:"The peer whose claim caused the move, when known."`
+}
+
+// TransferOfferedData is the payload of TransferOffered.
+type TransferOfferedData struct {
+	ID         string `json:"id"`
+	DeviceID   string `json:"deviceId"`
+	Name       string `json:"name"`
+	Files      int    `json:"files"`
+	Bytes      int64  `json:"bytes"`
+	Share      string `json:"share,omitempty" desc:"Set when this device pulled from that share."`
+	AutoAccept bool   `json:"autoAccept,omitempty" desc:"Accepted without asking (the peer has autoAccept, or this device pulled it)."`
+}
+
+// TransferData is the payload of TransferAccepted, TransferProgress and TransferCompleted.
+type TransferData struct {
+	ID            string `json:"id"`
+	Direction     string `json:"direction" enum:"in,out"`
+	DeviceID      string `json:"deviceId"`
+	Name          string `json:"name"`
+	BytesTotal    int64  `json:"bytesTotal"`
+	BytesDone     int64  `json:"bytesDone" desc:"Receiving: verified bytes in place. Sending: chunk bytes sent."`
+	BytesReceived int64  `json:"bytesReceived,omitempty" desc:"Chunk bytes read from the network."`
+	BytesReused   int64  `json:"bytesReused,omitempty" desc:"Bytes taken from local files with the same content instead of the network."`
+}
+
+// TransferFailedData is the payload of TransferFailed.
+type TransferFailedData struct {
+	ID        string `json:"id"`
+	Direction string `json:"direction" enum:"in,out"`
+	DeviceID  string `json:"deviceId"`
+	Name      string `json:"name,omitempty"`
+	State     string `json:"state" enum:"failed,cancelled,rejected"`
+	Reason    string `json:"reason,omitempty"`
 }

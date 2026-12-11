@@ -29,4 +29,9 @@ func (*Stack) ListenTCP(uint16) (net.Listener, error)       { return nil, ErrNot
 func (*Stack) DialTCP(context.Context, netip.AddrPort) (net.Conn, error) {
 	return nil, ErrNotCompiled
 }
-func (*Stack) Close() error { return nil }
+func (*Stack) Close() error                             { return nil }
+func (*Stack) IPv6() netip.Addr                         { return netip.Addr{} }
+func (*Stack) IPv4() netip.Addr                         { return netip.Addr{} }
+func (*Stack) SetIPv4(netip.Addr) error                 { return ErrNotCompiled }
+func (*Stack) ListenUDP(uint16) (net.PacketConn, error) { return nil, ErrNotCompiled }
+func (*Stack) DialUDP(netip.AddrPort) (net.Conn, error) { return nil, ErrNotCompiled }

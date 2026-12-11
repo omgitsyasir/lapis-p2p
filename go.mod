@@ -11,11 +11,13 @@ require (
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c
+	lukechampine.com/blake3 v1.5.3
 )
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/google/btree v1.1.2 // indirect
+	github.com/klauspost/cpuid/v2 v2.0.9 // indirect
 	github.com/tscholl2/siec v0.0.0-20240310163802-c2c6f6198406 // indirect
 	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/time v0.7.0 // indirect

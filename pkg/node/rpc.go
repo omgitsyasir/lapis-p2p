@@ -52,6 +52,7 @@ type Status struct {
 	MeshRunning       bool                     `json:"meshRunning" desc:"The mesh netstack and router are running (mesh.enabled and the mesh build tag)."`
 	ProxyAddress      string                   `json:"proxyAddress,omitempty" desc:"Bound SOCKS5/HTTP proxy address, when running."`
 	Forwards          int                      `json:"forwards"`
+	Transfers         int                      `json:"transfers" desc:"Transfers not finished yet (either direction)."`
 }
 
 // ExposeParams exposes (or replaces) a local service.
@@ -61,6 +62,7 @@ type ExposeParams struct {
 	Protocols       []string            `json:"protocols,omitempty" desc:"Default [\"tcp\"]."`
 	Allow           []identity.DeviceID `json:"allow,omitempty"`
 	AllowAllTrusted bool                `json:"allowAllTrusted,omitempty"`
+	Mode            string              `json:"mode,omitempty" enum:"stream,datagram" desc:"Default UDP delivery announced to peers; default stream."`
 }
 
 // ServiceNameParams names an exposed service.
@@ -76,6 +78,7 @@ type ConnectParams struct {
 	Listen                string   `json:"listen,omitempty" desc:"Loopback host:port[-last]; default: the service's own ports on 127.0.0.1 (from the manifest)."`
 	Persist               bool     `json:"persist,omitempty" desc:"Store in config.json and restore at start (needs fixed ports)."`
 	ConnectTimeoutSeconds int      `json:"connectTimeoutSeconds,omitempty"`
+	Mode                  string   `json:"mode,omitempty" enum:"stream,datagram" desc:"UDP delivery; default: what the service announces, else stream."`
 }
 
 // DisconnectParams closes a forward.
@@ -119,6 +122,7 @@ type MeshAddress struct {
 	Enabled       bool   `json:"enabled"`
 	IPv6          string `json:"ipv6"`
 	IPv4Candidate string `json:"ipv4Candidate" desc:"First-choice IPv4 address; the final one is negotiated with peers."`
+	IPv4          string `json:"ipv4,omitempty" desc:"IPv4 address in use while the mesh runs (differs from ipv4Candidate after a collision)."`
 }
 
 // ConfigPathParams addresses part of the config by dotted path or JSON Pointer.
@@ -306,7 +310,7 @@ func newMux(n *Node) *control.Mux {
 			return n.servicesList(), nil
 		}),
 		control.Typed("v1.services.expose", "Expose a local TCP/UDP endpoint to allowed peers (persisted; replaces a service of the same name).", func(_ context.Context, p ExposeParams) (config.ServiceConfig, error) {
-			s := config.ServiceConfig{Name: p.Name, Target: p.Target, Protocols: p.Protocols, Allow: p.Allow, AllowAllTrusted: p.AllowAllTrusted}
+			s := config.ServiceConfig{Name: p.Name, Target: p.Target, Protocols: p.Protocols, Allow: p.Allow, AllowAllTrusted: p.AllowAllTrusted, Mode: p.Mode}
 			if len(s.Protocols) == 0 {
 				s.Protocols = []string{"tcp"}
 			}
@@ -341,6 +345,7 @@ func newMux(n *Node) *control.Mux {
 			return OK{true}, nil
 		}),
 	)
+	m.Register(transferMethods(n)...)
 	return m
 }
 
@@ -375,10 +380,22 @@ func (n *Node) status() Status {
 		st.Relay = nw.relay.URL()
 		st.PairingSessions = len(nw.pairing.Sessions())
 		st.MeshRunning = nw.router != nil
+		if nw.router != nil {
+			if a := nw.router.IPv4(); a.IsValid() {
+				st.Mesh.IPv4 = a.String()
+			}
+		}
 		if nw.proxy != nil {
 			st.ProxyAddress = nw.proxy.Addr()
 		}
 		st.Forwards = len(nw.services.Forwards())
+		for _, t := range nw.transfers.List() {
+			switch t.State {
+			case "completed", "failed", "cancelled", "rejected":
+			default:
+				st.Transfers++
+			}
+		}
 	}
 	for _, p := range n.peerList() {
 		st.PeersTotal++

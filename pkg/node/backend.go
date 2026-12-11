@@ -73,6 +73,9 @@ func hostLabel(name string) string {
 }
 
 func (b *proxyBackend) PeerForAddr(a netip.Addr) (identity.DeviceID, bool) {
+	if r := b.nw.router; r != nil {
+		return r.PeerFor(a) // negotiated IPv4 addresses
+	}
 	cfg := b.n.Config()
 	prefix, _ := netip.ParsePrefix(cfg.Mesh.IPv6Prefix)
 	cidr, _ := netip.ParsePrefix(cfg.Mesh.IPv4CIDR)

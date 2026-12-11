@@ -42,6 +42,9 @@ type Stack struct {
 	s     *stack.Stack
 	ep    *channel.Endpoint
 	close sync.Once
+
+	mu   sync.Mutex
+	ipv4 netip.Addr // current IPv4 address (may change after collision resolution)
 }
 
 // NewStack creates a netstack with the given addresses.
@@ -82,7 +85,41 @@ func NewStack(opts Options) (*Stack, error) {
 	if opts.IPv4.IsValid() {
 		s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: nicID})
 	}
-	return &Stack{opts: opts, s: s, ep: ep}, nil
+	return &Stack{opts: opts, s: s, ep: ep, ipv4: opts.IPv4}, nil
+}
+
+// IPv6 returns the stack's IPv6 address.
+func (st *Stack) IPv6() netip.Addr { return st.opts.IPv6 }
+
+// IPv4 returns the stack's current IPv4 address (invalid if none).
+func (st *Stack) IPv4() netip.Addr {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.ipv4
+}
+
+// SetIPv4 replaces the stack's IPv4 address, e.g. after an address
+// collision. Connections on the old address break.
+func (st *Stack) SetIPv4(a netip.Addr) error {
+	if !a.Is4() {
+		return errors.New("mesh: not an IPv4 address")
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if a == st.ipv4 {
+		return nil
+	}
+	pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.AddrFromSlice(a.AsSlice()).WithPrefix()}
+	if err := st.s.AddProtocolAddress(nicID, pa, stack.AddressProperties{}); err != nil {
+		return fmt.Errorf("mesh: add address %s: %v", a, err)
+	}
+	if st.ipv4.IsValid() {
+		st.s.RemoveAddress(nicID, tcpip.AddrFromSlice(st.ipv4.AsSlice()))
+	} else {
+		st.s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: nicID})
+	}
+	st.ipv4 = a
+	return nil
 }
 
 func protoFor(a netip.Addr) tcpip.NetworkProtocolNumber {
@@ -134,6 +171,17 @@ func (st *Stack) ReadOutbound(ctx context.Context) ([]byte, error) {
 // ListenTCP listens on a port at all of the stack's addresses.
 func (st *Stack) ListenTCP(port uint16) (net.Listener, error) {
 	return gonet.ListenTCP(st.s, tcpip.FullAddress{NIC: nicID, Port: port}, ipv6.ProtocolNumber)
+}
+
+// ListenUDP opens a UDP socket on a port at all of the stack's addresses.
+func (st *Stack) ListenUDP(port uint16) (net.PacketConn, error) {
+	return gonet.DialUDP(st.s, &tcpip.FullAddress{NIC: nicID, Port: port}, nil, ipv6.ProtocolNumber)
+}
+
+// DialUDP opens a connected UDP socket through the mesh.
+func (st *Stack) DialUDP(addr netip.AddrPort) (net.Conn, error) {
+	fa := tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFromSlice(addr.Addr().AsSlice()), Port: addr.Port()}
+	return gonet.DialUDP(st.s, nil, &fa, protoFor(addr.Addr()))
 }
 
 // DialTCP opens a TCP connection through the mesh.

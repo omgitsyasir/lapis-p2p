@@ -60,6 +60,9 @@ type Node struct {
 	// testLoopback lets tests on one host use loopback addresses for hole
 	// punching and global discovery. Never set outside tests.
 	testLoopback bool
+	// testTransferRate caps received chunk data (bytes/s) so tests can
+	// interrupt a transfer midway. Never set outside tests.
+	testTransferRate int64
 
 	shutdown     chan string
 	shutdownOnce sync.Once

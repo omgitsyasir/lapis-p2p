@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"slices"
@@ -63,6 +64,10 @@ type Manager struct {
 	forwards  map[string]*forward // by ID
 	persisted []config.ForwardConfig
 	serving   map[*served]struct{}
+	mesh      MeshHost
+
+	meshMu sync.Mutex // serialises reconcileMesh
+	meshL  map[meshKey]io.Closer
 }
 
 // served is one inbound service stream, closed if its permission goes away.
@@ -131,6 +136,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			}
 			m.mu.Unlock()
 			m.cancel()
+			m.closeMesh()
 			for _, f := range fws {
 				f.close()
 			}
@@ -169,6 +175,7 @@ func (m *Manager) SetConfig(svcs []config.ServiceConfig, fwds []config.ForwardCo
 		m.goTracked(func() { m.sendManifest(c) }) // never block the caller on a slow peer
 	}
 	m.reconcile()
+	m.reconcileMesh()
 }
 
 // ---- manifests ----
@@ -186,7 +193,7 @@ func (m *Manager) manifestFor(id identity.DeviceID) []events.ServiceEntry {
 		if err != nil {
 			continue
 		}
-		out = append(out, events.ServiceEntry{Name: s.Name, Protocols: slices.Clone(s.Protocols), Port: first, Count: int(last-first) + 1})
+		out = append(out, events.ServiceEntry{Name: s.Name, Protocols: slices.Clone(s.Protocols), Port: first, Count: int(last-first) + 1, Mode: s.Mode})
 	}
 	slices.SortFunc(out, func(a, b events.ServiceEntry) int { return cmp.Compare(a.Name, b.Name) })
 	return out
@@ -278,16 +285,7 @@ func (m *Manager) serveStream(c *transport.Conn, st transport.Stream) {
 		st.Close()
 		return
 	}
-	m.mu.Lock()
-	svc, ok := m.services[req.Service]
-	m.mu.Unlock()
-	var target string
-	if ok && req.V == protoVersion && svc.Allows(id) && slices.Contains(svc.Protocols, req.Proto) && m.opts.Peers.IsTrusted(id) {
-		host, first, last, err := config.ParsePortRange(svc.Target)
-		if err == nil && req.Index >= 0 && req.Index <= int(last-first) {
-			target = net.JoinHostPort(host, strconv.Itoa(int(first)+req.Index))
-		}
-	}
+	target := m.target(id, req.Service, req.Proto, req.Index, req.V)
 	if target == "" {
 		writeFrame(st, openResponse{Error: errUnavailable})
 		st.Close()
@@ -308,7 +306,18 @@ func (m *Manager) serveStream(c *transport.Conn, st transport.Stream) {
 		st.Close()
 		return
 	}
-	if err := writeFrame(st, openResponse{}); err != nil {
+	var resp openResponse
+	var flow *transport.Flow
+	if req.Proto == "udp" && req.Datagrams && c.SupportsDatagrams() {
+		// Register the flow before answering, so no early datagram is lost.
+		if f, err := c.OpenFlow(c.NewFlowID(), true); err == nil {
+			flow, resp.Flow = f, f.ID()
+		}
+	}
+	if err := writeFrame(st, resp); err != nil {
+		if flow != nil {
+			flow.Close()
+		}
 		dst.Close()
 		st.Close()
 		return
@@ -319,6 +328,9 @@ func (m *Manager) serveStream(c *transport.Conn, st transport.Stream) {
 	m.mu.Lock()
 	if cur, still := m.services[req.Service]; !still || !cur.Allows(id) || m.stopped {
 		m.mu.Unlock()
+		if flow != nil {
+			flow.Close()
+		}
 		dst.Close()
 		st.Close()
 		return
@@ -333,15 +345,37 @@ func (m *Manager) serveStream(c *transport.Conn, st transport.Stream) {
 	if req.Proto == "tcp" {
 		pipe(dst, st)
 	} else {
-		m.relayUDP(st, dst)
+		m.relayUDP(st, flow, dst)
 	}
 }
 
-// relayUDP moves datagrams between a service stream and a connected UDP
-// socket until either fails or the session is idle for UDPIdle.
-func (m *Manager) relayUDP(st transport.Stream, dst net.Conn) {
+// target returns the host:port a permitted request reaches, or "" when the
+// service is unknown or id may not use it (same answer for both).
+func (m *Manager) target(id identity.DeviceID, service, proto string, index, v int) string {
+	m.mu.Lock()
+	svc, ok := m.services[service]
+	m.mu.Unlock()
+	if !ok || v != protoVersion || !svc.Allows(id) || !slices.Contains(svc.Protocols, proto) || !m.opts.Peers.IsTrusted(id) {
+		return ""
+	}
+	host, first, last, err := config.ParsePortRange(svc.Target)
+	if err != nil || index < 0 || index > int(last-first) {
+		return ""
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(first)+index))
+}
+
+// relayUDP moves datagrams between a service stream (plus its datagram
+// flow, if any) and a connected UDP socket until either fails or the session
+// is idle for UDPIdle.
+func (m *Manager) relayUDP(st transport.Stream, flow *transport.Flow, dst net.Conn) {
+	ctx, cancel := context.WithCancel(m.ctx)
+	defer cancel()
 	defer st.Close()
 	defer dst.Close()
+	if flow != nil {
+		defer flow.Close()
+	}
 	idle := newIdleTimer(m.opts.UDPIdle, func() { st.Close(); dst.Close() })
 	defer idle.stop()
 	done := make(chan struct{})
@@ -355,11 +389,24 @@ func (m *Manager) relayUDP(st transport.Stream, dst net.Conn) {
 				return
 			}
 			idle.touch()
-			if writeDatagram(st, buf[:n]) != nil {
+			if sendUDP(st, flow, buf[:n]) != nil {
+				st.Close()
 				return
 			}
 		}
 	}()
+	if flow != nil {
+		go func() {
+			for {
+				p, err := flow.Receive(ctx)
+				if err != nil {
+					return
+				}
+				idle.touch()
+				dst.Write(p)
+			}
+		}()
+	}
 	buf := make([]byte, maxDatagram)
 	for {
 		p, err := readDatagram(st, buf)
@@ -420,37 +467,49 @@ func (m *Manager) Open(ctx context.Context, peer identity.DeviceID, service, pro
 	if err != nil {
 		return nil, err
 	}
-	return openOn(ctx, c, service, proto, index)
+	st, _, err := openOn(ctx, c, service, proto, index, false)
+	return st, err
 }
 
-func openOn(ctx context.Context, c *transport.Conn, service, proto string, index int) (transport.Stream, error) {
+// openOn opens a service stream on c. With datagrams (udp only) it asks for
+// a datagram flow; the returned flow is nil when the peer or the connection
+// does not provide one, and the stream framing is used instead.
+func openOn(ctx context.Context, c *transport.Conn, service, proto string, index int, datagrams bool) (transport.Stream, *transport.Flow, error) {
 	st, err := c.OpenService(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	deadline := time.Now().Add(headerTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	st.SetDeadline(deadline)
-	if err := writeFrame(st, openRequest{V: protoVersion, Service: service, Proto: proto, Index: index}); err != nil {
+	req := openRequest{V: protoVersion, Service: service, Proto: proto, Index: index}
+	req.Datagrams = datagrams && proto == "udp" && c.SupportsDatagrams()
+	if err := writeFrame(st, req); err != nil {
 		st.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	var resp openResponse
 	if err := readFrame(st, &resp); err != nil {
 		st.Close()
-		return nil, fmt.Errorf("services: %w", err)
+		return nil, nil, fmt.Errorf("services: %w", err)
 	}
 	if resp.Error != "" {
 		st.Close()
 		if resp.Error == errUnavailable {
-			return nil, fmt.Errorf("%w: %s on %s", ErrUnavailable, service, c.RemoteID().Short())
+			return nil, nil, fmt.Errorf("%w: %s on %s", ErrUnavailable, service, c.RemoteID().Short())
 		}
-		return nil, fmt.Errorf("services: %s: %s", service, resp.Error)
+		return nil, nil, fmt.Errorf("services: %s: %s", service, resp.Error)
 	}
 	st.SetDeadline(time.Time{})
-	return st, nil
+	var flow *transport.Flow
+	if resp.Flow != 0 && req.Datagrams {
+		if flow, err = c.OpenFlow(resp.Flow, false); err != nil {
+			flow = nil // keep using the stream
+		}
+	}
+	return st, flow, nil
 }
 
 // WriteDatagram and ReadDatagram frame UDP payloads on a udp service stream.

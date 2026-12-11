@@ -9,10 +9,12 @@ package node
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +24,7 @@ import (
 	"github.com/omgitsyasir/lapis-p2p/pkg/capabilities"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/discovery"
+	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/mesh"
 	"github.com/omgitsyasir/lapis-p2p/pkg/nat"
@@ -30,6 +33,7 @@ import (
 	"github.com/omgitsyasir/lapis-p2p/pkg/proxy"
 	"github.com/omgitsyasir/lapis-p2p/pkg/relay"
 	"github.com/omgitsyasir/lapis-p2p/pkg/services"
+	"github.com/omgitsyasir/lapis-p2p/pkg/transfer"
 	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
 	"github.com/omgitsyasir/lapis-p2p/pkg/version"
 )
@@ -45,6 +49,7 @@ type network struct {
 	pairing   *pairing.Manager
 	services  *services.Manager
 	bridge    *bridge.Manager
+	transfers *transfer.Manager
 	router    *mesh.Router  // nil unless the mesh is enabled and compiled in
 	proxy     *proxy.Server // nil unless the proxy is enabled and compiled in
 }
@@ -93,13 +98,32 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		PunchLoopback: n.testLoopback,
 		OnConnected: func(c *transport.Conn) {
 			nw.services.OnConnected(c)
+			nw.transfers.OnConnected(c)
 			if r := nw.router; r != nil {
+				nw.announceIPv4(c)
 				wg.Go(func() { r.Attach(ctx, c.RemoteID(), c) })
 			}
 		},
 	})
 	nw.services = services.New(services.Options{Peers: nw.peers, Bus: n.bus, Logger: n.logger.With("component", "services")})
 	nw.bridge = bridge.New(bridge.Options{Peers: nw.peers, Bus: n.bus, Logger: n.logger.With("component", "bridge")})
+	var err error
+	nw.transfers, err = transfer.New(transfer.Options{
+		Peers:     nw.peers,
+		Bus:       n.bus,
+		Logger:    n.logger.With("component", "transfer"),
+		StateDir:  filepath.Join(n.paths.StateDir, "transfers"),
+		Directory: n.receiveDirectory,
+		AutoAccept: func(id identity.DeviceID) bool {
+			p, ok := n.Config().Peer(id)
+			return ok && p.AutoAccept
+		},
+		Shares:    func() []config.ShareConfig { return n.Config().Shares },
+		RateLimit: n.testTransferRate,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("transfer: %w", err)
+	}
 	if err := n.startMesh(nw, cfg); err != nil {
 		return nil, err
 	}
@@ -259,6 +283,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 	nw.apply(cfg)
 	wg.Go(func() { nw.services.Run(ctx) })
 	wg.Go(func() { nw.bridge.Run(ctx) })
+	wg.Go(func() { nw.transfers.Run(ctx) })
 	if r := nw.router; r != nil {
 		wg.Go(func() {
 			r.Run(ctx)
@@ -366,15 +391,108 @@ func (n *Node) startMesh(nw *network, cfg *config.Config) error {
 	} else if err != nil {
 		return fmt.Errorf("mesh: %w", err)
 	}
-	nw.router = mesh.NewRouter(st, prefix, cidr, nw.peers.Wake)
+	r := mesh.NewRouter(st, prefix, cidr, nw.peers.Wake)
+	r.SetSelf(n.DeviceID())
+	nw.router = r
+	nw.peers.HandleControl(meshIPv4Type, func(c *transport.Conn, msg transport.Message) {
+		var m meshIPv4Msg
+		a, err := netip.ParseAddr(m.parse(msg))
+		if err != nil {
+			return
+		}
+		d := r.PeerIPv4(c.RemoteID(), a)
+		if d.MoveSelf {
+			n.moveIPv4(nw, c.RemoteID())
+		}
+		for _, id := range d.Notify {
+			if pc := nw.peers.Conn(id); pc != nil {
+				go pc.Control().SendData(meshIPv4ConflictType, 0, meshIPv4Msg{Address: a.String()})
+			}
+		}
+	})
+	nw.peers.HandleControl(meshIPv4ConflictType, func(c *transport.Conn, msg transport.Message) {
+		var m meshIPv4Msg
+		if a, err := netip.ParseAddr(m.parse(msg)); err == nil && a == r.IPv4() {
+			n.moveIPv4(nw, identity.DeviceID{})
+		}
+	})
+	nw.services.SetMesh(meshHost{r})
 	return nil
 }
+
+// Mesh IPv4 negotiation control messages: each node announces its current
+// address on every connection and after every move; a node that sees two
+// peers claim one address tells the one with the larger DeviceID.
+const (
+	meshIPv4Type         = "mesh.ipv4"
+	meshIPv4ConflictType = "mesh.ipv4.conflict"
+)
+
+type meshIPv4Msg struct {
+	Address string `json:"address"`
+}
+
+func (m *meshIPv4Msg) parse(msg transport.Message) string {
+	if json.Unmarshal(msg.Data, m) != nil {
+		return ""
+	}
+	return m.Address
+}
+
+func (nw *network) announceIPv4(c *transport.Conn) {
+	if a := nw.router.IPv4(); a.IsValid() {
+		go c.Control().SendData(meshIPv4Type, 0, meshIPv4Msg{Address: a.String()})
+	}
+}
+
+// moveIPv4 moves to the next free IPv4 candidate and announces it to every
+// connected peer.
+func (n *Node) moveIPv4(nw *network, cause identity.DeviceID) {
+	prev := nw.router.IPv4()
+	a, err := nw.router.MoveIPv4()
+	if err != nil {
+		n.logger.Warn("mesh IPv4 address collides with a peer and cannot move", "address", prev, "err", err)
+		return
+	}
+	n.logger.Info("mesh IPv4 address collided with a peer; moved", "previous", prev, "address", a)
+	d := events.MeshIPv4ChangedData{Address: a.String(), Previous: prev.String()}
+	if !cause.IsEmpty() {
+		d.DeviceID = cause.String()
+	}
+	n.bus.Publish(events.MeshIPv4Changed, d)
+	for _, c := range nw.peers.Conns() {
+		nw.announceIPv4(c)
+	}
+}
+
+// meshHost exposes services on the mesh netstack (services.MeshHost).
+type meshHost struct{ r *mesh.Router }
+
+func (h meshHost) ListenTCP(port uint16) (net.Listener, error)    { return h.r.Stack().ListenTCP(port) }
+func (h meshHost) ListenUDP(port uint16) (net.PacketConn, error)  { return h.r.Stack().ListenUDP(port) }
+func (h meshHost) PeerFor(a netip.Addr) (identity.DeviceID, bool) { return h.r.PeerFor(a) }
 
 // MeshStack returns the node's mesh netstack (to listen or dial on the
 // mesh), or nil when the mesh is not running.
 func (n *Node) MeshStack() *mesh.Stack {
 	if nw := n.network(); nw != nil && nw.router != nil {
 		return nw.router.Stack()
+	}
+	return nil
+}
+
+// receiveDirectory is where incoming transfers go unless approved elsewhere.
+func (n *Node) receiveDirectory() string {
+	if d := n.Config().Transfer.Directory; d != "" {
+		return d
+	}
+	return filepath.Join(n.paths.StateDir, "received")
+}
+
+// Transfers returns the transfer manager of a running node, or nil.
+func (n *Node) Transfers() *transfer.Manager {
+	if nw := n.network(); nw != nil {
+		return nw.transfers
 	}
 	return nil
 }

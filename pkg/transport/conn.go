@@ -78,6 +78,10 @@ type Conn struct {
 
 	pktMu  sync.Mutex
 	pktOut Stream
+
+	flowSeq atomic.Uint64
+	flowMu  sync.Mutex
+	flows   map[flowKey]*Flow
 }
 
 // ErrClosed is the cause recorded when Close is called locally without a reason.
@@ -301,7 +305,9 @@ func (c *Conn) SendPacket(p []byte) error {
 	if len(p) == 0 || len(p) > MaxPacketSize {
 		return fmt.Errorf("transport: packet size %d out of range", len(p))
 	}
-	if c.sess.supportsDatagrams() {
+	// Bytes 0x01/0x02 start flow datagrams (flow.go); IP packets never do, but
+	// anything else that does takes the stream so it is not misrouted.
+	if c.sess.supportsDatagrams() && p[0] != flowSenderAlloc && p[0] != flowReceiverAlloc {
 		err := c.sess.sendDatagram(p)
 		var tooLarge *quic.DatagramTooLargeError
 		if err == nil || !errors.As(err, &tooLarge) {
@@ -369,7 +375,7 @@ func (c *Conn) datagramLoop() {
 		if err != nil {
 			return
 		}
-		c.deliverPacket(p)
+		c.deliverDatagram(p)
 	}
 }
 

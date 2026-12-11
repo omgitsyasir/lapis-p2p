@@ -149,6 +149,12 @@ The core use case is reaching a service on another device as if it were local:
   - Port *i* of a local range maps to port *i* of the remote range.
 - **On-demand wake-up:** if the peer isn't connected when an app opens the local port, `lapis-p2p` dials it
   right away and holds the app's connection until the session is up (30 s by default, `--timeout`).
+- **Datagram mode for real-time UDP** (`--mode datagram`). By default a UDP session rides a reliable, ordered
+  stream, so one lost packet delays every packet behind it. In datagram mode the payloads travel as
+  unreliable QUIC datagrams instead: a lost packet is simply lost, as on a LAN, and later ones are never held
+  back. The service can announce datagram mode as the default for its forwards; a forward can override it.
+  Payloads too big for a datagram, and connections over TCP or a relay (which have no datagrams), fall back to
+  the stream automatically. Peers that predate datagram mode keep using streams.
 
 **Split traffic.** Nothing changes the OS routing table. Only traffic an app sends to a `lapis-p2p` loopback port
 (or to its proxy) goes through the tunnel. Everything else uses the normal network path as before, including
@@ -170,6 +176,13 @@ of its own traffic.
 - The device runs an in-process **gVisor netstack**. Raw IP packets travel as QUIC datagrams, or in a framed
   stream over TCP and relays.
 - Packets whose source address doesn't belong to the sending peer are dropped.
+- **Exposed services answer on the mesh too.** Each TCP/UDP service port is also accepted on the device's own
+  mesh addresses. The caller is identified by its mesh source address (trustworthy thanks to the
+  anti-spoofing check) and the same allow-list applies.
+- **IPv4 addresses are negotiated.** IPv4 ranges are small, so two devices can hash to the same address. Each
+  device announces its IPv4 address to its peers; when two claim the same one, the device with the larger
+  DeviceID moves to its next candidate and announces again (`mesh.ipv4.changed` event). `status` shows the
+  address in use.
 - Because the netstack lives inside the daemon, the OS can't see these addresses. Apps reach them through the
   proxy below, and embedders through the Go API.
 
@@ -182,11 +195,25 @@ of its own traffic.
   |---|---|
   | `<service>.<peer>.lapis[:port]` | that service on that peer |
   | `<peer>.lapis:<port>` | a TCP service whose range covers the port, otherwise the peer's mesh address |
-  | a mesh IPv6/IPv4 address | that peer's netstack |
+  | a mesh IPv6/IPv4 address | that peer's netstack, including its exposed services |
 
   `<peer>` is the peer's name as a DNS label ("Home Server" → `home-server`), its full DeviceID, or its short
   ID.
 - **Every other destination is refused** (SOCKS5 "not allowed", HTTP 403). It is never an open proxy.
+
+**Files and game saves** (core).
+- `send` offers a file or directory to a peer; `pull` fetches from a folder a peer *shares*.
+- Files are cut into content-defined chunks (FastCDC, 64 KiB–1 MiB, about 256 KiB on average), each named by
+  its BLAKE3 hash. The receiver fetches only the chunks it lacks, asking with a bitmap:
+  - **Resume:** after a disconnect or a restart, verified chunks are kept and never fetched again.
+  - **Delta sync:** when the file already exists at the destination (an older save), its unchanged chunks
+    are copied locally. Changing one byte of a large file sends about one chunk.
+- Chunks travel on low-priority bulk streams, so transfers never starve control or real-time traffic on the
+  same connection.
+- Each file is written to `<name>.lapis-tmp`, verified as a whole against its BLAKE3 hash, then renamed into
+  place. Progress is kept under the profile's state directory.
+- Receiving needs consent: approve with `approve <id>`, unless the sender is a peer marked `autoAccept`, or
+  you pulled it yourself.
 
 ---
 
@@ -342,6 +369,13 @@ $ lapis-p2p disconnect 127.0.0.1:12283       # laptop: closes it and removes it 
 $ lapis-p2p unexpose jellyfin                # server: open connections to it are closed
 ```
 
+For game traffic where a late packet is worse than a lost one, use datagram mode:
+
+```console
+$ lapis-p2p expose --name game --target 127.0.0.1:7777 --proto udp --mode datagram --allow-all-trusted
+$ lapis-p2p connect home-server game          # follows the service's announced mode
+```
+
 ### 4. Use the proxy (`standard` tier)
 
 The proxy and the mesh are read at daemon start, so enable them and then restart the daemon:
@@ -357,6 +391,7 @@ Then point an application or tool at `127.0.0.1:19080` (`lapis-p2p status --json
 curl -x socks5h://127.0.0.1:19080 http://immich.home-server.lapis:2283/   # a service, by name
 curl -x http://127.0.0.1:19080   http://home-server.lapis:2283/           # a service covering :2283
 curl -x http://127.0.0.1:19080   http://example.com/                      # → 403, not a mesh destination
+curl -x socks5h://127.0.0.1:19080 http://[fd9d:fdd:6c0::…]:2283/           # a service on the peer's mesh address
 ```
 
 With SOCKS5, use a mode that resolves names at the proxy (`socks5h://` in curl), because `.lapis` names don't
@@ -373,6 +408,23 @@ lapis-p2p config set bridges.- '{"name":"minecraft","port":4445,"group":"224.0.2
 
 Omit `group` for games that use plain broadcast. Add `"peers": ["<device-id>", …]` to limit which peers
 receive the packets.
+
+### 6. Send files and game saves
+
+```console
+$ lapis-p2p send home-server ~/Saves/MyGame --wait     # laptop: offer a directory
+$ lapis-p2p transfers                                  # server: the offer is "pending"
+$ lapis-p2p approve 3kq9x7m2a1b4c5d6 --dir /srv/saves  # server: accept it (or: reject <id>)
+```
+
+Mark a peer with `--auto-accept` (`peers add`) to skip approval. To let a peer pull instead, share a folder:
+
+```console
+$ lapis-p2p config set shares.- '{"name":"saves","path":"/srv/saves","allow":["<laptop DeviceID>"]}'
+$ lapis-p2p pull home-server saves/MyGame --dir ~/Saves --wait   # on the laptop
+```
+
+An interrupted transfer resumes by itself when the peer is back. `cancel <id>` stops it on both sides.
 
 ### Running as a service
 
@@ -418,14 +470,20 @@ Global flags: `-p, --profile` · `--home` · `--json` · `--log-level` (logs alw
 | `expose --name N --target HOST:PORT[-LAST] [--proto tcp,udp] (--allow ID … \| --allow-all-trusted)` | Expose a local service |
 | `unexpose <name>` | Stop exposing a service |
 | `services` | Your exposed services, peers' services, and your forwards |
-| `connect <peer> <service> [--listen ADDR] [--proto tcp,udp] [--persist] [--timeout 30s]` | Forward a loopback port to a peer's service |
+| `expose … [--mode stream\|datagram]` | UDP delivery the service announces (default `stream`) |
+| `connect <peer> <service> [--listen ADDR] [--proto tcp,udp] [--persist] [--timeout 30s] [--mode stream\|datagram]` | Forward a loopback port to a peer's service |
 | `disconnect <id>` | Close a forward |
+| `send <peer> <path> [--wait]` | Offer a file or directory to a peer |
+| `pull <peer> <share>[/<path>] [--dir DIR] [--wait]` | Fetch from a peer's share |
+| `transfers` | Transfers in both directions |
+| `approve <id> [--dir DIR]` / `reject <id>` | Accept or refuse an incoming transfer |
+| `cancel <id>` | Stop a transfer (both sides) |
 | `events [-t TYPES]` | Follow the event stream (`-t peer.*,service.denied`) |
 | `capabilities` | Compiled features, tier, protocol versions |
 | `schema [all \| config \| events \| rpc \| capabilities]` | JSON Schemas for every public contract |
 | `version` | Build information |
 
-`connect` and `disconnect` need a running daemon. `config set`, `peers add/remove` and `expose/unexpose` edit the
+`connect`, `disconnect` and the transfer commands need a running daemon. `config set`, `peers add/remove` and `expose/unexpose` edit the
 file directly when the daemon is stopped, and go through the daemon when it is running, so changes apply
 immediately.
 
@@ -477,12 +535,14 @@ Unknown fields are rejected. Every write is validated and atomic. Applications s
 | `mesh.ipv6Prefix` / `ipv4Cidr` / `mtu` | `fd9d:fdd:6c0::/48` / `100.112.0.0/16` / `1280` | |
 | `proxy.enabled` / `address` | `false` / `127.0.0.1:19080` | `proxy` tag; loopback only; read at start |
 | `peers[]` | `[]` | `{deviceId, name, addresses: ["dynamic", …], autoAccept}` |
-| `services[]` | `[]` | `{name, protocols, target, allow, allowAllTrusted}` |
-| `forwards[]` | `[]` | `{peer, service, protocols, listen, connectTimeoutSeconds}` (persisted `connect`) |
+| `services[]` | `[]` | `{name, protocols, target, allow, allowAllTrusted, mode?}` |
+| `forwards[]` | `[]` | `{peer, service, protocols, listen, connectTimeoutSeconds, mode?}` (persisted `connect`) |
+| `shares[]` | `[]` | `{name, path, allow, allowAllTrusted}`: what peers may `pull` |
+| `transfer.directory` | `<state dir>/received` | where incoming transfers go unless approved elsewhere |
 | `bridges[]` | `[]` | `{name, port, group?, inject?, peers}` |
 | `extensions` | `{}` | opaque, keyed by reverse-DNS name |
 
-Peers, services, forwards and bridges apply live. Listen, discovery, mesh and proxy settings are read when the
+Peers, services, forwards, bridges, shares and `transfer` apply live. Listen, discovery, mesh and proxy settings are read when the
 daemon starts.
 
 To reach peers across the internet without a reachable router port, add servers you run or trust:
@@ -544,7 +604,13 @@ sub := n.Events().Subscribe(64, "peer.*")
   - Removing a service or a permission closes open streams that are no longer allowed.
 - **Loopback only.** Forwards, the proxy and the HTTP API refuse non-loopback addresses. The proxy only connects
   to peers' services and mesh addresses.
-- **Anti-spoofing.** Mesh packets whose source address doesn't belong to the sending peer are dropped.
+- **Anti-spoofing.** Mesh packets whose source address doesn't belong to the sending peer are dropped. Services
+  reached on the mesh trust that source address to identify the caller and apply the same allow-list.
+- **Transfers need consent and stay inside the destination.** Incoming offers wait for approval unless the peer
+  is marked `autoAccept`. Received paths are checked (no absolute paths, `..`, drive letters or reserved
+  names), every chunk and file is verified against its BLAKE3 hash, and nothing is renamed into place before
+  the whole file matches. Pulls are limited to configured shares and their allow-lists; symlinks can't lead
+  out of a share, and unknown and forbidden shares get the same answer.
 - **Know the local boundary.** Like any loopback forward, every process on *your* machine can use your forwards
   and proxy. The access policy is enforced between devices, not between local users.
 
@@ -560,19 +626,13 @@ Done:
 - service manifests and loopback forwards with on-demand wake-up;
 - UDP broadcast bridge;
 - mesh router;
-- SOCKS5/HTTP proxy.
+- SOCKS5/HTTP proxy;
+- UDP forwards over unreliable QUIC datagrams;
+- exposed services on the mesh, IPv4 collision tie-breaking;
+- resumable FastCDC + BLAKE3 transfers with delta sync, shares and pull.
 
-Next:
-
-1. **Real-time UDP forwards over unreliable QUIC datagrams.** Today a UDP forward rides a reliable stream, so one
-   lost packet delays the packets behind it. Datagram mode removes that for game and voice traffic, and falls
-   back to streams over TCP and relays.
-2. **Services on the mesh, and IPv4 collision tie-breaking.** Exposed services will also answer on the device's
-   mesh addresses (with the same allow-list). Devices will announce their IPv4 mesh address and resolve hash
-   collisions deterministically. Until then, two devices whose IPv4 addresses collide reach each other over
-   IPv6 only.
-3. **Resumable chunked transfers.** FastCDC chunking with BLAKE3 hashes for files and game saves (`send` /
-   `pull`), resumable across restarts and disconnects.
+Next: multi-source transfers (fetch chunks from several peers), per-game bridge profiles, an upgrade from
+stream to datagrams for UDP sessions that outlive a TCP-to-QUIC upgrade.
 
 Later: SOCKS5 UDP ASSOCIATE, mDNS, a privileged TUN mode, a standard WireGuard endpoint, a WebRTC gateway, a
 firewall helper, internet short codes through a rendezvous server, and tagged releases.

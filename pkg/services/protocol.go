@@ -14,6 +14,14 @@
 //	peer → opener  uint16 length + JSON openResponse
 //	then TCP: raw bytes both ways, EOF = half close;
 //	     UDP: uint16-length-prefixed datagrams both ways.
+//
+// A UDP opener may ask for datagram mode ("datagrams": true). If the
+// connection has QUIC datagrams, the exposing side answers with a flow ID and
+// payloads then travel as unreliable QUIC flow datagrams (transport.Flow), so
+// a lost packet never delays later ones. The stream stays open for the
+// session's lifetime and still carries framed payloads that exceed the
+// current datagram limit. Peers that predate datagram mode ignore the field
+// and answer without a flow; the stream framing is then used throughout.
 package services
 
 import (
@@ -25,6 +33,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
 )
 
 const (
@@ -41,10 +51,15 @@ type openRequest struct {
 	Service string `json:"service"`
 	Proto   string `json:"proto"`
 	Index   int    `json:"index,omitempty"` // port offset within the service's range
+	// Datagrams asks for an unreliable QUIC datagram flow (udp only).
+	Datagrams bool `json:"datagrams,omitempty"`
 }
 
 type openResponse struct {
 	Error string `json:"error,omitempty"`
+	// Flow is the datagram flow ID allocated by the exposing side, when
+	// datagram mode was asked for and is available.
+	Flow uint64 `json:"flow,omitempty"`
 }
 
 // ErrUnavailable is returned when the peer refuses a service: unknown, not
@@ -103,6 +118,18 @@ func readDatagram(r io.Reader, buf []byte) ([]byte, error) {
 		return nil, err
 	}
 	return buf[:n], nil
+}
+
+// sendUDP sends one payload on the flow, or framed on the stream when there
+// is no flow or the payload exceeds the current datagram limit.
+func sendUDP(st transport.Stream, flow *transport.Flow, p []byte) error {
+	if flow != nil {
+		err := flow.Send(p)
+		if err == nil || !errors.Is(err, transport.ErrDatagramTooLarge) {
+			return err
+		}
+	}
+	return writeDatagram(st, p)
 }
 
 type halfCloser interface{ CloseWrite() error }

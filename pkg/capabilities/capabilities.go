@@ -72,6 +72,8 @@ var (
 		{Name: "pairing", Status: StatusExperimental, Description: "LAN short codes and lapis://pair invites with PAKE and TLS channel binding."},
 		{Name: "services", Status: StatusExperimental, Description: "Expose local TCP/UDP services to peers and forward loopback ports to them, with on-demand dialing."},
 		{Name: "bridge", Status: StatusExperimental, Description: "UDP broadcast/multicast discovery bridge for LAN games."},
+		{Name: "services.datagram", Status: StatusExperimental, Description: "UDP forwards over unreliable QUIC datagrams (no head-of-line blocking), with stream fallback."},
+		{Name: "transfer", Status: StatusExperimental, Description: "Resumable file and directory transfers: FastCDC chunks, BLAKE3 verification, delta sync, shares and pull."},
 	}
 )
 

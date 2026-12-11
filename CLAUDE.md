@@ -18,11 +18,14 @@ same change.
   4. PAKE pairing (LAN short codes, `lapis://pair` invites).
   5. Services milestone: service manifests + loopback port forwards (`expose`/`connect`), UDP broadcast bridge,
      mesh packet router, loopback SOCKS5/HTTP proxy.
+  6. Core hardening & chunked transfer milestone: UDP forwards over unreliable QUIC datagram flows
+     (`mode: datagram`), exposed services accepted on the mesh netstack, IPv4 mesh address negotiation with
+     DeviceID tie-breaking, resumable FastCDC + BLAKE3 transfers (`pkg/transfer`, `send`/`pull`/shares).
 
-  Milestones 1–4 are committed and pushed. The services milestone was finished on `dev` (check `git log`/`git
-  status`: it may still be uncommitted when you arrive; do not commit unless the maintainer asks).
-- **Next milestone:** §14 (UDP forwards over unreliable QUIC datagrams; services bound on the gVisor mesh IP +
-  IPv4 collision tie-breaking; resumable FastCDC + BLAKE3 transfers).
+  Milestones 1–5 are committed and pushed. Milestone 6 was finished on `dev` (check `git log`/`git status`: it
+  may still be uncommitted when you arrive; do not commit unless the maintainer asks). Its `-race` run happens
+  in CI only (the Windows dev box has no C compiler).
+- **Next milestone:** §14 (not designed yet: multi-source transfers and the other open items listed there).
 - **Where things are:** layout in §5, settled designs in §8, every public contract (RPC, events, CLI, config) in
   §9, conventions + CI in §10, platform gotchas in §12.
 - **Hard rules in one line each:** never touch `_upstream/`; never run `gofmt -w .` (scope to `cmd pkg internal`);
@@ -112,8 +115,10 @@ launchers, save syncers, co-op LAN tools, and self-hosted file or game servers.
   requires go 1.27.4 and calls itself unaudited research software. Revisit if it stabilises and the go floor allows.
 - Phase 3 needed **none** of `calmh/xdr`, `go-nat-pmp`, `goupnp` or `go-stun`: the relay XDR codec, NAT-PMP,
   UPnP IGD (adapted from Syncthing) and STUN are small and implemented in-tree.
-- **Approved, not yet used** (add to `NOTICE` when they land): `lukechampine.com/blake3` (transfer, §14),
-  `golang.zx2c4.com/wireguard` (`wireguard` tag only), `github.com/pion/webrtc/v4` (`webrtc` tag only). Also
+- **Transfer milestone:** `lukechampine.com/blake3` v1.5.3 (MIT; pulls in only `github.com/klauspost/cpuid/v2`,
+  MIT, for SIMD detection; pure Go + Go assembly, so `CGO_ENABLED=0` holds). Chosen over `zeebo/blake3`
+  (also MIT, same cpuid dependency) because it was already approved and has Bao for verified streaming.
+- **Approved, not yet used** (add to `NOTICE` when they land): `golang.zx2c4.com/wireguard` (`wireguard` tag only), `github.com/pion/webrtc/v4` (`webrtc` tag only). Also
   approved but made unnecessary by in-tree code: `github.com/calmh/xdr`, `github.com/jackpal/go-nat-pmp`,
   `github.com/huin/goupnp`, `github.com/ccding/go-stun`. The services milestone added **no** dependencies
   (`golang.org/x/net/proxy` used by a test is part of the existing `x/net`).
@@ -126,8 +131,8 @@ launchers, save syncers, co-op LAN tools, and self-hosted file or game servers.
 
 | Binary | Tags | Tier name | Contents |
 |---|---|---|---|
-| `lapis-p2p-core` | *(none)* | `core` | identity, profiles/config, control socket + HTTP API, events, transport, LAN/global discovery, NAT, relay, pairing, service exposure + port forwards, broadcast bridge; later transfer |
-| `lapis-p2p` | `mesh,proxy` | `standard` | core + userspace mesh (gVisor netstack + router), loopback SOCKS5/HTTP proxy to the mesh; later WebDAV |
+| `lapis-p2p-core` | *(none)* | `core` | identity, profiles/config, control socket + HTTP API, events, transport, LAN/global discovery, NAT, relay, pairing, service exposure + port forwards (stream + datagram mode), broadcast bridge, transfers |
+| `lapis-p2p` | `mesh,proxy` | `standard` | core + userspace mesh (gVisor netstack + router, services on mesh addresses, IPv4 negotiation), loopback SOCKS5/HTTP proxy to the mesh; later WebDAV |
 | `lapis-p2p-full` | `mesh,proxy,webrtc` | `full` | standard + WebRTC DataChannel gateway |
 
 - `wireguard` is a separate optional tag (later) for a standard WireGuard UDP endpoint, so stock WireGuard clients
@@ -155,7 +160,7 @@ pkg/events/             event envelope + type registry, non-blocking bus, NDJSON
 pkg/control/            JSON-RPC 2.0/NDJSON server+client, Unix socket / named pipe, loopback HTTP API
 pkg/capabilities/       compiled-feature report and tier; tag_*.go register tagged features
 pkg/mesh/               addressing, PacketLink (all tiers); gVisor netstack + Pump (mesh tag) + stubs
-pkg/transport/          QUIC + TLS-over-TCP (yamux), DeviceID-pinned mTLS, stream classes, datagrams, shared UDP socket
+pkg/transport/          QUIC + TLS-over-TCP (yamux), DeviceID-pinned mTLS, stream classes, datagrams + flows, shared UDP socket
 pkg/discovery/          LAN multicast discovery (beacon, cache, pair tags) + global stdiscosrv client (global.go)
 pkg/discovery/discotest mock stdiscosrv for tests (importable)
 pkg/peers/              trusted-peer manager: authorize, dial/backoff, rank + tie-break, upgrade loop, hole punch
@@ -163,16 +168,17 @@ pkg/nat/                STUN on the shared QUIC socket, NAT-PMP, UPnP IGD, defau
 pkg/relay/              strelaysrv protocol (XDR), client (join/invite/session), Service (stay joined, failover)
 pkg/relay/relaytest     mock strelaysrv for tests (importable)
 pkg/pairing/            short codes, lapis://pair invites, PAKE + channel-bound confirmation, session manager
-pkg/services/           exposed services, manifests, service streams, loopback TCP/UDP forwards, on-demand dial
+pkg/services/           exposed services, manifests, service streams + datagram flows, loopback forwards, on-demand dial, mesh listeners
 pkg/bridge/             UDP broadcast/multicast discovery bridge (capture, inject, reply path, rate limits)
 pkg/proxy/              loopback SOCKS5 + HTTP proxy to <peer>.lapis / mesh only (proxy tag; stub otherwise)
+pkg/transfer/           FastCDC chunker, BLAKE3 manifests, offers/consent/shares, resumable receive, bulk-stream serving
 pkg/node/               composition root for one profile: Init, Open, Run, RPC methods, RPCSchema
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
 scripts/build.sh        release builds
 .github/workflows/ci.yml
 ```
-Future packages: `pkg/transfer`, `pkg/webrtc`.
+Future packages: `pkg/webrtc`.
 
 ---
 
@@ -261,8 +267,16 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - **Addressing:** the primary address is IPv6 ULA (`mesh.DeviceIPv6`): `/48` prefix, subnet 0, and a 64-bit IID
   from SHA-256("lapis-p2p mesh iid v1" ‖ DeviceID), so no coordination is needed. The secondary IPv4 address is
   `mesh.IPv4Candidate(cidr, id, attempt)`, a hash into the configured range that skips network/broadcast.
-  Collisions are resolved by moving to the next attempt, negotiated over the mesh session (still to do). Until
-  then the router uses attempt 0 for everyone, and a colliding pair simply has no IPv4 route (IPv6 works).
+- **IPv4 negotiation (milestone 6):** every node with a running router sends control message
+  `mesh.ipv4 {address}` on each connection and after each move. `Router.PeerIPv4` records it (announced
+  addresses replace the attempt-0 guess used for peers that never announce, e.g. older versions or mesh off).
+  If a peer claims *our* address and our DeviceID is larger, we move (`Router.MoveIPv4`: next attempt that no
+  known peer uses; `Stack.SetIPv4` swaps the netstack address; connections on the old address break) and
+  re-announce to every peer; the smaller DeviceID never moves. If two *other* peers claim one address, we send
+  `mesh.ipv4.conflict {address}` to the larger one, which moves only if that is still its address. While a
+  collision lasts the address routes to the smaller DeviceID. Event `mesh.ipv4.changed`; status shows
+  `mesh.ipv4` (address in use) next to `ipv4Candidate` (attempt 0). Attempts are not persisted: a restart
+  starts from attempt 0 and renegotiates.
 - `wireguard-go` stays optional (later `wireguard` tag), solely for a standard WireGuard UDP endpoint.
 
 ### 8.3 Pairing (implemented in Phase 3, `pkg/pairing`)
@@ -290,9 +304,41 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   merging with an existing entry; addresses `["dynamic", …addresses that worked]`) and the pairing connection
   is handed to the peer manager.
 
-### 8.4 Transfer
-- FastCDC (gear hash, ~16/64/256 KiB min/avg/max) for chunk boundaries. **BLAKE3** for chunk IDs and the file root
-  (`lukechampine.com/blake3`, which has Bao for verified streaming from untrusted swarm sources).
+### 8.4 Transfer (milestone 6, `pkg/transfer`, core)
+- **Chunking:** FastCDC with normalized chunking level 2, **64 KiB / 256 KiB / 1 MiB** min/avg/max (the
+  maintainer's milestone-6 brief; this replaced the earlier 16/64/256 KiB plan). Gear table = splitmix64 from
+  seed `0x6c617069732d7032`, masks = top 20 / top 16 bits. Sizes, seed and masks are protocol: both sides chunk
+  independently (delta sync), so they are pinned by `TestSplitBoundsAndDeterminism` and never change within
+  manifest `v: 1`.
+- **Hashes:** BLAKE3-256 per chunk (chunk ID) and over the whole file (`hash`); the manifest itself is
+  identified by the BLAKE3 of its JSON bytes. Bao/verified streaming is not used yet (single source).
+- **Manifest** `{v:1, name, files:[{path, size, modTime, exec?, hash, chunks:[{h, s}]}], dirs}`: slash paths
+  relative to the destination, the sent directory's own name first. `ValidPath` rejects absolute paths, `..`,
+  empty/`.` parts, backslashes, `:` (drive letters, ADS), NUL, trailing dots/spaces, reserved Windows names and
+  `.lapis-tmp` names; duplicates are checked case-insensitively. Symlinks and special files are not sent.
+- **Wire:** control messages `transfer.offer {id, name, files, bytes, manifest, share?}`, `transfer.accept`,
+  `transfer.reject`, `transfer.cancel`, `transfer.done` (all `{id, reason?}`), `transfer.pull {id, share,
+  path?}`. The **manifest goes over a bulk stream**, not control (deviation from the brief, for a reason: a
+  large tree's manifest exceeds the 1 MiB control-message cap and would hold up pings at urgency 0). Bulk
+  stream (class 3): `uint32 len + JSON {v:1, op: "manifest"|"chunks", id, file, want(bitmap, base64)}` →
+  `uint32 len + JSON {error?}` → manifest blob, or per wanted chunk `uint32 index, uint32 size, data`, ended by
+  `0xffffffff` (or `0xfffffffe` + message when the source no longer matches). One stream per file.
+- **Pull model:** the receiver drives everything after consent: fetch manifest (checked against the offer's
+  hash), then per file: re-verify chunks a previous attempt marked, copy chunks found in the existing
+  destination file (delta sync, `localChunks`), request the rest with a bitmap, verify each chunk, `WriteAt`
+  into `<path>.lapis-tmp`, verify the whole file, fsync, rename, set mtime. The sender re-hashes every chunk it
+  reads and fails the transfer if the source changed since the offer.
+- **State:** `<state>/transfers/<id>.json` (record: status, manifest hash, per-file done bitmap, per-file
+  verified-chunk bitmaps, saved ≤1/s and per file) + `<id>.manifest.json`. Incoming `active` becomes `waiting`
+  on load and on transient errors; `OnConnected` (or a new connection during a run: `kick`) resumes it.
+  Errors are transient (connection) or permanent (`permanentError`: bad manifest/hash, source changed, disk
+  errors) → `failed`. Finished records are kept 7 days. Staging files are removed on cancel/reject/failure.
+- **Consent:** offers are `pending` until `v1.transfer.approve`, unless the sender has `autoAccept` in our peer
+  list or we pulled it (`requested` → auto). Shares (`config.shares`) say what peers may pull; unknown and
+  forbidden shares get the same `share not available`, and resolved paths must stay inside the share after
+  `EvalSymlinks`.
+- Bulk streams carry RFC 9218 urgency 5 on QUIC, so transfers never starve control, mesh or service traffic.
+  `Node.testTransferRate` (tests only) rate-limits received chunk data so a test can cut the link midway.
 
 ### 8.5 Discovery extras
 - mDNS comes later. It overlaps the beacon, and port 5353 is shared with avahi and the Windows DNS client, so use
@@ -393,6 +439,25 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   are never re-forwarded and packets from our injector ports are never captured. 200 packets/s per direction,
   8 KiB max, drops reported as `bridge.dropped`. Discovery only: gameplay unicast to the discovered host needs a
   forward or the mesh. Multicast loopback is enabled on capture and injector sockets (Windows rule, §12).
+- **Datagram mode (milestone 6):** `services[].mode` / `forwards[].mode` = `stream` (default) or `datagram`.
+  The service's mode is announced in the manifest (`mode`) as the default for forwards; a forward's own mode
+  wins; the exposing side honours either. A UDP opener in datagram mode adds `datagrams: true` to the open
+  request when its connection has QUIC datagrams; the exposing side registers a flow
+  (`Conn.NewFlowID` + `Conn.OpenFlow`) *before* answering `{flow: <id>}`. Flow datagrams share the connection's
+  QUIC datagrams with mesh packets, told apart by the first byte: IP packets start with 0x4_/0x6_, flows with
+  `0x01` (ID allocated by the sender) or `0x02` (allocated by the receiver) + uvarint ID + payload; the two
+  type bytes keep each side's ID space apart, and `SendPacket` sends any packet starting 0x01/0x02 on the
+  stream so it is never misread. The service stream stays open for the session (lifetime, idle timeout) and
+  still carries `uint16`-framed payloads that exceed the datagram limit (`ErrDatagramTooLarge`). No flow (old
+  peer, TCP, relay) → stream framing throughout; `v` stays 1. A session keeps its transport for its lifetime
+  (no switch to datagrams after a TCP→QUIC upgrade; new sessions use the new connection).
+- **Services on the mesh (milestone 6, mesh tag):** `services.Manager.SetMesh(MeshHost)` binds every TCP/UDP
+  port of every exposed service on the netstack (all mesh addresses, dual stack). The caller is
+  `Router.PeerFor(source address)` (trustworthy thanks to anti-spoofing) and must pass the same check as a
+  service stream (`Manager.target`); refusals close the connection / drop the datagrams and publish
+  `service.denied` with `mesh: true` (once per UDP source). UDP is demultiplexed per source address with its
+  own connected socket to the target. Listeners follow config changes; a port already used on the netstack
+  (e.g. by an embedder) is logged and skipped. `Manager.MeshPorts()` lists them.
 - **Proxy** (`config.proxy`, proxy tag, off by default, default `127.0.0.1:19080`, below the transport's random
   port range): one loopback port; first byte `0x05` = SOCKS5 (no auth, CONNECT only), otherwise HTTP (CONNECT and
   absolute-form `http://` requests, never chained to another proxy). Destinations: `<service>.<peer>.lapis` →
@@ -454,6 +519,17 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   | `v1.services.connect` | `{peer, service, protocols?, listen?, persist?, connectTimeoutSeconds?}` | `ForwardStatus {id, peer, service, protocols, listen, persisted, activeConnections, error?}`; `-32002` if the port is busy |
   | `v1.services.disconnect` | `{id}` (= the forward's listen address) | also removes a persisted forward from config |
   | `v1.bridges.list` | – | `[{name, port, active, error?, sent, received}]` |
+  | `v1.transfer.send` | `{peer, path}` (absolute) | `transfer.Status`; chunks and hashes first, offer delivered when connected |
+  | `v1.transfer.pull` | `{peer, share ("<share>[/<path>]"), directory?}` | `transfer.Status` (state `requested`) |
+  | `v1.transfer.list` | – | `[transfer.Status]` both directions, finished ones for 7 days |
+  | `v1.transfer.approve` | `{id, directory?}` | pending → active; `-32002` in another state |
+  | `v1.transfer.reject` / `v1.transfer.cancel` | `{id}` | `-32002` if not possible in the current state |
+
+  `services.expose` and `services.connect` take an optional `mode` (`stream`/`datagram`); `ForwardStatus` has
+  `mode`. `transfer.Status` = `{id, direction (in/out), peer, name, state (requested, offered, pending,
+  active, waiting, completed, failed, cancelled, rejected), files, bytesTotal, bytesDone, bytesReceived,
+  bytesReused, directory?, source?, share?, error?, createdAt, updatedAt}`. Status gains `mesh.ipv4` and
+  `transfers` (unfinished count).
 
   Embedders may add methods via `Node.Mux()` in their own `vN.<app>.` namespace.
 
@@ -471,7 +547,10 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `quic`/`tcp`/`relay`, `upgrade`), `peer.disconnected`, `peer.rejected`; Phase 3: `nat.changed`,
   `relay.joined`, `relay.left`, `pair.started`, `pair.succeeded`, `pair.failed` (`final` = the session or
   attempt is over; host-side wrong guesses that leave the session open are not final); services milestone:
-  `services.manifest`, `service.denied`, `forward.failed`, `bridge.dropped`. Types and fields are a
+  `services.manifest`, `service.denied`, `forward.failed`, `bridge.dropped`; milestone 6: `mesh.ipv4.changed`,
+  `transfer.offered`, `transfer.accepted`, `transfer.progress` (≤ every 500ms per transfer),
+  `transfer.completed`, `transfer.failed` (`state`: failed/cancelled/rejected); `service.denied` gained
+  `mesh`, manifest entries gained `mode`. Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI
@@ -485,9 +564,12 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   Services: `expose --name --target host:port[-last] [--proto tcp,udp] (--allow <id>... | --allow-all-trusted)`,
   `unexpose <name>`, `services`, `connect <peer> <service> [--listen] [--proto] [--persist] [--timeout]`,
   `disconnect <id>`. `expose`/`unexpose` follow the same daemon-or-offline rule as `peers`; `connect` and
-  `disconnect` need the daemon.
+  `disconnect` need the daemon. `expose` and `connect` take `--mode stream|datagram`.
+  Transfers (need the daemon): `send <peer> <path> [--wait]`, `pull <peer> <share>[/<path>] [--dir] [--wait]`,
+  `transfers`, `approve <id> [--dir]`, `reject <id>`, `cancel <id>`. Incoming-offer approval is `approve`,
+  because `accept` is the pairing verb.
   `peers add/remove` go through the daemon when it holds the lock, otherwise edit config offline (same rule as
-  `config set`). Later: `send`, `pull`. Don't add stub commands before they work.
+  `config set`). Don't add stub commands before they work.
 - `--json`: stdout carries **only** machine output, either one JSON object or NDJSON for streams (`daemon --json`
   streams every event, `events --json`). Logs go to stderr (JSON-formatted in `--json` mode). Errors in `--json`
   mode are `{"error":{"kind","exitCode","message"}}` on stdout, even for parse errors.
@@ -505,8 +587,9 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Writes are atomic (temp + fsync + rename) and always validated. `Validate` returns all problems as
   `*FieldError{Path, Message}` joined.
 - Every endpoint list (`discovery.global`, `relays`, `nat.stunServers`, `rendezvous`) defaults to `[]`.
-- `services`, `forwards` and `bridges` default to `[]`; names are DNS labels; ranges span ≤256 ports. Services,
-  forwards, bridges and the peer list apply live; `proxy` and `mesh` are read at daemon start.
+- `services`, `forwards`, `bridges` and `shares` default to `[]`; names are DNS labels; ranges span ≤256 ports.
+  `mode: datagram` requires `udp` in `protocols`. Services, forwards, bridges, shares, `transfer` and the peer
+  list apply live; `proxy` and `mesh` are read at daemon start.
 - **Key reference** (defaults after `init`; `lapis-p2p schema config` has descriptions and types):
 
   | Key | Default / shape |
@@ -523,8 +606,10 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   | `mesh.{enabled, ipv6Prefix, ipv4Cidr, mtu}` | `false, "fd9d:fdd:6c0::/48", "100.112.0.0/16", 1280` |
   | `proxy.{enabled, address}` | `false, "127.0.0.1:19080"` |
   | `peers[]` | `{deviceId, name, addresses: ["dynamic", URLs…], autoAccept}` |
-  | `services[]` | `{name, protocols: ["tcp","udp"], target: "host:port[-last]", allow: [DeviceID], allowAllTrusted}` |
-  | `forwards[]` | `{peer, service, protocols, listen: "127.0.0.1:port[-last]", connectTimeoutSeconds}` |
+  | `services[]` | `{name, protocols: ["tcp","udp"], target: "host:port[-last]", allow: [DeviceID], allowAllTrusted, mode?}` |
+  | `forwards[]` | `{peer, service, protocols, listen: "127.0.0.1:port[-last]", connectTimeoutSeconds, mode?}` |
+  | `shares[]` | `{name, path (absolute), allow: [DeviceID], allowAllTrusted}` (default `[]`) |
+  | `transfer.directory` | `""` = `<state dir>/received` (absolute when set) |
   | `bridges[]` | `{name, port, group?, inject?, peers: [DeviceID]}` (empty peers = all connected trusted) |
   | `extensions` | `{}` keyed by reverse-DNS name, opaque |
 
@@ -547,7 +632,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Multi-daemon tests live in `pkg/node/*_integration_test.go` and run in the **normal** suite (no build tag; they
   are loopback-only and take seconds). Helpers: `startDaemon` / `startDaemonWith(daemonOpts{mod, paths, …})`,
   `initProfile` (learn a DeviceID before starting), `eventually`, `waitEvent`, `echoTargets`,
-  `reserveUDPPorts`. Proxy/mesh tests carry `//go:build mesh && proxy`. A `//go:build integration` tag is
+  `reserveUDPPorts`, `newLossyUDP` (a loopback UDP relay in front of a QUIC listener that drops a share of
+  packets), `waitTransfer`, `daemonOpts.rate`. Proxy/mesh tests carry `//go:build mesh && proxy`. A `//go:build integration` tag is
   reserved for future tests that need real networks.
 - Tests needing **fixed or adjacent ports** must use `reserveUDPPorts` (or the same pattern): hold every port
   bound at once, release right before the code under test binds, and pick from [20000, 32000), below the OS
@@ -619,12 +705,13 @@ scripts/build.sh                                  # all tiers × targets
    service, transport ranking + background upgrade, coordinated hole punching (relay/TCP → QUIC).
 4. ✅ **Pairing** (delivered with Phase 3): LAN short codes, `lapis://pair` invites, PAKE + TLS channel binding,
    `pair`/`accept`, `v1.pair.*`. Internet short codes via rendezvous move to the extras.
-5. **Transfer:** FastCDC + BLAKE3 manifests, `send`/`pull`, resume, multi-source, low-priority bulk connection.
-   Scheduled as part of the next milestone (§14).
+5. ✅ **Transfer** (milestone 6): FastCDC + BLAKE3 manifests, `send`/`pull`/shares, resume, delta sync, bulk
+   streams at low priority. Still to do: multi-source (Bao), a separate low-priority connection if shared
+   congestion control hurts game latency.
 6. ✅ **Services milestone** (items 6 and 7 below were delivered together; see §8.8).
    **Mesh (`mesh`):** ✅ packet router (datagrams + stream fallback, anti-spoofing), ✅ port forwards
-   (`expose`/`connect`, in core), ✅ broadcast/multicast bridge (core). Still to do: IPv4 collision negotiation,
-   per-game bridge profiles, exposing services on the netstack.
+   (`expose`/`connect`, in core; ✅ datagram mode), ✅ broadcast/multicast bridge (core), ✅ IPv4 collision
+   negotiation, ✅ services on the netstack. Still to do: per-game bridge profiles.
 7. **Proxy (`proxy`):** ✅ loopback SOCKS5 / HTTP CONNECT into the mesh and services. Still to do: SOCKS5 UDP
    ASSOCIATE, an opt-in internet *exit* through a peer, WebDAV/Range.
 8. **Extras:** mDNS, WebRTC gateway (`webrtc`), privileged TUN mode, standard WireGuard endpoint (`wireguard`),
@@ -632,39 +719,15 @@ scripts/build.sh                                  # all tiers × targets
 
 ---
 
-## 14. Next milestone (planned, not yet designed in detail)
+## 14. Next milestone (not designed yet)
 
-Three parts, in this order. Settle the open points with the maintainer, then record the decisions in §8 and the
-contracts in §9 in the same change.
+Milestone 6 (datagram mode, services on the mesh + IPv4 negotiation, transfers) is done; its decisions are in
+§8.2, §8.4 and §8.8 and its contracts in §9. Candidates for the next milestone, to settle with the maintainer:
 
-1. **UDP forwards over unreliable QUIC datagrams.** Today a UDP forward session is a reliable service stream with
-   `uint16`-framed datagrams (§8.8), so one lost packet delays every later one (head-of-line blocking).
-   - Keep the service stream for setup, authorization and lifetime. The request header gains an optional field
-     (e.g. `datagrams: true`); an exposing side that supports it answers with a flow ID. Older peers ignore the
-     field and the stream framing keeps working, so `v` stays 1.
-   - QUIC datagrams today carry only raw mesh IP packets (`Conn.SendPacket`, first nibble 4 or 6). Demultiplex by
-     the first byte: IP versions stay as they are, and a new type byte (proposal: `0x01` + uvarint flow ID +
-     payload) carries service datagrams. Mesh behaviour must not change.
-   - Fall back to the stream framing when the connection has no datagrams (TCP/relay) or a payload exceeds the
-     current datagram limit (about 1150–1200 bytes on real paths). An upgrade to QUIC may switch an open flow
-     to datagrams.
-   - Test with loss: a test link that drops packets must not stall later ones.
-2. **Exposed services on the mesh + IPv4 collision tie-breaking** (`mesh` tag).
-   - The exposing side also accepts each TCP/UDP service port on its own netstack addresses (IPv6 + IPv4). The
-     caller is identified by source mesh IP → DeviceID (`Router.PeerFor`; anti-spoofing makes the source
-     trustworthy), and the same `allow` check applies. The proxy can then reach services at mesh IPs directly.
-   - IPv4: replace "attempt 0 for everyone" (§8.2) with announced addresses. Each node announces its IPv4 in a
-     control message on connect. On a collision, the larger DeviceID moves to the next `IPv4Candidate` attempt
-     and re-announces. Routers use the announced addresses. Status must show the real address, not the
-     candidate.
-3. **Resumable chunked transfers** (`pkg/transfer`, core) per §8.4.
-   - Use FastCDC (16/64/256 KiB) and BLAKE3 chunk IDs and file root (`lukechampine.com/blake3`, approved; add it to
-     `NOTICE`).
-   - A manifest of files and chunk lists goes over control; chunks go over bulk streams (class 3).
-   - Partial state lives under the profile's `state/` dir so a transfer resumes after a restart or disconnect.
-   - Receiving needs consent unless the peer has `autoAccept`.
-   - Use for game saves and files. Multi-source later.
-   - CLI `send` / `pull`. The pairing verb `accept` is taken: incoming-offer approval needs another name or a
-     subcommand.
-   - Add events and RPCs under `v1.transfer.*`.
-
+1. **Multi-source transfers:** fetch chunks of one manifest from several peers that have them (Bao verified
+   streaming from `lukechampine.com/blake3/bao`), and a transfer "seed" concept.
+2. **UDP sessions across upgrades:** move an open stream-mode UDP session onto datagrams when its peer
+   connection is upgraded from TCP/relay to QUIC (today only new sessions get datagrams).
+3. **Persisted IPv4 attempt** so a device keeps its negotiated mesh IPv4 address across restarts.
+4. Extras from §13: SOCKS5 UDP ASSOCIATE (could use datagram flows), per-game bridge profiles, mDNS, TUN mode,
+   WireGuard endpoint, WebRTC gateway, firewall helper, internet rendezvous, release workflow.

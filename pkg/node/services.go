@@ -59,7 +59,7 @@ func (n *Node) connectForward(p ConnectParams) (services.ForwardStatus, error) {
 	if !ok {
 		return services.ForwardStatus{}, control.Errorf(control.CodeInvalidParams, "unknown or ambiguous peer %q", p.Peer)
 	}
-	f := config.ForwardConfig{Peer: id, Service: p.Service, Protocols: p.Protocols, Listen: p.Listen, ConnectTimeoutSeconds: p.ConnectTimeoutSeconds}
+	f := config.ForwardConfig{Peer: id, Service: p.Service, Protocols: p.Protocols, Listen: p.Listen, ConnectTimeoutSeconds: p.ConnectTimeoutSeconds, Mode: p.Mode}
 	var entry *events.ServiceEntry
 	if entries, ok := nw.services.Remote(id); ok {
 		if i := slices.IndexFunc(entries, func(e events.ServiceEntry) bool { return e.Name == p.Service }); i >= 0 {

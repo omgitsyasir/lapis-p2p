@@ -12,6 +12,7 @@ import (
 	"context"
 	"io"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -124,3 +125,60 @@ func TestRouterTCPAndSpoofing(t *testing.T) {
 }
 
 func dst16(b [16]byte) netip.Addr { return netip.AddrFrom16(b) }
+
+// TestRouterIPv4Collisions: announced addresses replace guessed ones; two
+// peers claiming one address route to the smaller DeviceID and the larger
+// is asked to move; a peer claiming our address makes us move only if our
+// DeviceID is larger.
+func TestRouterIPv4Collisions(t *testing.T) {
+	prefix := netip.MustParsePrefix("fd9d:fdd:6c0::/48")
+	cidr := netip.MustParsePrefix("100.112.0.0/24")
+	ids := make([]identity.DeviceID, 3)
+	for i := range ids {
+		id, _ := identity.Generate()
+		ids[i] = id.DeviceID()
+	}
+	slices.SortFunc(ids, func(a, b identity.DeviceID) int { return a.Compare(b) })
+	small, mid, large := ids[0], ids[1], ids[2]
+
+	as := Addresses(prefix, cidr, mid)
+	st, err := NewStack(Options{IPv6: as[0], IPv4: as[1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	r := NewRouter(st, prefix, cidr, nil)
+	r.SetSelf(mid)
+	r.SetPeers([]identity.DeviceID{small, large})
+
+	x := netip.MustParseAddr("100.112.0.77")
+	if d := r.PeerIPv4(large, x); d.MoveSelf || len(d.Notify) != 0 {
+		t.Fatalf("first claim: %+v", d)
+	}
+	if id, ok := r.PeerFor(x); !ok || id != large {
+		t.Fatal("announced address not routed")
+	}
+	if d := r.PeerIPv4(small, x); len(d.Notify) != 1 || d.Notify[0] != large {
+		t.Fatalf("third-party collision: %+v", d)
+	}
+	if id, _ := r.PeerFor(x); id != small {
+		t.Fatal("collision should route to the smaller DeviceID")
+	}
+
+	// small claims our address: it is smaller, so we move.
+	own := r.IPv4()
+	if d := r.PeerIPv4(small, own); !d.MoveSelf {
+		t.Fatalf("claim on our address by a smaller ID: %+v", d)
+	}
+	a, err := r.MoveIPv4()
+	if err != nil || a == own || r.IPv4() != a || st.IPv4() != a {
+		t.Fatalf("move: %v %v", a, err)
+	}
+	if id, ok := r.PeerFor(own); !ok || id != small {
+		t.Fatal("our old address should now route to small")
+	}
+	// large claims our new address: large moves, not us.
+	if d := r.PeerIPv4(large, a); d.MoveSelf {
+		t.Fatal("moved for a larger DeviceID")
+	}
+}

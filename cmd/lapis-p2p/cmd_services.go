@@ -28,6 +28,7 @@ type ExposeCmd struct {
 	Proto           []string `default:"tcp" sep:"," help:"tcp, udp or tcp,udp."`
 	Allow           []string `help:"DeviceID allowed to use the service; repeatable."`
 	AllowAllTrusted bool     `help:"Allow every trusted peer."`
+	Mode            string   `enum:"stream,datagram," default:"" placeholder:"stream|datagram" help:"UDP delivery announced to peers: stream (reliable, ordered) or datagram (unreliable QUIC datagrams, no head-of-line blocking). Default stream."`
 }
 
 func (c *ExposeCmd) Run(app *App) error {
@@ -42,8 +43,8 @@ func (c *ExposeCmd) Run(app *App) error {
 	if len(allow) == 0 && !c.AllowAllTrusted {
 		return &exitErr{code: ExitUsage, kind: "usage", err: errors.New("give --allow <device-id> or --allow-all-trusted")}
 	}
-	s := config.ServiceConfig{Name: c.Name, Target: c.Target, Protocols: c.Proto, Allow: allow, AllowAllTrusted: c.AllowAllTrusted}
-	params := node.ExposeParams{Name: s.Name, Target: s.Target, Protocols: s.Protocols, Allow: s.Allow, AllowAllTrusted: s.AllowAllTrusted}
+	s := config.ServiceConfig{Name: c.Name, Target: c.Target, Protocols: c.Proto, Allow: allow, AllowAllTrusted: c.AllowAllTrusted, Mode: c.Mode}
+	params := node.ExposeParams{Name: s.Name, Target: s.Target, Protocols: s.Protocols, Allow: s.Allow, AllowAllTrusted: s.AllowAllTrusted, Mode: s.Mode}
 	var out config.ServiceConfig
 	err := peersEdit(app, "v1.services.expose", params, &out, func(cfg *config.Config) (*config.Config, error) {
 		out = s
@@ -140,6 +141,7 @@ type ConnectCmd struct {
 	Proto   []string      `sep:"," help:"tcp, udp or tcp,udp (default: what the peer offers)."`
 	Persist bool          `help:"Save in config.json and restore at daemon start."`
 	Timeout time.Duration `default:"30s" help:"How long a local connection waits for the peer to connect."`
+	Mode    string        `enum:"stream,datagram," default:"" placeholder:"stream|datagram" help:"UDP delivery: stream or datagram (falls back to the stream over TCP and relays). Default: what the service announces."`
 }
 
 func (c *ConnectCmd) Run(app *App) error {
@@ -150,7 +152,7 @@ func (c *ConnectCmd) Run(app *App) error {
 	}
 	defer cl.Close()
 	var st services.ForwardStatus
-	p := node.ConnectParams{Peer: c.Peer, Service: c.Service, Protocols: c.Proto, Listen: c.Listen, Persist: c.Persist, ConnectTimeoutSeconds: int(c.Timeout.Seconds())}
+	p := node.ConnectParams{Peer: c.Peer, Service: c.Service, Protocols: c.Proto, Listen: c.Listen, Persist: c.Persist, ConnectTimeoutSeconds: int(c.Timeout.Seconds()), Mode: c.Mode}
 	if err := cl.Call(ctx, "v1.services.connect", p, &st); err != nil {
 		return err
 	}

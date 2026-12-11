@@ -21,6 +21,7 @@ import (
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
+	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
 )
 
 // ForwardStatus describes a local forward.
@@ -33,6 +34,7 @@ type ForwardStatus struct {
 	Persisted         bool     `json:"persisted" desc:"Stored in config.json and restored at start."`
 	ActiveConnections int64    `json:"activeConnections" desc:"Open TCP connections and UDP sessions."`
 	Error             string   `json:"error,omitempty" desc:"Why a persisted forward is not bound (retried every 30s)."`
+	Mode              string   `json:"mode,omitempty" enum:"stream,datagram" desc:"Configured UDP delivery; empty follows the service's announcement."`
 }
 
 // ErrForwardNotFound is returned by Disconnect for an unknown ID.
@@ -71,7 +73,7 @@ func (f *forward) status() ForwardStatus {
 	}
 	return ForwardStatus{
 		ID: f.id, Peer: f.cfg.Peer.String(), Service: f.cfg.Service, Protocols: slices.Clone(f.cfg.Protocols),
-		Listen: listen, Persisted: f.persisted, ActiveConnections: f.active.Load(), Error: f.err,
+		Listen: listen, Persisted: f.persisted, ActiveConnections: f.active.Load(), Error: f.err, Mode: f.cfg.Mode,
 	}
 }
 
@@ -386,20 +388,45 @@ func (m *Manager) serveUDP(f *forward, pc *net.UDPConn, index int) {
 	}
 }
 
+// udpDatagrams reports whether a forward's UDP sessions ask for datagram
+// mode: the forward's own mode, else what the peer's manifest announces.
+func (m *Manager) udpDatagrams(f *forward) bool {
+	if f.cfg.Mode != "" {
+		return f.cfg.Mode == config.ModeDatagram
+	}
+	entries, _ := m.Remote(f.cfg.Peer)
+	for _, e := range entries {
+		if e.Name == f.cfg.Service {
+			return e.Mode == config.ModeDatagram
+		}
+	}
+	return false
+}
+
 func (m *Manager) runUDPSession(f *forward, pc *net.UDPConn, src netip.AddrPort, s *udpSession, index int) {
 	f.active.Add(1)
 	defer f.active.Add(-1)
 	ctx, cancel := context.WithTimeout(f.ctx, m.connectTimeout(f))
-	st, err := m.Open(ctx, f.cfg.Peer, f.cfg.Service, "udp", index)
+	var st transport.Stream
+	var flow *transport.Flow
+	c, err := m.opts.Peers.WaitConn(ctx, f.cfg.Peer)
+	if err == nil {
+		st, flow, err = openOn(ctx, c, f.cfg.Service, "udp", index, m.udpDatagrams(f))
+	}
 	cancel()
 	if err != nil {
 		m.failed(f, "udp", err)
 		return
 	}
 	defer st.Close()
+	if flow != nil {
+		defer flow.Close()
+	}
 	idle := newIdleTimer(m.opts.UDPIdle, func() { st.Close() })
 	defer idle.stop()
-	stop := context.AfterFunc(f.ctx, func() { st.Close() })
+	sctx, scancel := context.WithCancel(f.ctx)
+	defer scancel()
+	stop := context.AfterFunc(sctx, func() { st.Close() })
 	defer stop()
 	done := make(chan struct{})
 	go func() {
@@ -414,11 +441,23 @@ func (m *Manager) runUDPSession(f *forward, pc *net.UDPConn, src netip.AddrPort,
 			pc.WriteToUDPAddrPort(p, src)
 		}
 	}()
+	if flow != nil {
+		go func() {
+			for {
+				p, err := flow.Receive(sctx)
+				if err != nil {
+					return
+				}
+				idle.touch()
+				pc.WriteToUDPAddrPort(p, src)
+			}
+		}()
+	}
 	for {
 		select {
 		case p := <-s.queue:
 			idle.touch()
-			if writeDatagram(st, p) != nil {
+			if sendUDP(st, flow, p) != nil {
 				st.Close()
 				<-done
 				return

@@ -41,6 +41,7 @@ type daemonOpts struct {
 	loopback bool // allow loopback for hole punching and global discovery
 	mod      func(*config.Config)
 	paths    *config.Paths // already initialized (initProfile); skips init
+	rate     int64         // transfer receive rate limit (bytes/s)
 }
 
 // initProfile initializes a profile without starting it, so a test can
@@ -88,6 +89,7 @@ func startDaemonWith(t *testing.T, name string, o daemonOpts) *daemon {
 		t.Fatal(err)
 	}
 	n.testLoopback = o.loopback
+	n.testTransferRate = o.rate
 	d := &daemon{n: n, sub: n.Events().Subscribe(1024)}
 	started := n.Events().Subscribe(4, string(events.DaemonStarted))
 	defer started.Close()

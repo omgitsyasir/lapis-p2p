@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -26,7 +27,14 @@ type ServiceConfig struct {
 	Target          string              `json:"target" desc:"Local endpoint host:port, or host:first-last for a port range (max 256 ports)."`
 	Allow           []identity.DeviceID `json:"allow" desc:"Peers allowed to use the service."`
 	AllowAllTrusted bool                `json:"allowAllTrusted,omitempty" desc:"Allow every trusted peer (overrides allow)."`
+	Mode            string              `json:"mode,omitempty" enum:"stream,datagram" desc:"UDP delivery announced to peers as the default for their forwards: stream (reliable, ordered; the default) or datagram (unreliable QUIC datagrams, no head-of-line blocking)."`
 }
+
+// UDP delivery modes of services and forwards.
+const (
+	ModeStream   = "stream"
+	ModeDatagram = "datagram"
+)
 
 // Allows reports whether id may use the service. id must be a trusted peer.
 func (s ServiceConfig) Allows(id identity.DeviceID) bool {
@@ -41,6 +49,7 @@ type ForwardConfig struct {
 	Protocols             []string          `json:"protocols" desc:"tcp and/or udp."`
 	Listen                string            `json:"listen" desc:"Loopback host:port or host:first-last; port i forwards to the service's port i."`
 	ConnectTimeoutSeconds int               `json:"connectTimeoutSeconds,omitempty" desc:"How long a local connection waits for the peer to connect (on-demand dial); default 30."`
+	Mode                  string            `json:"mode,omitempty" enum:"stream,datagram" desc:"UDP delivery: stream (reliable, ordered) or datagram (unreliable QUIC datagrams; falls back to the stream over TCP and relays). Default: what the service announces, else stream."`
 }
 
 // BridgeConfig relays UDP broadcast/multicast discovery traffic on one port
@@ -57,6 +66,24 @@ type BridgeConfig struct {
 type ProxyConfig struct {
 	Enabled bool   `json:"enabled" desc:"Serve SOCKS5 and HTTP proxy requests for <peer>.lapis names and mesh addresses (requires the proxy build tag)."`
 	Address string `json:"address" desc:"Loopback listen address; SOCKS5 and HTTP share the port."`
+}
+
+// ShareConfig is a local file or directory peers may pull.
+type ShareConfig struct {
+	Name            string              `json:"name" desc:"Share name (a DNS label); peers pull <name> or <name>/<path inside>."`
+	Path            string              `json:"path" desc:"Absolute path of the shared file or directory."`
+	Allow           []identity.DeviceID `json:"allow" desc:"Peers allowed to pull."`
+	AllowAllTrusted bool                `json:"allowAllTrusted,omitempty" desc:"Allow every trusted peer (overrides allow)."`
+}
+
+// Allows reports whether id may pull from the share. id must be a trusted peer.
+func (s ShareConfig) Allows(id identity.DeviceID) bool {
+	return s.AllowAllTrusted || slices.Contains(s.Allow, id)
+}
+
+// TransferConfig configures file transfers.
+type TransferConfig struct {
+	Directory string `json:"directory,omitempty" desc:"Where received transfers are written; default <state dir>/received."`
 }
 
 // DefaultProxyAddress is below the transport's random port range [20000,60000).
@@ -113,6 +140,18 @@ func (v *validator) protocols(path string, ps []string) {
 	}
 }
 
+func (v *validator) mode(path, mode string, protos []string) {
+	switch mode {
+	case "", ModeStream:
+	case ModeDatagram:
+		if !slices.Contains(protos, "udp") {
+			v.add(path, "datagram mode needs udp")
+		}
+	default:
+		v.add(path, "must be stream or datagram")
+	}
+}
+
 func (v *validator) services(c *Config) {
 	names := map[string]bool{}
 	for i, s := range c.Services {
@@ -124,6 +163,7 @@ func (v *validator) services(c *Config) {
 		}
 		names[s.Name] = true
 		v.protocols(path+".protocols", s.Protocols)
+		v.mode(path+".mode", s.Mode, s.Protocols)
 		if _, first, _, err := ParsePortRange(s.Target); err != nil {
 			v.add(path+".target", "%v", err)
 		} else if first == 0 {
@@ -150,6 +190,7 @@ func (v *validator) services(c *Config) {
 			v.add(path+".service", "must be a DNS label")
 		}
 		v.protocols(path+".protocols", f.Protocols)
+		v.mode(path+".mode", f.Mode, f.Protocols)
 		host, first, last, err := ParsePortRange(f.Listen)
 		switch {
 		case err != nil:
@@ -200,6 +241,28 @@ func (v *validator) services(c *Config) {
 				v.add(path+".inject", "must be an IP address")
 			}
 		}
+	}
+
+	snames := map[string]bool{}
+	for i, s := range c.Shares {
+		path := fmt.Sprintf("shares[%d]", i)
+		if !ValidName(s.Name) {
+			v.add(path+".name", "must be a DNS label")
+		} else if snames[s.Name] {
+			v.add(path+".name", "duplicate share %q", s.Name)
+		}
+		snames[s.Name] = true
+		if !filepath.IsAbs(s.Path) {
+			v.add(path+".path", "must be an absolute path")
+		}
+		for j, id := range s.Allow {
+			if id.IsEmpty() {
+				v.add(fmt.Sprintf("%s.allow[%d]", path, j), "empty device ID")
+			}
+		}
+	}
+	if d := c.Transfer.Directory; d != "" && !filepath.IsAbs(d) {
+		v.add("transfer.directory", "must be an absolute path")
 	}
 
 	if c.Proxy.Address == "" {
