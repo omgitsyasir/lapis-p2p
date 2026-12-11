@@ -168,8 +168,11 @@ func runAcceptor(ctx context.Context, c *transport.Conn, self identity.DeviceID,
 type hostSession func(mode, session string) (pw []byte, ok bool)
 
 // runHost runs the host (listener) side. It returns the mode and session the
-// acceptor asked for, even on failure, so failures can be counted.
-func runHost(ctx context.Context, c *transport.Conn, self identity.DeviceID, lookup hostSession) (mode, session string, err error) {
+// acceptor asked for, even on failure. wrong, if set, runs when the acceptor
+// proved the wrong code, *before* pair.error is sent: an acceptor that
+// retries as soon as it reads the error must find the failure already
+// counted and the session free again.
+func runHost(ctx context.Context, c *transport.Conn, self identity.DeviceID, lookup hostSession, wrong func()) (mode, session string, err error) {
 	var h helloData
 	if err := expect(ctx, c, msgHello, &h); err != nil {
 		return "", "", err
@@ -208,6 +211,9 @@ func runHost(ctx context.Context, c *transport.Conn, self identity.DeviceID, loo
 		return h.Mode, h.Session, err
 	}
 	if !hmac.Equal(cd.MAC, confirmMAC(key, "acceptor", tr)) {
+		if wrong != nil {
+			wrong()
+		}
 		sendError(c, "wrong code", true)
 		return h.Mode, h.Session, ErrWrongCode
 	}

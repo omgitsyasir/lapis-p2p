@@ -381,21 +381,24 @@ func (m *Manager) Send(peer identity.DeviceID, src string) (Status, error) {
 		return Status{}, err
 	}
 	abs, _ := filepath.Abs(src)
-	r, err := m.newOutgoing(newID(), peer, man, base, abs, "")
+	st, offer, err := m.newOutgoing(newID(), peer, man, base, abs, "")
 	if err != nil {
 		return Status{}, err
 	}
-	m.deliverOffer(r)
-	return r.Status, nil
+	m.deliverOffer(peer, offer)
+	return st, nil
 }
 
-func (m *Manager) newOutgoing(id string, peer identity.DeviceID, man *Manifest, base, src, share string) (*record, error) {
+// newOutgoing registers an outgoing transfer and returns snapshots of its
+// status and offer taken under m.mu: once the record is in m.recs, control
+// handlers and workers may change it concurrently.
+func (m *Manager) newOutgoing(id string, peer identity.DeviceID, man *Manifest, base, src, share string) (Status, offerMsg, error) {
 	raw, h, err := man.Encode()
 	if err != nil {
-		return nil, err
+		return Status{}, offerMsg{}, err
 	}
 	if err := config.WriteFileAtomic(m.manifestPath(id), raw, 0o600); err != nil {
-		return nil, err
+		return Status{}, offerMsg{}, err
 	}
 	now := time.Now().UTC()
 	r := &record{
@@ -409,26 +412,25 @@ func (m *Manager) newOutgoing(id string, peer identity.DeviceID, man *Manifest, 
 	defer m.mu.Unlock()
 	if m.stopped {
 		os.Remove(m.manifestPath(id))
-		return nil, ErrNotRunning
+		return Status{}, offerMsg{}, ErrNotRunning
 	}
 	if _, taken := m.recs[id]; taken {
 		os.Remove(m.manifestPath(id))
-		return nil, errors.New("transfer: ID in use")
+		return Status{}, offerMsg{}, errors.New("transfer: ID in use")
 	}
 	m.recs[id] = r
 	m.manifests[id], m.raw[id] = man, raw
 	m.persist(r)
-	return r, nil
+	return r.Status, r.offer(), nil
 }
 
+// offer builds the offer message. Callers hold m.mu.
 func (r *record) offer() offerMsg {
 	return offerMsg{ID: r.ID, Name: r.Name, Files: r.Files, Bytes: r.BytesTotal, Manifest: r.ManifestHash, Share: r.Share}
 }
 
 // deliverOffer sends the offer, dialing the peer on demand.
-func (m *Manager) deliverOffer(r *record) {
-	peer, _ := identity.ParseDeviceID(r.Peer)
-	msg := r.offer()
+func (m *Manager) deliverOffer(peer identity.DeviceID, msg offerMsg) {
 	m.goTracked(func() {
 		ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
 		defer cancel()
@@ -475,7 +477,7 @@ func (m *Manager) accept(id, dir string, explicit bool) (Status, error) {
 	st := r.Status
 	m.opts.Bus.Publish(events.TransferAccepted, r.data())
 	m.mu.Unlock()
-	m.send(r.Peer, msgAccept, idMsg{ID: id})
+	m.send(st.Peer, msgAccept, idMsg{ID: id})
 	m.opts.Logger.Info("receiving transfer", "id", id, "name", st.Name, "directory", st.Directory, "explicit", explicit)
 	m.startWorker(id)
 	return st, nil
@@ -564,15 +566,21 @@ func (m *Manager) Pull(peer identity.DeviceID, ref, dir string) (Status, error) 
 	}
 	m.recs[r.ID] = r
 	m.persist(r)
+	st, msg := r.Status, r.pull()
 	m.mu.Unlock()
-	m.deliverPull(r)
-	return r.Status, nil
+	m.deliverPull(peer, msg)
+	return st, nil
 }
 
-func (m *Manager) deliverPull(r *record) {
-	peer, _ := identity.ParseDeviceID(r.Peer)
+// pull builds the pull request of a requested transfer, whose Name is the
+// share reference until the offer arrives. Callers hold m.mu.
+func (r *record) pull() pullMsg {
 	share, sub, _ := strings.Cut(r.Name, "/")
-	msg := pullMsg{ID: r.ID, Share: share, Path: sub}
+	return pullMsg{ID: r.ID, Share: share, Path: sub}
+}
+
+// deliverPull sends a pull request, dialing the peer on demand.
+func (m *Manager) deliverPull(peer identity.DeviceID, msg pullMsg) {
 	m.goTracked(func() {
 		ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
 		defer cancel()
@@ -601,8 +609,8 @@ func (m *Manager) OnConnected(c *transport.Conn) {
 			}
 		}
 	})
-	var offers []*record
-	var pulls []*record
+	var offers []offerMsg
+	var pulls []pullMsg
 	var resume []string
 	m.mu.Lock()
 	for _, r := range m.recs {
@@ -611,19 +619,19 @@ func (m *Manager) OnConnected(c *transport.Conn) {
 		}
 		switch {
 		case r.Direction == "out" && r.State == StateOffered:
-			offers = append(offers, r)
+			offers = append(offers, r.offer())
 		case r.Direction == "in" && r.State == StateRequested:
-			pulls = append(pulls, r)
+			pulls = append(pulls, r.pull())
 		case r.Direction == "in" && (r.State == StateActive || r.State == StateWaiting):
 			resume = append(resume, r.ID)
 		}
 	}
 	m.mu.Unlock()
-	for _, r := range offers {
-		m.deliverOffer(r)
+	for _, o := range offers {
+		m.deliverOffer(c.RemoteID(), o)
 	}
-	for _, r := range pulls {
-		m.deliverPull(r)
+	for _, p := range pulls {
+		m.deliverPull(c.RemoteID(), p)
 	}
 	for _, id := range resume {
 		m.startWorker(id)
@@ -785,13 +793,13 @@ func (m *Manager) handlePull(c *transport.Conn, msg transport.Message) {
 			refuse("cannot read the shared path")
 			return
 		}
-		r, err := m.newOutgoing(p.ID, peer, man, base, src, p.Share)
+		_, offer, err := m.newOutgoing(p.ID, peer, man, base, src, p.Share)
 		if err != nil {
 			refuse(err.Error())
 			return
 		}
 		m.opts.Logger.Info("sending pulled share", "id", p.ID, "device", peer, "share", p.Share, "path", p.Path)
-		c.Control().SendData(msgOffer, 0, r.offer())
+		c.Control().SendData(msgOffer, 0, offer)
 	})
 }
 

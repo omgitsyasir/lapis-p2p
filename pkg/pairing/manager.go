@@ -252,27 +252,42 @@ func (m *Manager) HandleInbound(c *transport.Conn) {
 		}
 		return nil, false
 	}
-	_, _, err := runHost(ctx, c, m.opts.Self, lookup)
+	attemptFailed := func(info Info, err error) {
+		m.opts.Logger.Info("pairing attempt failed", "session", info.SessionID, "device", c.RemoteID(), "err", err)
+		m.opts.Bus.Publish(events.PairFailed, events.PairFailedData{SessionID: info.SessionID, DeviceID: c.RemoteID().String(), Mode: info.Mode, Role: "host", Reason: err.Error()})
+	}
+	// wrong counts a wrong code and frees the session before the acceptor
+	// is told (see runHost), so a quick retry never finds it still busy.
+	counted := false
+	wrong := func() {
+		sess, info := active, active.info
+		m.mu.Lock()
+		sess.failures++
+		sess.busy = false
+		over := sess.failures >= m.opts.MaxFailures
+		m.mu.Unlock()
+		active, counted = nil, true
+		attemptFailed(info, ErrWrongCode)
+		if over {
+			m.end(info.SessionID, fmt.Sprintf("too many failed attempts (%d)", m.opts.MaxFailures))
+		}
+	}
+	_, _, err := runHost(ctx, c, m.opts.Self, lookup, wrong)
+	if counted {
+		linger(c)
+		c.Close("pairing failed")
+		return
+	}
 	if active == nil {
 		linger(c)
 		c.Close("no matching pairing session")
 		return
 	}
-	sess, info := active, active.info
+	info := active.info
 	if err != nil {
 		release()
 		active = nil
-		m.opts.Logger.Info("pairing attempt failed", "session", info.SessionID, "device", c.RemoteID(), "err", err)
-		m.opts.Bus.Publish(events.PairFailed, events.PairFailedData{SessionID: info.SessionID, DeviceID: c.RemoteID().String(), Mode: info.Mode, Role: "host", Reason: err.Error()})
-		if errors.Is(err, ErrWrongCode) {
-			m.mu.Lock()
-			sess.failures++
-			over := sess.failures >= m.opts.MaxFailures
-			m.mu.Unlock()
-			if over {
-				m.end(info.SessionID, fmt.Sprintf("too many failed attempts (%d)", m.opts.MaxFailures))
-			}
-		}
+		attemptFailed(info, err)
 		linger(c)
 		c.Close("pairing failed")
 		return
