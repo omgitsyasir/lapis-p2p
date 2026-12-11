@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"slices"
@@ -221,7 +222,8 @@ func TestExposeConnect(t *testing.T) {
 func TestPersistedForwardAndPortRange(t *testing.T) {
 	var ports []int
 	for range 50 {
-		first := freeUDPPorts(t, 2)
+		first, release := reserveUDPPorts(t, 2)
+		release() // echoAt binds them itself and reports a lost race
 		_, ok1 := echoAt(t, first)
 		_, ok2 := echoAt(t, first+1)
 		if ok1 && ok2 {
@@ -241,7 +243,8 @@ func TestPersistedForwardAndPortRange(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	local := freeUDPPorts(t, 2)
+	local, release := reserveUDPPorts(t, 2) // both held until the forward binds
+	release()
 	fw := bob.connect(t, ConnectParams{Peer: "alice", Service: "game", Protocols: []string{"udp"}, Listen: fmt.Sprintf("127.0.0.1:%d-%d", local, local+1), Persist: true})
 	if !fw.Persisted {
 		t.Fatalf("%+v", fw)
@@ -262,30 +265,49 @@ func TestPersistedForwardAndPortRange(t *testing.T) {
 	}
 }
 
-func freeUDPPorts(t *testing.T, n int) int {
+// reserveUDPPorts finds n adjacent UDP ports on 127.0.0.1 and holds them
+// all bound at once; release closes them. Call release right before the
+// code under test binds them.
+//
+// Ports come from [20000, 32000), below the default ephemeral ranges of
+// Linux (32768+) and Windows (49152+): an ephemeral port picked with :0 is
+// handed out again to the next auto-bound socket in the system (on Windows
+// in particular), so "port+1 of an ephemeral port" is routinely taken by
+// the time a test binds it (CLAUDE.md §12).
+func reserveUDPPorts(t *testing.T, n int) (first int, release func()) {
 	t.Helper()
-	for range 50 {
-		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		first := pc.LocalAddr().(*net.UDPAddr).Port
-		pc.Close()
-		ok := true
+	const lo, hi = 20000, 32000
+	for range 200 {
+		first := lo + mrand.IntN(hi-lo-n)
+		held := make([]net.PacketConn, 0, n)
 		for i := range n {
 			c, err := net.ListenPacket("udp", "127.0.0.1:"+strconv.Itoa(first+i))
 			if err != nil {
-				ok = false
 				break
 			}
-			c.Close()
+			held = append(held, c)
 		}
-		if ok && first+n < 65536 {
-			return first
+		release := func() {
+			for _, c := range held {
+				c.Close()
+			}
 		}
+		if len(held) == n {
+			return first, release
+		}
+		release()
 	}
-	t.Fatal("no free UDP port range")
-	return 0
+	t.Fatalf("no %d adjacent free UDP ports", n)
+	return 0, nil
+}
+
+// freeUDPPorts is reserveUDPPorts with an immediate release, for callers
+// that bind the ports themselves (and retry or fail loudly if they lost them).
+func freeUDPPorts(t *testing.T, n int) int {
+	t.Helper()
+	first, release := reserveUDPPorts(t, n)
+	release()
+	return first
 }
 
 // TestForwardDialsOnDemand: bob's forward exists before alice is even

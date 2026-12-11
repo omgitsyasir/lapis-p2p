@@ -6,6 +6,31 @@ same change.
 
 ---
 
+## 0. Start here (session handoff)
+
+- **Repo:** module `github.com/omgitsyasir/lapis-p2p`, branch `dev` (default for work), license MPL-2.0. This file
+  is the complete source of truth. A new session needs no earlier conversation: read it end to end, run the §10
+  checklist to confirm a green tree, then pick up the next milestone in §14.
+- **State as of 2026-12-11:** every milestone below is implemented and tested on Linux + Windows CI.
+  1. Foundation: identity, config/profiles, events, JSON-RPC control socket + HTTP API, capabilities, CLI.
+  2. Transport (QUIC + TLS/TCP/yamux) and LAN discovery, peer manager.
+  3. WAN: STUN / NAT-PMP / UPnP, hole punching, global discovery client, relay fallback.
+  4. PAKE pairing (LAN short codes, `lapis://pair` invites).
+  5. Services milestone: service manifests + loopback port forwards (`expose`/`connect`), UDP broadcast bridge,
+     mesh packet router, loopback SOCKS5/HTTP proxy.
+
+  Milestones 1–4 are committed and pushed. The services milestone was finished on `dev` (check `git log`/`git
+  status`: it may still be uncommitted when you arrive; do not commit unless the maintainer asks).
+- **Next milestone:** §14 (UDP forwards over unreliable QUIC datagrams; services bound on the gVisor mesh IP +
+  IPv4 collision tie-breaking; resumable FastCDC + BLAKE3 transfers).
+- **Where things are:** layout in §5, settled designs in §8, every public contract (RPC, events, CLI, config) in
+  §9, conventions + CI in §10, platform gotchas in §12.
+- **Hard rules in one line each:** never touch `_upstream/`; never run `gofmt -w .` (scope to `cmd pkg internal`);
+  no hardcoded endpoints; `CGO_ENABLED=0`; go floor 1.26.0; keep the gVisor pin; ask before new dependencies;
+  never rename RPC/event/config fields; don't commit unless asked.
+
+---
+
 ## 1. What this project is
 
 `lapis-p2p` is a standalone, open-source (**MPL-2.0**), cross-platform (**Linux/SteamOS + Windows**) peer-to-peer
@@ -87,9 +112,11 @@ launchers, save syncers, co-op LAN tools, and self-hosted file or game servers.
   requires go 1.27.4 and calls itself unaudited research software. Revisit if it stabilises and the go floor allows.
 - Phase 3 needed **none** of `calmh/xdr`, `go-nat-pmp`, `goupnp` or `go-stun`: the relay XDR codec, NAT-PMP,
   UPnP IGD (adapted from Syncthing) and STUN are small and implemented in-tree.
-- **Approved for upcoming phases** (add to `NOTICE` when they land): `github.com/calmh/xdr`, `github.com/jackpal/go-nat-pmp`, `github.com/huin/goupnp` (or adapted Syncthing `upnp`),
-  `github.com/ccding/go-stun`, `lukechampine.com/blake3`,
-  `golang.zx2c4.com/wireguard` (`wireguard` tag only), and `github.com/pion/webrtc/v4` (`webrtc` tag only).
+- **Approved, not yet used** (add to `NOTICE` when they land): `lukechampine.com/blake3` (transfer, §14),
+  `golang.zx2c4.com/wireguard` (`wireguard` tag only), `github.com/pion/webrtc/v4` (`webrtc` tag only). Also
+  approved but made unnecessary by in-tree code: `github.com/calmh/xdr`, `github.com/jackpal/go-nat-pmp`,
+  `github.com/huin/goupnp`, `github.com/ccding/go-stun`. The services milestone added **no** dependencies
+  (`golang.org/x/net/proxy` used by a test is part of the existing `x/net`).
   Ask before adding anything else, especially anything with a large transitive tree.
 - Prefer the stdlib where it suffices: `crypto/hkdf`, `crypto/ecdh` and `crypto/rand.Text` are already used.
 
@@ -377,7 +404,7 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 
 ---
 
-## 9. Control plane contracts (IPC / CLI / config) — implemented in Phase 1
+## 9. Control plane contracts (IPC / CLI / config)
 
 ### Profiles and paths (`config.ResolvePaths`)
 - `--profile` / `-p` / `$LAPIS_P2P_PROFILE` (default `default`; empty means default) must match
@@ -406,15 +433,29 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `-32004` authFailed (pairing; the CLI maps it to exit code 5).
 - Events: after `v1.events.subscribe {types?, buffer?}` the server pushes
   `{"jsonrpc":"2.0","method":"v1.event","params":<Event>}`. Notifications may arrive before the subscribe response.
-- Methods: `v1.methods`, `v1.status`, `v1.capabilities`, `v1.config.get|set|unset|replace`,
-  `v1.daemon.shutdown`, `v1.events.subscribe|unsubscribe`; Phase 2: `v1.peers.list|add|remove|ping`,
-  `v1.discovery.lan`; Phase 3: `v1.discovery.global`, `v1.pair.start {mode, ttlSeconds}`,
-  `v1.pair.accept {code, name}` (code = short code or invite URI; returns the new peer's status),
-  `v1.pair.list`, `v1.pair.cancel {sessionId}`. `v1.status` includes `listen` (bound URLs with real ports),
-  `lanDiscovery`, `peersConnected`, `peersTotal`, and since Phase 3 `externalAddresses`, `natMappings`,
-  `relay`, `globalDiscovery`, `pairingSessions`; services milestone: `v1.services.list|expose|unexpose|connect|
-  disconnect`, `v1.bridges.list`, and status `meshRunning`, `proxyAddress`, `forwards`. Embedders may add methods via `Node.Mux()` in their own
-  `vN.<app>.` namespace.
+- Methods (the authoritative list with JSON Schemas is `lapis-p2p schema rpc` / `v1.methods`):
+
+  | Method | Params | Result / notes |
+  |---|---|---|
+  | `v1.methods` | – | method names |
+  | `v1.status` | – | `deviceId, deviceName, profile, version, tier, startedAt, uptimeSeconds, controlAddress, httpAddress?, listen` (bound URLs, real ports)`, lanDiscovery, peersConnected, peersTotal, mesh, externalAddresses, natMappings, relay?, globalDiscovery, pairingSessions, meshRunning, proxyAddress?, forwards` |
+  | `v1.capabilities` | – | compiled features + tier |
+  | `v1.config.get` / `set` / `unset` / `replace` | `{path}` / `{path, value}` / `{path}` / `{config}` | dotted path or JSON Pointer |
+  | `v1.daemon.shutdown` | – | |
+  | `v1.events.subscribe` / `unsubscribe` | `{types?, buffer?}` | then `v1.event` notifications |
+  | `v1.peers.list` / `add` / `remove` / `ping` | `add {deviceId, name?, addresses?, autoAccept?}`; others `{deviceId}` | `peers.Status` |
+  | `v1.discovery.lan` / `v1.discovery.global` | – | cache / server state |
+  | `v1.pair.start` | `{mode: "code"\|"invite", ttlSeconds?}` | session (code or invite) |
+  | `v1.pair.accept` | `{code, name?}` (short code or invite URI) | the new peer's status; `-32004` on wrong code |
+  | `v1.pair.list` / `v1.pair.cancel` | – / `{sessionId}` | |
+  | `v1.services.list` | – | `{exposed: [ServiceConfig], available: [{deviceId, name?, services: [{name, protocols, port, count}]}], forwards: [ForwardStatus]}` |
+  | `v1.services.expose` | `{name, target, protocols?, allow?, allowAllTrusted?}` | replaces a service of the same name |
+  | `v1.services.unexpose` | `{name}` | |
+  | `v1.services.connect` | `{peer, service, protocols?, listen?, persist?, connectTimeoutSeconds?}` | `ForwardStatus {id, peer, service, protocols, listen, persisted, activeConnections, error?}`; `-32002` if the port is busy |
+  | `v1.services.disconnect` | `{id}` (= the forward's listen address) | also removes a persisted forward from config |
+  | `v1.bridges.list` | – | `[{name, port, active, error?, sent, received}]` |
+
+  Embedders may add methods via `Node.Mux()` in their own `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
 - Binds loopback only (non-loopback is refused at both validation and listen). `POST /v1/rpc` takes one JSON-RPC
@@ -434,10 +475,11 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI
-- Commands: `init`, `daemon [--init]`, `status`, `config show|get|set|unset|path|validate`,
-  `peers [list] | add <id> [--name] [--addr ...] [--no-discovery] [--auto-accept] | remove <id>`,
-  `events [-t types]`, `pair [--invite] [--ttl 10m] [--no-wait]`, `accept <code-or-invite> [--name]`,
-  `capabilities`, `schema [all|config|events|rpc|capabilities]`, `version`. `pair` waits for the outcome (Ctrl-C
+- Global flags: `-p/--profile`, `--home`, `--json`, `--log-level` (stderr).
+- Commands: `init [--name]`, `daemon [--init]`, `status`, `config show|get <path>|set <path> <value>|unset
+  <path>|path|validate [<file>]`, `peers [list] | add <device-id> [--name] [--addr ...] [--no-discovery]
+  [--auto-accept] | remove <device-id>`, `events [-t types,prefix.*]`, `pair [--invite] [--ttl 10m] [--no-wait]`,
+  `accept <code-or-invite> [--name]`, `capabilities`, `schema [all|config|events|rpc|capabilities]`, `version`. `pair` waits for the outcome (Ctrl-C
   cancels the session) and exits 5 on failure; with `--json` it prints the session object, then the outcome.
   `accept` is a top-level verb for pairing; a later transfer "accept" must use a different name or a subcommand.
   Services: `expose --name --target host:port[-last] [--proto tcp,udp] (--allow <id>... | --allow-all-trusted)`,
@@ -465,6 +507,26 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Every endpoint list (`discovery.global`, `relays`, `nat.stunServers`, `rendezvous`) defaults to `[]`.
 - `services`, `forwards` and `bridges` default to `[]`; names are DNS labels; ranges span ≤256 ports. Services,
   forwards, bridges and the peer list apply live; `proxy` and `mesh` are read at daemon start.
+- **Key reference** (defaults after `init`; `lapis-p2p schema config` has descriptions and types):
+
+  | Key | Default / shape |
+  |---|---|
+  | `version` | `1` |
+  | `device.name` | hostname (≤64 chars) |
+  | `listen.addresses` | `["quic://0.0.0.0:P", "tcp://0.0.0.0:P"]`, P random, persisted at init |
+  | `discovery.local.{enabled, intervalSeconds, ipv4Group, ipv6Group}` | `true, 30, "239.192.152.149:24827", "[ff12::4c50:3250]:24827"` |
+  | `discovery.global` | `[]` (`https://host/?id=<DeviceID>`) |
+  | `nat.{stunServers, upnp, natpmp}` | `[], true, true` |
+  | `relays` | `[]` (`relay://host:port/?id=…` or `dynamic+https://…`) |
+  | `rendezvous` | `[]` (unused until internet short codes) |
+  | `control.http.{enabled, address}` | `false, "127.0.0.1:0"` |
+  | `mesh.{enabled, ipv6Prefix, ipv4Cidr, mtu}` | `false, "fd9d:fdd:6c0::/48", "100.112.0.0/16", 1280` |
+  | `proxy.{enabled, address}` | `false, "127.0.0.1:19080"` |
+  | `peers[]` | `{deviceId, name, addresses: ["dynamic", URLs…], autoAccept}` |
+  | `services[]` | `{name, protocols: ["tcp","udp"], target: "host:port[-last]", allow: [DeviceID], allowAllTrusted}` |
+  | `forwards[]` | `{peer, service, protocols, listen: "127.0.0.1:port[-last]", connectTimeoutSeconds}` |
+  | `bridges[]` | `{name, port, group?, inject?, peers: [DeviceID]}` (empty peers = all connected trusted) |
+  | `extensions` | `{}` keyed by reverse-DNS name, opaque |
 
 ---
 
@@ -481,11 +543,22 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - JSON field names are camelCase. Public structs that appear in schemas use `desc:""` / `enum:""` tags, because
   `schema` output is generated from them.
 - Tests are table-driven where it helps and use only loopback networking. Unix-socket tests use short temp dirs
-  (`os.MkdirTemp("", "lp2p")`) because of the sun_path limit. Integration tests go behind `//go:build integration`.
-  Security-sensitive code gets negative-path tests.
+  (`os.MkdirTemp("", "lp2p")`) because of the sun_path limit. Security-sensitive code gets negative-path tests.
+- Multi-daemon tests live in `pkg/node/*_integration_test.go` and run in the **normal** suite (no build tag; they
+  are loopback-only and take seconds). Helpers: `startDaemon` / `startDaemonWith(daemonOpts{mod, paths, …})`,
+  `initProfile` (learn a DeviceID before starting), `eventually`, `waitEvent`, `echoTargets`,
+  `reserveUDPPorts`. Proxy/mesh tests carry `//go:build mesh && proxy`. A `//go:build integration` tag is
+  reserved for future tests that need real networks.
+- Tests needing **fixed or adjacent ports** must use `reserveUDPPorts` (or the same pattern): hold every port
+  bound at once, release right before the code under test binds, and pick from [20000, 32000), below the OS
+  ephemeral ranges. Never pick `:0` and assume `port+1` is free (§12).
 - Commits follow Conventional Commits. Do not commit unless asked.
 
 ### Verification checklist (what CI runs)
+
+CI (`.github/workflows/ci.yml`, on push to `dev`/`release` and PRs): **lint** (gofmt, tidy, vet matrix on
+ubuntu), **test** matrix `{ubuntu, windows} × {go 1.26.x, stable} × {"", mesh,proxy}` (race only on Linux), then
+**build** (`scripts/build.sh`). Locally:
 ```sh
 gofmt -l cmd pkg internal              # must print nothing
 go mod tidy -diff
@@ -524,6 +597,10 @@ scripts/build.sh                                  # all tiers × targets
 - **Windows clock resolution is coarse** (`time.Now` ticks about every 15.6ms by default). Never assert a
   measured duration is `> 0`. Localhost RTTs can be exactly 0, so "not measured" is a nil pointer, never 0
   (`peers.Status.RTTMillis`).
+- **Windows reuses ephemeral ports aggressively.** A port obtained by binding `:0` and closing it is often handed to
+  the next auto-bound socket in the system at once, so "port+1 of a just-freed ephemeral port" is routinely taken
+  (CI failure: `bind: Only one usage of each socket address … is normally permitted`). Port-range tests must
+  reserve adjacent ports **together** and hold them until just before binding (`reserveUDPPorts`, §10).
 - **SteamOS:** immutable root, so install to `~/.local/bin` and run as a `systemd --user` unit. If the parent
   launcher is a Flatpak, its `$XDG_RUNTIME_DIR` is sandboxed: use `--home` or a path both sides can reach.
 - **Fedora dev boxes:** firewalld's FedoraWorkstation zone allows high ports; other distros may not.
@@ -543,10 +620,51 @@ scripts/build.sh                                  # all tiers × targets
 4. ✅ **Pairing** (delivered with Phase 3): LAN short codes, `lapis://pair` invites, PAKE + TLS channel binding,
    `pair`/`accept`, `v1.pair.*`. Internet short codes via rendezvous move to the extras.
 5. **Transfer:** FastCDC + BLAKE3 manifests, `send`/`pull`, resume, multi-source, low-priority bulk connection.
-6. **Mesh (`mesh`):** ✅ packet router (datagrams + stream fallback, anti-spoofing), ✅ port forwards
+   Scheduled as part of the next milestone (§14).
+6. ✅ **Services milestone** (items 6 and 7 below were delivered together; see §8.8).
+   **Mesh (`mesh`):** ✅ packet router (datagrams + stream fallback, anti-spoofing), ✅ port forwards
    (`expose`/`connect`, in core), ✅ broadcast/multicast bridge (core). Still to do: IPv4 collision negotiation,
    per-game bridge profiles, exposing services on the netstack.
 7. **Proxy (`proxy`):** ✅ loopback SOCKS5 / HTTP CONNECT into the mesh and services. Still to do: SOCKS5 UDP
    ASSOCIATE, an opt-in internet *exit* through a peer, WebDAV/Range.
 8. **Extras:** mDNS, WebRTC gateway (`webrtc`), privileged TUN mode, standard WireGuard endpoint (`wireguard`),
    firewall helper, internet rendezvous, tag-triggered release workflow.
+
+---
+
+## 14. Next milestone (planned, not yet designed in detail)
+
+Three parts, in this order. Settle the open points with the maintainer, then record the decisions in §8 and the
+contracts in §9 in the same change.
+
+1. **UDP forwards over unreliable QUIC datagrams.** Today a UDP forward session is a reliable service stream with
+   `uint16`-framed datagrams (§8.8), so one lost packet delays every later one (head-of-line blocking).
+   - Keep the service stream for setup, authorization and lifetime. The request header gains an optional field
+     (e.g. `datagrams: true`); an exposing side that supports it answers with a flow ID. Older peers ignore the
+     field and the stream framing keeps working, so `v` stays 1.
+   - QUIC datagrams today carry only raw mesh IP packets (`Conn.SendPacket`, first nibble 4 or 6). Demultiplex by
+     the first byte: IP versions stay as they are, and a new type byte (proposal: `0x01` + uvarint flow ID +
+     payload) carries service datagrams. Mesh behaviour must not change.
+   - Fall back to the stream framing when the connection has no datagrams (TCP/relay) or a payload exceeds the
+     current datagram limit (about 1150–1200 bytes on real paths). An upgrade to QUIC may switch an open flow
+     to datagrams.
+   - Test with loss: a test link that drops packets must not stall later ones.
+2. **Exposed services on the mesh + IPv4 collision tie-breaking** (`mesh` tag).
+   - The exposing side also accepts each TCP/UDP service port on its own netstack addresses (IPv6 + IPv4). The
+     caller is identified by source mesh IP → DeviceID (`Router.PeerFor`; anti-spoofing makes the source
+     trustworthy), and the same `allow` check applies. The proxy can then reach services at mesh IPs directly.
+   - IPv4: replace "attempt 0 for everyone" (§8.2) with announced addresses. Each node announces its IPv4 in a
+     control message on connect. On a collision, the larger DeviceID moves to the next `IPv4Candidate` attempt
+     and re-announces. Routers use the announced addresses. Status must show the real address, not the
+     candidate.
+3. **Resumable chunked transfers** (`pkg/transfer`, core) per §8.4.
+   - Use FastCDC (16/64/256 KiB) and BLAKE3 chunk IDs and file root (`lukechampine.com/blake3`, approved; add it to
+     `NOTICE`).
+   - A manifest of files and chunk lists goes over control; chunks go over bulk streams (class 3).
+   - Partial state lives under the profile's `state/` dir so a transfer resumes after a restart or disconnect.
+   - Receiving needs consent unless the peer has `autoAccept`.
+   - Use for game saves and files. Multi-source later.
+   - CLI `send` / `pull`. The pairing verb `accept` is taken: incoming-offer approval needs another name or a
+     subcommand.
+   - Add events and RPCs under `v1.transfer.*`.
+
