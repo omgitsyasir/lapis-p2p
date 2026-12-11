@@ -267,7 +267,7 @@ func (m *Manager) serveMeshUDP(h MeshHost, pc net.PacketConn, k meshKey) {
 // permission is already gone.
 func (m *Manager) track(s *served, f func()) bool {
 	m.mu.Lock()
-	if cur, ok := m.services[s.service]; !ok || !cur.Allows(s.peer) || m.stopped {
+	if cur, ok := m.services[s.service]; !ok || !m.allows(cur, s.peer) || m.stopped {
 		m.mu.Unlock()
 		return false
 	}

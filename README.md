@@ -426,6 +426,42 @@ $ lapis-p2p pull home-server saves/MyGame --dir ~/Saves --wait   # on the laptop
 
 An interrupted transfer resumes by itself when the peer is back. `cancel <id>` stops it on both sides.
 
+### 7. Roles, a peer-hosted relay and an exit node
+
+Every peer has a **role** on your device. New peers (paired, added or introduced) are `restricted`: they get only
+the services, shares and bridges that allow them explicitly, and their transfers wait for approval. `full` peers
+get every exposed service and share, auto-accepted transfers, and the host modules you turn on. `admin` peers can
+also manage your daemon remotely; admin can only be granted or revoked on your own machine.
+
+```console
+$ lapis-p2p peer role laptop full
+$ lapis-p2p peer set laptop --override canExit=false --override allowLAN=default
+$ lapis-p2p peer permissions laptop          # the effective result
+```
+
+A device with a reachable port can help its peers. Turn on the modules you want (all off by default); only peers
+whose role or overrides allow them can use them:
+
+```sh
+lapis-p2p config set discoveryServer.enabled true   # address lookups + coordinated hole punching
+lapis-p2p config set relayServer.enabled true       # blind relay circuits (end-to-end TLS inside)
+lapis-p2p config set exitNode.enabled true          # proxy exit (standard tier)
+```
+
+Peers that trust each other with `"dynamic"` addresses then find each other through such a host, or connect
+through it when no direct path works. To browse through a peer's exit node, enable your proxy and pick the exit:
+
+```console
+$ lapis-p2p exit use home-server
+$ curl --proxy socks5h://127.0.0.1:19080 https://example.org/   # DNS is resolved on home-server
+```
+
+The exit refuses loopback and private destinations (RFC 1918, ULA, link-local, CGNAT) unless you give that peer
+`allowLAN` on the exit device. Mark a peer as an introducer (`peer set <peer> --introducer`) to add the peers it
+knows, always as `restricted`.
+
+As an admin of another device, run any control method there: `lapis-p2p peer call home-server v1.status`.
+
 ### Running as a service
 
 On SteamOS (immutable root) or any systemd desktop, install the binary to `~/.local/bin` and add a user unit:
@@ -465,6 +501,11 @@ Global flags: `-p, --profile` · `--home` · `--json` · `--log-level` (logs alw
 | `peers [list]` | Trusted peers and their connection state |
 | `peers add <device-id> [--name] [--addr URL …] [--no-discovery] [--auto-accept]` | Trust a peer |
 | `peers remove <device-id>` | Stop trusting a peer |
+| `peer role <peer> restricted\|full\|admin` | Set what a peer may use here (admin: local only) |
+| `peer set <peer> [--name] [--[no-]introducer] [--[no-]auto-accept] [--override NAME=true\|false\|default …]` | Name, introducer flag and capability overrides |
+| `peer permissions <peer>` | Effective permissions of a peer |
+| `peer call <peer> <method> [params-json]` | Run a control method on a peer that made you an admin |
+| `exit use <peer\|off>` / `exit [status]` | Choose the exit node for proxy traffic outside the mesh |
 | `pair [--invite] [--ttl 10m] [--no-wait]` | Open a pairing session (LAN code, or invite URI) |
 | `accept <code-or-invite> [--name NAME]` | Pair with a device that ran `pair` |
 | `expose --name N --target HOST:PORT[-LAST] [--proto tcp,udp] (--allow ID … \| --allow-all-trusted)` | Expose a local service |
@@ -483,7 +524,8 @@ Global flags: `-p, --profile` · `--home` · `--json` · `--log-level` (logs alw
 | `schema [all \| config \| events \| rpc \| capabilities]` | JSON Schemas for every public contract |
 | `version` | Build information |
 
-`connect`, `disconnect` and the transfer commands need a running daemon. `config set`, `peers add/remove` and `expose/unexpose` edit the
+`connect`, `disconnect`, `exit`, `peer call` and the transfer commands need a running daemon. `config set`, `peers add/remove`,
+`peer role/set` and `expose/unexpose` edit the
 file directly when the daemon is stopped, and go through the daemon when it is running, so changes apply
 immediately.
 
@@ -503,7 +545,7 @@ stored as a string.
 | 2 | usage |
 | 3 | daemon not running |
 | 4 | not compiled in |
-| 5 | auth / pairing failed |
+| 5 | auth / pairing failed, or forbidden (e.g. a remote admin changing admin roles) |
 | 6 | profile not initialized |
 | 7 | daemon already running |
 | 8 | invalid config or parameters |
@@ -534,7 +576,13 @@ Unknown fields are rejected. Every write is validated and atomic. Applications s
 | `mesh.enabled` | `false` | `mesh` tag; read at start |
 | `mesh.ipv6Prefix` / `ipv4Cidr` / `mtu` | `fd9d:fdd:6c0::/48` / `100.112.0.0/16` / `1280` | |
 | `proxy.enabled` / `address` | `false` / `127.0.0.1:19080` | `proxy` tag; loopback only; read at start |
-| `peers[]` | `[]` | `{deviceId, name, addresses: ["dynamic", …], autoAccept}` |
+| `peers[]` | `[]` | `{deviceId, name, addresses: ["dynamic", …], autoAccept, role?, overrides?, introducer?, introducedBy?}` |
+| `peers[].role` | `restricted` | `restricted`, `full` or `admin` (stored as absent when restricted) |
+| `peers[].overrides` | none | `{canDiscover, canRelay, canExit, allowLAN, autoAcceptTransfers}`, each optional |
+| `discoveryServer.enabled` | `false` | answer lookups and coordinate hole punches for peers with `canDiscover` |
+| `relayServer.enabled` / `maxCircuitsPerPeer` / `maxBytesPerSec` | `false` / `8` / `0` | relay circuits for peers with `canRelay`; rate cap per circuit and direction (0 = none) |
+| `exitNode.enabled` | `false` | `proxy` tag; outbound TCP for peers with `canExit` |
+| `proxy.exit` | none | DeviceID of the exit peer (`exit use`) |
 | `services[]` | `[]` | `{name, protocols, target, allow, allowAllTrusted, mode?}` |
 | `forwards[]` | `[]` | `{peer, service, protocols, listen, connectTimeoutSeconds, mode?}` (persisted `connect`) |
 | `shares[]` | `[]` | `{name, path, allow, allowAllTrusted}`: what peers may `pull` |
@@ -542,7 +590,7 @@ Unknown fields are rejected. Every write is validated and atomic. Applications s
 | `bridges[]` | `[]` | `{name, port, group?, inject?, peers}` |
 | `extensions` | `{}` | opaque, keyed by reverse-DNS name |
 
-Peers, services, forwards, bridges, shares and `transfer` apply live. Listen, discovery, mesh and proxy settings are read when the
+Peers (including roles), services, forwards, bridges, shares, `transfer`, the host modules and `proxy.exit` apply live. Listen, discovery, mesh and proxy settings are read when the
 daemon starts.
 
 To reach peers across the internet without a reachable router port, add servers you run or trust:
@@ -567,7 +615,28 @@ in `lapis-p2p schema rpc`. Subscribe to events with `v1.events.subscribe`.
 The optional HTTP API serves `POST /v1/rpc` and an NDJSON `GET /v1/events` on loopback. It requires the bearer
 token in the profile's `api-token` file and rejects browser `Origin` headers.
 
-**From Go:**
+**From Go, in-process (`pkg/lapis`):**
+
+```go
+n, err := lapis.Open(filepath.Join(dataDir, "p2p"), lapis.WithDeviceName("My Device"))
+if err != nil { /* … */ }
+defer n.Close()
+
+invite, _ := n.StartPairing(ctx, lapis.PairInvite, 10*time.Minute)  // show invite.URI to the other device
+for ev := range n.Events(ctx, "peer.*", "transfer.*") { /* … */ }
+
+n.Expose(ctx, lapis.Service{Name: "web", Target: "127.0.0.1:8080", Protocols: []string{"tcp"}, Allow: []lapis.DeviceID{peer}})
+conn, _ := n.DialService(ctx, peer, "web", 0)                        // net.Conn, no local port
+t, _ := n.Send(ctx, peer.String(), "/abs/path/to/save")
+t, err = n.WaitTransfer(ctx, t.ID)
+```
+
+`lapis.Open` creates the profile on first use, starts networking in the background and returns once the node
+runs; there is no control socket unless you ask for one (`WithControlSocket(true)`). Every other control method
+is available through `n.Call(ctx, "v1.…", params, &result)` with the same JSON contract as the socket. The
+profile directory is the CLI's `--home <parent> --profile <name>` layout.
+
+**From Go, lower level (`pkg/node`):**
 
 ```go
 paths, err := config.ResolvePaths("", "myapp")     // "" = per-user default home
@@ -603,7 +672,7 @@ sub := n.Events().Subscribe(64, "peer.*")
     service names by guessing. Each refusal is logged as a `service.denied` event.
   - Removing a service or a permission closes open streams that are no longer allowed.
 - **Loopback only.** Forwards, the proxy and the HTTP API refuse non-loopback addresses. The proxy only connects
-  to peers' services and mesh addresses.
+  to peers' services and mesh addresses, and to other destinations only through the exit peer you selected.
 - **Anti-spoofing.** Mesh packets whose source address doesn't belong to the sending peer are dropped. Services
   reached on the mesh trust that source address to identify the caller and apply the same allow-list.
 - **Transfers need consent and stay inside the destination.** Incoming offers wait for approval unless the peer
@@ -611,6 +680,18 @@ sub := n.Events().Subscribe(64, "peer.*")
   names), every chunk and file is verified against its BLAKE3 hash, and nothing is renamed into place before
   the whole file matches. Pulls are limited to configured shares and their allow-lists; symlinks can't lead
   out of a share, and unknown and forbidden shares get the same answer.
+- **Roles, least privilege by default.** Paired, added and introduced peers are `restricted`. Host modules
+  (discovery server, relay server, exit node) are off until you enable them, and then serve only peers whose role
+  or overrides allow it; taking a permission away closes the circuits, exit connections and admin sessions it
+  covered. Introductions never carry a role, override or admin over.
+- **Admin is local-only to grant.** A remote admin can manage the daemon over the authenticated peer connection
+  (every request is re-checked and recorded as an `admin.request` event), but any change that grants or revokes
+  admin, by any method, is refused with `forbidden`, and it can't chain calls to other peers.
+- **Blind peer relays.** A relay circuit carries a nested, DeviceID-pinned TLS session between the two peers;
+  the hosting peer sees ciphertext only and enforces `maxCircuitsPerPeer` and the rate cap.
+- **Exit node without DNS leaks or LAN exposure.** Names are resolved on the exit device, and the address that
+  is actually dialed is checked again: loopback, RFC 1918, ULA, link-local and CGNAT destinations are refused
+  unless the exit device gave that peer `allowLAN`.
 - **Know the local boundary.** Like any loopback forward, every process on *your* machine can use your forwards
   and proxy. The access policy is enforced between devices, not between local users.
 
@@ -629,7 +710,9 @@ Done:
 - SOCKS5/HTTP proxy;
 - UDP forwards over unreliable QUIC datagrams;
 - exposed services on the mesh, IPv4 collision tie-breaking;
-- resumable FastCDC + BLAKE3 transfers with delta sync, shares and pull.
+- resumable FastCDC + BLAKE3 transfers with delta sync, shares and pull;
+- peer roles and overrides, introducers, remote admin, peer-hosted discovery and relay, exit node;
+- `pkg/lapis` embedding API.
 
 Next: multi-source transfers (fetch chunks from several peers), per-game bridge profiles, an upgrade from
 stream to datagrams for UDP sessions that outlive a TCP-to-QUIC upgrade.

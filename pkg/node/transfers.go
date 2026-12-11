@@ -72,7 +72,7 @@ func absDir(d string) error {
 
 func transferMethods(n *Node) []control.Method {
 	return []control.Method{
-		control.Typed("v1.transfer.send", "Offer a file or directory to a peer; it is chunked and hashed first, and the offer is delivered when the peer is connected.", func(_ context.Context, p TransferSendParams) (transfer.Status, error) {
+		control.Typed("v1.transfer.send", "Offer a file or directory to a peer; it is chunked and hashed first, and the offer is delivered when the peer is connected.", func(ctx context.Context, p TransferSendParams) (transfer.Status, error) {
 			m, err := n.transferManager()
 			if err != nil {
 				return transfer.Status{}, err
@@ -87,7 +87,7 @@ func transferMethods(n *Node) []control.Method {
 			st, err := m.Send(id, p.Path)
 			return st, transferErr(err)
 		}),
-		control.Typed("v1.transfer.pull", "Ask a peer to send a file or directory from one of its shares; accepted automatically when it arrives.", func(_ context.Context, p TransferPullParams) (transfer.Status, error) {
+		control.Typed("v1.transfer.pull", "Ask a peer to send a file or directory from one of its shares; accepted automatically when it arrives.", func(ctx context.Context, p TransferPullParams) (transfer.Status, error) {
 			m, err := n.transferManager()
 			if err != nil {
 				return transfer.Status{}, err
@@ -111,7 +111,7 @@ func transferMethods(n *Node) []control.Method {
 			}
 			return []transfer.Status{}, nil
 		}),
-		control.Typed("v1.transfer.approve", "Accept a pending incoming transfer.", func(_ context.Context, p TransferApproveParams) (transfer.Status, error) {
+		control.Typed("v1.transfer.approve", "Accept a pending incoming transfer.", func(ctx context.Context, p TransferApproveParams) (transfer.Status, error) {
 			m, err := n.transferManager()
 			if err != nil {
 				return transfer.Status{}, err
@@ -122,7 +122,7 @@ func transferMethods(n *Node) []control.Method {
 			st, err := m.Approve(p.ID, p.Directory)
 			return st, transferErr(err)
 		}),
-		control.Typed("v1.transfer.reject", "Refuse a pending incoming transfer.", func(_ context.Context, p TransferIDParams) (transfer.Status, error) {
+		control.Typed("v1.transfer.reject", "Refuse a pending incoming transfer.", func(ctx context.Context, p TransferIDParams) (transfer.Status, error) {
 			m, err := n.transferManager()
 			if err != nil {
 				return transfer.Status{}, err
@@ -130,7 +130,7 @@ func transferMethods(n *Node) []control.Method {
 			st, err := m.Reject(p.ID)
 			return st, transferErr(err)
 		}),
-		control.Typed("v1.transfer.cancel", "Stop a transfer in either direction; partial files of an incoming one are deleted.", func(_ context.Context, p TransferIDParams) (transfer.Status, error) {
+		control.Typed("v1.transfer.cancel", "Stop a transfer in either direction; partial files of an incoming one are deleted.", func(ctx context.Context, p TransferIDParams) (transfer.Status, error) {
 			m, err := n.transferManager()
 			if err != nil {
 				return transfer.Status{}, err

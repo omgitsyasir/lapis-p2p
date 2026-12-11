@@ -173,14 +173,14 @@ func newMux(n *Node) *control.Mux {
 		control.Typed("v1.capabilities", "Build tags, tier, protocol versions and features of this binary.", func(context.Context, struct{}) (capabilities.Report, error) {
 			return capabilities.Get(), nil
 		}),
-		control.Typed("v1.config.get", "Read the running config or a value inside it.", func(_ context.Context, p ConfigPathParams) (any, error) {
+		control.Typed("v1.config.get", "Read the running config or a value inside it.", func(ctx context.Context, p ConfigPathParams) (any, error) {
 			v, err := n.Config().Get(p.Path)
 			if errors.Is(err, config.ErrPathNotFound) {
 				return nil, control.Errorf(control.CodeInvalidParams, "%v", err)
 			}
 			return v, err
 		}),
-		control.Typed("v1.config.set", "Set one value; the result is validated and saved atomically.", func(_ context.Context, p ConfigSetParams) (OK, error) {
+		control.Typed("v1.config.set", "Set one value; the result is validated and saved atomically.", func(ctx context.Context, p ConfigSetParams) (OK, error) {
 			if p.Path == "" || len(p.Value) == 0 {
 				return OK{}, control.Errorf(control.CodeInvalidParams, "path and value are required")
 			}
@@ -188,9 +188,9 @@ func newMux(n *Node) *control.Mux {
 			if err != nil {
 				return OK{}, invalid(err)
 			}
-			return OK{true}, n.SetConfig(c, "rpc")
+			return OK{true}, n.setConfig(ctx, c, "rpc")
 		}),
-		control.Typed("v1.config.unset", "Remove a map key or array element.", func(_ context.Context, p ConfigPathParams) (OK, error) {
+		control.Typed("v1.config.unset", "Remove a map key or array element.", func(ctx context.Context, p ConfigPathParams) (OK, error) {
 			if p.Path == "" {
 				return OK{}, control.Errorf(control.CodeInvalidParams, "path is required")
 			}
@@ -198,21 +198,21 @@ func newMux(n *Node) *control.Mux {
 			if err != nil {
 				return OK{}, invalid(err)
 			}
-			return OK{true}, n.SetConfig(c, "rpc")
+			return OK{true}, n.setConfig(ctx, c, "rpc")
 		}),
-		control.Typed("v1.config.replace", "Replace the whole config; it is validated and saved atomically.", func(_ context.Context, p ConfigReplaceParams) (OK, error) {
+		control.Typed("v1.config.replace", "Replace the whole config; it is validated and saved atomically.", func(ctx context.Context, p ConfigReplaceParams) (OK, error) {
 			if p.Config == nil {
 				return OK{}, control.Errorf(control.CodeInvalidParams, "config is required")
 			}
-			if err := n.SetConfig(p.Config, "rpc"); err != nil {
-				return OK{}, invalid(err)
+			if err := n.setConfig(ctx, p.Config, "rpc"); err != nil {
+				return OK{}, rpcErr(err)
 			}
 			return OK{true}, nil
 		}),
 		control.Typed("v1.peers.list", "Configured peers with live connection state.", func(context.Context, struct{}) ([]peers.Status, error) {
 			return n.peerList(), nil
 		}),
-		control.Typed("v1.peers.add", "Trust a peer (persisted); it is dialed when discovered or via static addresses.", func(_ context.Context, p PeerAddParams) (peers.Status, error) {
+		control.Typed("v1.peers.add", "Trust a peer (persisted); it is dialed when discovered or via static addresses.", func(ctx context.Context, p PeerAddParams) (peers.Status, error) {
 			if p.DeviceID.IsEmpty() {
 				return peers.Status{}, control.Errorf(control.CodeInvalidParams, "deviceId is required")
 			}
@@ -224,17 +224,17 @@ func newMux(n *Node) *control.Mux {
 			if err != nil {
 				return peers.Status{}, invalid(err)
 			}
-			if err := n.SetConfig(c, "rpc"); err != nil {
+			if err := n.setConfig(ctx, c, "rpc"); err != nil {
 				return peers.Status{}, err
 			}
 			return n.peerStatus(p.DeviceID), nil
 		}),
-		control.Typed("v1.peers.remove", "Stop trusting a peer and drop its connection.", func(_ context.Context, p PeerParams) (OK, error) {
+		control.Typed("v1.peers.remove", "Stop trusting a peer and drop its connection.", func(ctx context.Context, p PeerParams) (OK, error) {
 			c, err := n.Config().RemovePeer(p.DeviceID)
 			if err != nil {
 				return OK{}, invalid(err)
 			}
-			return OK{true}, n.SetConfig(c, "rpc")
+			return OK{true}, n.setConfig(ctx, c, "rpc")
 		}),
 		control.Typed("v1.peers.ping", "Measure round-trip time to a connected peer over its control stream.", func(ctx context.Context, p PeerParams) (PingResult, error) {
 			m := n.Peers()
@@ -253,7 +253,7 @@ func newMux(n *Node) *control.Mux {
 		control.Typed("v1.discovery.global", "State of each global discovery server.", func(context.Context, struct{}) ([]discovery.ServerStatus, error) {
 			return n.globalStatus(), nil
 		}),
-		control.Typed("v1.pair.start", "Open a pairing session (single use; ends after success, expiry or too many wrong attempts).", func(_ context.Context, p PairStartParams) (pairing.Info, error) {
+		control.Typed("v1.pair.start", "Open a pairing session (single use; ends after success, expiry or too many wrong attempts).", func(ctx context.Context, p PairStartParams) (pairing.Info, error) {
 			m := n.Pairing()
 			if m == nil {
 				return pairing.Info{}, control.Errorf(control.CodeUnavailable, "networking is not running")
@@ -296,7 +296,7 @@ func newMux(n *Node) *control.Mux {
 			}
 			return []pairing.Info{}, nil
 		}),
-		control.Typed("v1.pair.cancel", "End a pairing session.", func(_ context.Context, p PairCancelParams) (OK, error) {
+		control.Typed("v1.pair.cancel", "End a pairing session.", func(ctx context.Context, p PairCancelParams) (OK, error) {
 			m := n.Pairing()
 			if m == nil {
 				return OK{}, control.Errorf(control.CodeUnavailable, "networking is not running")
@@ -309,7 +309,7 @@ func newMux(n *Node) *control.Mux {
 		control.Typed("v1.services.list", "Exposed services, services peers offer to this device, and local forwards.", func(context.Context, struct{}) (ServicesList, error) {
 			return n.servicesList(), nil
 		}),
-		control.Typed("v1.services.expose", "Expose a local TCP/UDP endpoint to allowed peers (persisted; replaces a service of the same name).", func(_ context.Context, p ExposeParams) (config.ServiceConfig, error) {
+		control.Typed("v1.services.expose", "Expose a local TCP/UDP endpoint to allowed peers (persisted; replaces a service of the same name).", func(ctx context.Context, p ExposeParams) (config.ServiceConfig, error) {
 			s := config.ServiceConfig{Name: p.Name, Target: p.Target, Protocols: p.Protocols, Allow: p.Allow, AllowAllTrusted: p.AllowAllTrusted, Mode: p.Mode}
 			if len(s.Protocols) == 0 {
 				s.Protocols = []string{"tcp"}
@@ -317,22 +317,22 @@ func newMux(n *Node) *control.Mux {
 			if s.Allow == nil {
 				s.Allow = []identity.DeviceID{}
 			}
-			if err := n.editConfig("rpc", func(c *config.Config) (*config.Config, error) { return c.SetService(s), nil }); err != nil {
+			if err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) { return c.SetService(s), nil }); err != nil {
 				return config.ServiceConfig{}, invalid(err)
 			}
 			return s, nil
 		}),
-		control.Typed("v1.services.unexpose", "Stop exposing a service; open connections to it are closed.", func(_ context.Context, p ServiceNameParams) (OK, error) {
-			if err := n.editConfig("rpc", func(c *config.Config) (*config.Config, error) { return c.RemoveService(p.Name) }); err != nil {
+		control.Typed("v1.services.unexpose", "Stop exposing a service; open connections to it are closed.", func(ctx context.Context, p ServiceNameParams) (OK, error) {
+			if err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) { return c.RemoveService(p.Name) }); err != nil {
 				return OK{}, invalid(err)
 			}
 			return OK{true}, nil
 		}),
-		control.Typed("v1.services.connect", "Forward a local loopback port to a peer's service; the peer is dialed on demand.", func(_ context.Context, p ConnectParams) (services.ForwardStatus, error) {
-			return n.connectForward(p)
+		control.Typed("v1.services.connect", "Forward a local loopback port to a peer's service; the peer is dialed on demand.", func(ctx context.Context, p ConnectParams) (services.ForwardStatus, error) {
+			return n.connectForward(ctx, p)
 		}),
-		control.Typed("v1.services.disconnect", "Close a local forward (and remove it from config if persisted).", func(_ context.Context, p DisconnectParams) (OK, error) {
-			return n.disconnectForward(p.ID)
+		control.Typed("v1.services.disconnect", "Close a local forward (and remove it from config if persisted).", func(ctx context.Context, p DisconnectParams) (OK, error) {
+			return n.disconnectForward(ctx, p.ID)
 		}),
 		control.Typed("v1.bridges.list", "UDP broadcast bridges and their counters.", func(context.Context, struct{}) ([]bridge.Status, error) {
 			if nw := n.network(); nw != nil {
@@ -346,6 +346,8 @@ func newMux(n *Node) *control.Mux {
 		}),
 	)
 	m.Register(transferMethods(n)...)
+	m.Register(peerMethods(n)...)
+	m.Register(exitMethods(n)...)
 	return m
 }
 

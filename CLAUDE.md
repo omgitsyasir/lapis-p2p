@@ -21,10 +21,13 @@ same change.
   6. Core hardening & chunked transfer milestone: UDP forwards over unreliable QUIC datagram flows
      (`mode: datagram`), exposed services accepted on the mesh netstack, IPv4 mesh address negotiation with
      DeviceID tie-breaking, resumable FastCDC + BLAKE3 transfers (`pkg/transfer`, `send`/`pull`/shares).
+  7. Roles & embedding milestone: peer roles (`restricted`/`full`/`admin`) + overrides, introducers, remote
+     admin over the peer connection, peer-hosted discovery server and relay server (circuits), proxy exit node
+     with remote DNS and LAN blocking, and the `pkg/lapis` embedding API (§8.9).
 
-  Milestones 1–5 are committed and pushed. Milestone 6 was finished on `dev` (check `git log`/`git status`: it
-  may still be uncommitted when you arrive; do not commit unless the maintainer asks). Its `-race` run happens
-  in CI only (the Windows dev box has no C compiler).
+  Milestones 1–6 are committed and pushed. Milestone 7 was finished on `dev` (check `git log`/`git status`: it
+  may still be uncommitted when you arrive; do not commit unless the maintainer asks). `-race` runs happen in
+  CI only (the Windows dev box has no C compiler).
 - **Next milestone:** §14 (not designed yet: multi-source transfers and the other open items listed there).
 - **Where things are:** layout in §5, settled designs in §8, every public contract (RPC, events, CLI, config) in
   §9, conventions + CI in §10, platform gotchas in §12.
@@ -131,8 +134,8 @@ launchers, save syncers, co-op LAN tools, and self-hosted file or game servers.
 
 | Binary | Tags | Tier name | Contents |
 |---|---|---|---|
-| `lapis-p2p-core` | *(none)* | `core` | identity, profiles/config, control socket + HTTP API, events, transport, LAN/global discovery, NAT, relay, pairing, service exposure + port forwards (stream + datagram mode), broadcast bridge, transfers |
-| `lapis-p2p` | `mesh,proxy` | `standard` | core + userspace mesh (gVisor netstack + router, services on mesh addresses, IPv4 negotiation), loopback SOCKS5/HTTP proxy to the mesh; later WebDAV |
+| `lapis-p2p-core` | *(none)* | `core` | identity, profiles/config, control socket + HTTP API, events, transport, LAN/global discovery, NAT, relay, pairing, service exposure + port forwards (stream + datagram mode), broadcast bridge, transfers, roles/introducers/remote admin, peer-hosted discovery + relay servers, `pkg/lapis` |
+| `lapis-p2p` | `mesh,proxy` | `standard` | core + userspace mesh (gVisor netstack + router, services on mesh addresses, IPv4 negotiation), loopback SOCKS5/HTTP proxy to the mesh and through an exit peer, exit node; later WebDAV |
 | `lapis-p2p-full` | `mesh,proxy,webrtc` | `full` | standard + WebRTC DataChannel gateway |
 
 - `wireguard` is a separate optional tag (later) for a standard WireGuard UDP endpoint, so stock WireGuard clients
@@ -172,7 +175,9 @@ pkg/services/           exposed services, manifests, service streams + datagram 
 pkg/bridge/             UDP broadcast/multicast discovery bridge (capture, inject, reply path, rate limits)
 pkg/proxy/              loopback SOCKS5 + HTTP proxy to <peer>.lapis / mesh only (proxy tag; stub otherwise)
 pkg/transfer/           FastCDC chunker, BLAKE3 manifests, offers/consent/shares, resumable receive, bulk-stream serving
-pkg/node/               composition root for one profile: Init, Open, Run, RPC methods, RPCSchema
+pkg/node/               composition root for one profile: Init, Open, Run, RPC methods, RPCSchema;
+                        access.go (roles, admin), host.go (offers, rendezvous, introductions), circuit.go, exit.go
+pkg/lapis/              in-process embedding API over pkg/node (Open(profileDir, opts...), typed methods, Call)
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
 scripts/build.sh        release builds
@@ -340,6 +345,58 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Bulk streams carry RFC 9218 urgency 5 on QUIC, so transfers never starve control, mesh or service traffic.
   `Node.testTransferRate` (tests only) rate-limits received chunk data so a test can cut the link midway.
 
+### 8.9 Roles, host modules, exit node and embedding (milestone 7)
+- **Roles** (`peers[].role`, absent = `restricted`): `restricted` = only services/shares whose `allow` names the
+  peer **or** that set `allowAllTrusted` (an explicit host decision, kept for compatibility), bridges as
+  configured, transfers need approval (unless the legacy `autoAccept`); `full` = additionally every exposed
+  service **and share**, auto-accepted transfers, and every *enabled* host module; `admin` = full + remote
+  management. `overrides` (`canDiscover`, `canRelay`, `canExit`, `allowLAN`, `autoAcceptTransfers`, each
+  optional) win over the role in both directions but can never enable a module that is off; `allowLAN` is false
+  for every role unless overridden. Effective result: `config.Config.Permissions(id)` / `v1.peer.permissions`.
+  Permission checks read an atomic config snapshot (`Node.snap`), never `n.Config()`, because services re-check
+  while a config change is applied under the node lock.
+- **Admin is granted and revoked only locally.** `setConfig(ctx, …)` refuses (`-32005` forbidden) any change
+  from a remote caller where `config.SameAdmins(old, new)` is false: role edits, `config.set/unset/replace`,
+  `peers.remove` of an admin, everything. Pairing never sets a role (re-pairing keeps role, overrides,
+  introducer, autoAccept); new and introduced peers are restricted.
+- **Remote admin** uses stream class `7` (`ClassAdmin`), not the control stream: a full NDJSON JSON-RPC session
+  served by a copy of the node's mux (`admin.server`), so events subscriptions and concurrent requests work and
+  large results don't hold up pings. Every request re-checks `perms(caller).Admin`, publishes `admin.request`,
+  and `v1.peer.call` is refused for remote callers (no chaining). Demotion closes open admin sessions.
+  Client: `Node.RemoteClient` / `v1.peer.call {peer, method, params}`.
+- **Offers:** on every connection and config change each node sends `host.offer {discovery, relay, exit}` = what
+  it offers *that* peer. Clients only use what is offered.
+- **Discovery server** (`discoveryServer.enabled`, `canDiscover`): clients announce `rendezvous.announce
+  {addresses}`; `rendezvous.lookup {deviceId}` (message ID) → `rendezvous.result {deviceId, addresses}` with the
+  target's announced addresses plus, for QUIC, its observed address (= its NAT mapping); the host also sends the
+  target `rendezvous.punch {deviceId, addresses}` so both dial at once. Answers only for targets that are
+  connected *and* have `canDiscover` themselves; loopback addresses go only to requesters on the same host.
+  Client side is a non-blocking lookup source for the peer manager (cache 5 min, ≤1 lookup per target per 15s,
+  reset on a new offer). **Introductions** use the same permission: `introduce.request` → `introduce.peers`
+  (the introducer's peer list with static addresses); the receiver adds unknown peers as restricted with
+  `introducedBy`, never edits existing peers, and only while it marks the sender `introducer`. Removals are
+  not propagated.
+- **Relay server** (`relayServer.enabled`, `canRelay` on **both** ends, `maxCircuitsPerPeer` default 8 counted
+  per peer as either end, optional `maxBytesPerSec` per circuit and direction): circuits run over existing peer
+  connections (stream class `5`, no new port, not the strelaysrv protocol). Frames `{v:1, target}` A→H,
+  `{v:1, source}` H→B, `{error?}` replies, then H splices; A/B run normal pinned TLS+yamux over it
+  (`Transport.DialRelayed/AcceptRelayed`), so the transport is `relay` (rank 0, state `relayed`) and the
+  upgrade loop keeps trying direct paths. The target checks the nested TLS identity equals the claimed source.
+  Candidates `circuit://<host DeviceID>` come from the lookup source for every host offering a relay, and may
+  also be configured as peer addresses. Losing `canRelay` closes circuits.
+- **Exit node** (`exitNode.enabled`, `canExit`, proxy tag; `pkg/proxy/exit*.go`): stream class `6`,
+  `{v:1, host, port}` → `{error?, code?, address?}` → raw TCP. The client proxy sends every non-`.lapis`,
+  non-mesh destination (SOCKS5 domain/IP, HTTP CONNECT, absolute-form http) to `proxy.exit` *unresolved*; the
+  exit resolves it, filters with `proxy.ExitAllowed` and re-checks the dialed address in `net.Dialer.Control`.
+  Always refused: unspecified, multicast, broadcast, 0/8. Refused unless `allowLAN`: loopback, RFC 1918, ULA,
+  link-local, 100.64/10. Changing `proxy.exit` drops the proxy's pooled keep-alive connections; losing
+  `canExit` (or `allowLAN` for connections opened with it) closes exit connections. Without `proxy.exit` the
+  proxy refuses as before.
+- **`pkg/lapis`**: `Open(profileDir, opts…)` = `ResolvePaths(parent, base)` (so the CLI's `--home/--profile`
+  layout), init on first use, optional `WithConfig`, `node.Options.NoControlSocket` unless
+  `WithControlSocket(true)`, returns when `daemon.started` fires. Typed wrappers call the node's own RPC
+  handlers in-process (`Node.Call`), so there is one implementation of every operation. No new dependencies.
+
 ### 8.5 Discovery extras
 - mDNS comes later. It overlaps the beacon, and port 5353 is shared with avahi and the Windows DNS client, so use
   SO_REUSEADDR/SO_REUSEPORT and never bind exclusively.
@@ -350,6 +407,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   **session tickets disabled** so resumption can never skip the pinning callback. ALPN is checked after the
   handshake on both QUIC and TCP. The `Authorizer` callback is the single point where pairing adds its
   temporary exception (§8.3); otherwise only configured peers pass, in both directions.
+- Stream classes: control `1`, packets `2`, bulk `3`, service `4`, circuit `5`, exit `6`, admin `7`
+  (`Conn.OpenStream/AcceptStream` for 5–7; QUIC urgency 2 like services; all count in `ActiveStreams`).
 - Connection setup: the dialer opens the control stream and both sides exchange a JSON `hello`
   (`deviceName`, `version`, `tier`) with a 10s handshake timeout. Control messages are uint32-length-prefixed
   JSON `{type, id, data}` (max 1 MiB). Packet-stream frames are uint16-length-prefixed.
@@ -495,7 +554,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Protocol: **JSON-RPC 2.0, one object per line**, max 1 MiB per line, no batches, up to 16 concurrent requests per
   connection. Methods are versioned `v1.<area>.<verb>`. Params are decoded strictly (unknown fields rejected).
 - Error codes: the JSON-RPC standard set plus `-32001` notCompiled, `-32002` conflict, `-32003` unavailable,
-  `-32004` authFailed (pairing; the CLI maps it to exit code 5).
+  `-32004` authFailed (pairing; the CLI maps it to exit code 5), `-32005` forbidden (e.g. a remote admin
+  changing admin roles; exit code 5, kind `forbidden`).
 - Events: after `v1.events.subscribe {types?, buffer?}` the server pushes
   `{"jsonrpc":"2.0","method":"v1.event","params":<Event>}`. Notifications may arrive before the subscribe response.
 - Methods (the authoritative list with JSON Schemas is `lapis-p2p schema rpc` / `v1.methods`):
@@ -531,6 +591,13 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   bytesReused, directory?, source?, share?, error?, createdAt, updatedAt}`. Status gains `mesh.ipv4` and
   `transfers` (unfinished count).
 
+  Milestone 7 adds (peer = DeviceID, short ID or name): `v1.peer.role {peer, role}` → `peers.Status`;
+  `v1.peer.set {peer, name?, introducer?, autoAccept?, overrides?: {name: bool|null}}` → `peers.Status`
+  (null removes an override); `v1.peer.permissions {peer}` → `config.Permissions`; `v1.peer.call {peer,
+  method, params?}` → raw result; `v1.exit.use {peer|"off"}` / `v1.exit.status` → `ExitStatus {peer?, name?,
+  offered, available, proxy?, compiled}`. `peers.Status` gained `role`, `overrides?`, `introducer?`,
+  `introducedBy?`. `Node.Call` runs any method in-process.
+
   Embedders may add methods via `Node.Mux()` in their own `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
@@ -550,7 +617,9 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `services.manifest`, `service.denied`, `forward.failed`, `bridge.dropped`; milestone 6: `mesh.ipv4.changed`,
   `transfer.offered`, `transfer.accepted`, `transfer.progress` (≤ every 500ms per transfer),
   `transfer.completed`, `transfer.failed` (`state`: failed/cancelled/rejected); `service.denied` gained
-  `mesh`, manifest entries gained `mode`. Types and fields are a
+  `mesh`, manifest entries gained `mode`; milestone 7: `peer.introduced`, `host.denied {deviceId, module
+  (discovery/relay/exit/admin), reason, target?}`, `admin.request {deviceId, method, allowed, error?}`,
+  `circuit.opened`, `circuit.closed {from, to, bytes?}`. Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI
@@ -565,6 +634,10 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `unexpose <name>`, `services`, `connect <peer> <service> [--listen] [--proto] [--persist] [--timeout]`,
   `disconnect <id>`. `expose`/`unexpose` follow the same daemon-or-offline rule as `peers`; `connect` and
   `disconnect` need the daemon. `expose` and `connect` take `--mode stream|datagram`.
+  Roles (daemon-or-offline like `peers`): `peer role <peer> <role>`, `peer set <peer> [--name]
+  [--[no-]introducer] [--[no-]auto-accept] [--override name=true|false|default …]`, `peer permissions <peer>`;
+  daemon only: `peer call <peer> <method> [params-json]`, `exit use <peer|off>`, `exit [status]`. `peer`
+  (singular) is per-peer management; `peers` stays the list/add/remove command.
   Transfers (need the daemon): `send <peer> <path> [--wait]`, `pull <peer> <share>[/<path>] [--dir] [--wait]`,
   `transfers`, `approve <id> [--dir]`, `reject <id>`, `cancel <id>`. Incoming-offer approval is `approve`,
   because `accept` is the pairing verb.
@@ -588,8 +661,9 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `*FieldError{Path, Message}` joined.
 - Every endpoint list (`discovery.global`, `relays`, `nat.stunServers`, `rendezvous`) defaults to `[]`.
 - `services`, `forwards`, `bridges` and `shares` default to `[]`; names are DNS labels; ranges span ≤256 ports.
-  `mode: datagram` requires `udp` in `protocols`. Services, forwards, bridges, shares, `transfer` and the peer
-  list apply live; `proxy` and `mesh` are read at daemon start.
+  `mode: datagram` requires `udp` in `protocols`. Services, forwards, bridges, shares, `transfer`, the peer
+  list (roles included), the host modules and `proxy.exit` apply live; `proxy.enabled/address` and `mesh` are
+  read at daemon start. New sections need no migration (absent = defaults); `version` stays 1.
 - **Key reference** (defaults after `init`; `lapis-p2p schema config` has descriptions and types):
 
   | Key | Default / shape |
@@ -605,7 +679,11 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   | `control.http.{enabled, address}` | `false, "127.0.0.1:0"` |
   | `mesh.{enabled, ipv6Prefix, ipv4Cidr, mtu}` | `false, "fd9d:fdd:6c0::/48", "100.112.0.0/16", 1280` |
   | `proxy.{enabled, address}` | `false, "127.0.0.1:19080"` |
-  | `peers[]` | `{deviceId, name, addresses: ["dynamic", URLs…], autoAccept}` |
+  | `peers[]` | `{deviceId, name, addresses: ["dynamic", URLs…], autoAccept, role?, overrides?, introducer?, introducedBy?}`; addresses may include `circuit://<host DeviceID>` |
+| `discoveryServer.enabled` | `false` |
+| `relayServer.{enabled, maxCircuitsPerPeer, maxBytesPerSec}` | `false, 8, 0` (0 = unlimited; 0 circuits in an old file normalizes to 8) |
+| `exitNode.enabled` | `false` (proxy tag) |
+| `proxy.exit` | absent = no exit peer; must be a configured peer (removing the peer clears it) |
   | `services[]` | `{name, protocols: ["tcp","udp"], target: "host:port[-last]", allow: [DeviceID], allowAllTrusted, mode?}` |
   | `forwards[]` | `{peer, service, protocols, listen: "127.0.0.1:port[-last]", connectTimeoutSeconds, mode?}` |
   | `shares[]` | `{name, path (absolute), allow: [DeviceID], allowAllTrusted}` (default `[]`) |
@@ -716,13 +794,16 @@ scripts/build.sh                                  # all tiers × targets
    ASSOCIATE, an opt-in internet *exit* through a peer, WebDAV/Range.
 8. **Extras:** mDNS, WebRTC gateway (`webrtc`), privileged TUN mode, standard WireGuard endpoint (`wireguard`),
    firewall helper, internet rendezvous, tag-triggered release workflow.
+9. ✅ **Roles & embedding** (milestone 7, §8.9): roles/overrides, introducers, remote admin, peer-hosted
+   discovery + relay servers, exit node, `pkg/lapis`. Still to do: propagating introducer removals, per-peer
+   (not per-circuit) relay rate caps, UDP through the exit node (SOCKS5 UDP ASSOCIATE).
 
 ---
 
 ## 14. Next milestone (not designed yet)
 
-Milestone 6 (datagram mode, services on the mesh + IPv4 negotiation, transfers) is done; its decisions are in
-§8.2, §8.4 and §8.8 and its contracts in §9. Candidates for the next milestone, to settle with the maintainer:
+Milestones 6 (datagram mode, services on the mesh + IPv4 negotiation, transfers) and 7 (roles, host modules,
+exit node, `pkg/lapis`) are done; their decisions are in §8.2, §8.4, §8.8 and §8.9 and their contracts in §9. Candidates for the next milestone, to settle with the maintainer:
 
 1. **Multi-source transfers:** fetch chunks of one manifest from several peers that have them (Bao verified
    streaming from `lukechampine.com/blake3/bao`), and a transfer "seed" concept.

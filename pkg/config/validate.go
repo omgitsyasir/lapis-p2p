@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -82,8 +83,23 @@ func (c *Config) Validate() error {
 			if a == "dynamic" {
 				continue
 			}
-			v.urlScheme(fmt.Sprintf("%s.addresses[%d]", path, j), a, "quic", "tcp", "relay")
+			v.urlScheme(fmt.Sprintf("%s.addresses[%d]", path, j), a, "quic", "tcp", "relay", "circuit")
 		}
+		if p.Role != "" && !slices.Contains(Roles, p.Role) {
+			v.add(path+".role", "must be one of %s", strings.Join(Roles, ", "))
+		}
+		if p.IntroducedBy == p.DeviceID && !p.DeviceID.IsEmpty() {
+			v.add(path+".introducedBy", "a peer cannot introduce itself")
+		}
+	}
+	if !c.Proxy.Exit.IsEmpty() && !seen[c.Proxy.Exit] {
+		v.add("proxy.exit", "%s is not a configured peer", c.Proxy.Exit)
+	}
+	if r := c.RelayServer; r.MaxCircuitsPerPeer < 1 || r.MaxCircuitsPerPeer > 1024 {
+		v.add("relayServer.maxCircuitsPerPeer", "must be between 1 and 1024")
+	}
+	if c.RelayServer.MaxBytesPerSec < 0 {
+		v.add("relayServer.maxBytesPerSec", "must not be negative")
 	}
 	return errors.Join(v.errs...)
 }

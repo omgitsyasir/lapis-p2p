@@ -41,7 +41,17 @@ const (
 	// ClassService streams carry one forwarded TCP connection or UDP session
 	// to an exposed service (pkg/services).
 	ClassService StreamClass = 4
+	// ClassCircuit streams carry a relay circuit through a peer-hosted
+	// relay server: a nested, end-to-end TLS peer connection (pkg/node).
+	ClassCircuit StreamClass = 5
+	// ClassExit streams carry one TCP connection through a peer's exit node.
+	ClassExit StreamClass = 6
+	// ClassAdmin streams carry JSON-RPC from an admin peer (remote management).
+	ClassAdmin StreamClass = 7
 )
+
+// acceptedClasses are the stream classes handed out by OpenStream/AcceptStream.
+var acceptedClasses = []StreamClass{ClassCircuit, ClassExit, ClassAdmin}
 
 // MaxPacketSize is the largest mesh packet accepted by SendPacket.
 const MaxPacketSize = 65535
@@ -74,7 +84,8 @@ type Conn struct {
 	dropped atomic.Uint64 // inbound packets dropped because the receive queue was full
 	bulk    chan Stream
 	svc     chan Stream
-	active  atomic.Int64 // open service and bulk streams
+	extra   map[StreamClass]chan Stream
+	active  atomic.Int64 // open service, bulk, circuit, exit and admin streams
 
 	pktMu  sync.Mutex
 	pktOut Stream
@@ -95,6 +106,10 @@ func newConn(ctx context.Context, sess session, remote identity.DeviceID, outbou
 		packets:  make(chan []byte, packetQueue),
 		bulk:     make(chan Stream, bulkQueue),
 		svc:      make(chan Stream, serviceQueue),
+		extra:    map[StreamClass]chan Stream{},
+	}
+	for _, cl := range acceptedClasses {
+		c.extra[cl] = make(chan Stream, serviceQueue)
 	}
 	c.ctx, c.cancel = context.WithCancelCause(context.Background())
 
@@ -264,6 +279,41 @@ func (c *Conn) AcceptService(ctx context.Context) (Stream, error) {
 	}
 }
 
+// OpenStream opens a stream of one of the classes ClassCircuit, ClassExit
+// or ClassAdmin. Like service streams it counts as active (see ActiveStreams).
+func (c *Conn) OpenStream(ctx context.Context, class StreamClass) (Stream, error) {
+	if _, ok := c.extra[class]; !ok {
+		return nil, fmt.Errorf("transport: OpenStream: unsupported class %d", class)
+	}
+	st, err := c.sess.openStream(ctx, class)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := st.Write([]byte{byte(class)}); err != nil {
+		st.Close()
+		return nil, err
+	}
+	return c.track(st), nil
+}
+
+// AcceptStream waits for the peer to open a stream of class (ClassCircuit,
+// ClassExit or ClassAdmin). Streams of a class nobody accepts are closed
+// once its queue is full.
+func (c *Conn) AcceptStream(ctx context.Context, class StreamClass) (Stream, error) {
+	ch, ok := c.extra[class]
+	if !ok {
+		return nil, fmt.Errorf("transport: AcceptStream: unsupported class %d", class)
+	}
+	select {
+	case st := <-ch:
+		return st, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.ctx.Done():
+		return nil, context.Cause(c.ctx)
+	}
+}
+
 // ActiveStreams counts open service and bulk streams. A connection that is
 // being replaced stays open while it carries any (see pkg/peers).
 func (c *Conn) ActiveStreams() int64 { return c.active.Load() }
@@ -415,6 +465,15 @@ func (c *Conn) dispatch(st Stream) {
 			ts.Close() // nobody accepting, or overloaded
 		}
 	default:
+		if ch, ok := c.extra[StreamClass(cls[0])]; ok {
+			ts := c.track(st)
+			select {
+			case ch <- ts:
+			default:
+				ts.Close()
+			}
+			return
+		}
 		st.Close() // a second control stream or unknown class
 	}
 }

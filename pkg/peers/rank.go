@@ -31,7 +31,7 @@ func schemeRank(scheme string) int {
 		return rankQUIC
 	case transport.SchemeTCP:
 		return rankTCP
-	case transport.SchemeRelay:
+	case transport.SchemeRelay, transport.SchemeCircuit:
 		return rankRelay
 	default:
 		return rankUnsupported

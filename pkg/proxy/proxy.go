@@ -73,6 +73,11 @@ func New(opts Options) (*Server, error) {
 // Addr returns the bound address.
 func (s *Server) Addr() string { return s.ln.Addr().String() }
 
+// CloseIdleConnections drops pooled keep-alive connections of absolute-form
+// HTTP requests, so a route change (another exit node, or none) applies to
+// the next request.
+func (s *Server) CloseIdleConnections() { s.tr.CloseIdleConnections() }
+
 // Run serves until ctx is done.
 func (s *Server) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
@@ -167,7 +172,13 @@ func (s *Server) route(ctx context.Context, host string, port uint16) (net.Conn,
 	}
 	a, err := netip.ParseAddr(strings.Trim(host, "[]"))
 	if err != nil || !b.IsMeshAddr(a.Unmap()) {
-		return nil, ErrNotMesh
+		// Outside the mesh: the exit node, if one is selected. The name is
+		// passed on unresolved so DNS happens there.
+		c, err := b.DialExit(ctx, strings.Trim(host, "[]"), port)
+		if errors.Is(err, ErrNoExit) {
+			return nil, fmt.Errorf("%w (%w)", ErrNotMesh, err)
+		}
+		return c, err
 	}
 	a = a.Unmap()
 	id, ok := b.PeerForAddr(a)
@@ -321,8 +332,12 @@ func (s *Server) socks(ctx context.Context, c net.Conn) {
 
 func socksCode(err error) byte {
 	switch {
-	case errors.Is(err, ErrNotMesh):
+	case errors.Is(err, ErrNotMesh), errors.Is(err, ErrExitNotAllowed):
 		return socksNotAllowed
+	case errors.Is(err, ErrExitUnreachable):
+		return socksHostUnreach
+	case errors.Is(err, ErrExitRefused):
+		return socksRefused
 	case errors.Is(err, ErrUnknownPeer), errors.Is(err, ErrNoRoute):
 		return socksHostUnreach
 	case errors.Is(err, services.ErrUnavailable):
@@ -402,7 +417,7 @@ func (s *Server) connect(w http.ResponseWriter, r *http.Request) {
 
 func httpCode(err error) int {
 	switch {
-	case errors.Is(err, ErrNotMesh):
+	case errors.Is(err, ErrNotMesh), errors.Is(err, ErrExitNotAllowed):
 		return http.StatusForbidden
 	case errors.Is(err, ErrUnknownPeer), errors.Is(err, ErrNoRoute), errors.Is(err, services.ErrUnavailable):
 		return http.StatusBadGateway

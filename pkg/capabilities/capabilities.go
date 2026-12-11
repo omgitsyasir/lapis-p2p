@@ -74,6 +74,11 @@ var (
 		{Name: "bridge", Status: StatusExperimental, Description: "UDP broadcast/multicast discovery bridge for LAN games."},
 		{Name: "services.datagram", Status: StatusExperimental, Description: "UDP forwards over unreliable QUIC datagrams (no head-of-line blocking), with stream fallback."},
 		{Name: "transfer", Status: StatusExperimental, Description: "Resumable file and directory transfers: FastCDC chunks, BLAKE3 verification, delta sync, shares and pull."},
+		{Name: "roles", Status: StatusExperimental, Description: "Per-peer roles (restricted, full, admin) with capability overrides; admin can only be granted locally."},
+		{Name: "introducers", Status: StatusExperimental, Description: "Introducer peers whose peer lists are added as restricted peers."},
+		{Name: "admin.remote", Status: StatusExperimental, Description: "JSON-RPC management by admin peers over the peer connection (v1.peer.call)."},
+		{Name: "discoveryServer", Status: StatusExperimental, Description: "Peer-hosted rendezvous: address lookups and coordinated hole punching for paired peers (off by default)."},
+		{Name: "relayServer", Status: StatusExperimental, Description: "Peer-hosted blind relay circuits for paired peers, with per-peer circuit limits and rate caps (off by default)."},
 	}
 )
 

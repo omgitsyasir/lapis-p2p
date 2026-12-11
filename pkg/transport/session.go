@@ -58,7 +58,7 @@ func quicUrgency(class StreamClass) (int8, bool) {
 		return 0, false
 	case ClassPackets:
 		return 1, true
-	case ClassService:
+	case ClassService, ClassCircuit, ClassExit, ClassAdmin:
 		return 2, true
 	default:
 		return 5, true

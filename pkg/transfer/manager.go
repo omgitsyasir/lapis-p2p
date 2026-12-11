@@ -62,6 +62,9 @@ type Options struct {
 	AutoAccept func(identity.DeviceID) bool
 	// Shares returns what peers may pull.
 	Shares func() []config.ShareConfig
+	// FullAccess reports peers that may pull from every share, beyond those
+	// whose allow list names them (role full or admin). Optional.
+	FullAccess func(identity.DeviceID) bool
 
 	// RateLimit caps the rate at which chunk data is received, in bytes per
 	// second (0: unlimited).
@@ -183,6 +186,9 @@ func New(opts Options) (*Manager, error) {
 	}
 	if opts.AutoAccept == nil {
 		opts.AutoAccept = func(identity.DeviceID) bool { return false }
+	}
+	if opts.FullAccess == nil {
+		opts.FullAccess = func(identity.DeviceID) bool { return false }
 	}
 	if opts.Shares == nil {
 		opts.Shares = func() []config.ShareConfig { return nil }
@@ -811,11 +817,12 @@ func (m *Manager) resolveShare(peer identity.DeviceID, name, sub string) (string
 	if !m.opts.Peers.IsTrusted(peer) {
 		return "", errShareUnavailable
 	}
-	i := slices.IndexFunc(m.opts.Shares(), func(s config.ShareConfig) bool { return s.Name == name })
-	if i < 0 || !m.opts.Shares()[i].Allows(peer) {
+	shares := m.opts.Shares()
+	i := slices.IndexFunc(shares, func(s config.ShareConfig) bool { return s.Name == name })
+	if i < 0 || !(shares[i].Allows(peer) || m.opts.FullAccess(peer)) {
 		return "", errShareUnavailable
 	}
-	root := m.opts.Shares()[i].Path
+	root := shares[i].Path
 	if sub == "" {
 		return root, nil
 	}

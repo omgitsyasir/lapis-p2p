@@ -38,6 +38,9 @@ func (c *Config) AddPeer(p PeerConfig) (*Config, error) {
 	if len(p.Addresses) == 0 {
 		p.Addresses = []string{"dynamic"}
 	}
+	if p.Role == RoleRestricted {
+		p.Role = ""
+	}
 	out := c.Clone()
 	out.Peers = append(out.Peers, p)
 	out.normalize()
@@ -53,6 +56,9 @@ func (c *Config) RemovePeer(id identity.DeviceID) (*Config, error) {
 	for i, p := range out.Peers {
 		if p.DeviceID == id {
 			out.Peers = append(out.Peers[:i], out.Peers[i+1:]...)
+			if out.Proxy.Exit == id {
+				out.Proxy.Exit = identity.DeviceID{}
+			}
 			return out, nil
 		}
 	}

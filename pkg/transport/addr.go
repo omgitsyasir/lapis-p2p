@@ -20,6 +20,10 @@ const (
 	SchemeTCP  = "tcp"
 	// SchemeRelay names connections carried over a relay (TLS+yamux on a relayed TCP stream).
 	SchemeRelay = "relay"
+	// SchemeCircuit names candidate addresses circuit://<host DeviceID>: a
+	// circuit through a peer's relay server. Such connections report
+	// SchemeRelay as their transport.
+	SchemeCircuit = "circuit"
 )
 
 // Addr is a parsed transport URL such as quic://192.0.2.1:22000.

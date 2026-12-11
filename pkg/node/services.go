@@ -7,6 +7,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -19,14 +20,14 @@ import (
 
 // editConfig applies f to a copy of the config and saves it, serialised
 // with other node-initiated edits.
-func (n *Node) editConfig(source string, f func(*config.Config) (*config.Config, error)) error {
+func (n *Node) editConfig(ctx context.Context, source string, f func(*config.Config) (*config.Config, error)) error {
 	n.pairMu.Lock()
 	defer n.pairMu.Unlock()
 	c, err := f(n.Config())
 	if err != nil {
 		return err
 	}
-	return n.SetConfig(c, source)
+	return n.setConfig(ctx, c, source)
 }
 
 func (n *Node) servicesList() ServicesList {
@@ -50,7 +51,7 @@ func (n *Node) servicesList() ServicesList {
 	return out
 }
 
-func (n *Node) connectForward(p ConnectParams) (services.ForwardStatus, error) {
+func (n *Node) connectForward(ctx context.Context, p ConnectParams) (services.ForwardStatus, error) {
 	nw := n.network()
 	if nw == nil {
 		return services.ForwardStatus{}, control.Errorf(control.CodeUnavailable, "networking is not running")
@@ -96,7 +97,7 @@ func (n *Node) connectForward(p ConnectParams) (services.ForwardStatus, error) {
 	if _, first, _, _ := config.ParsePortRange(f.Listen); first == 0 {
 		return services.ForwardStatus{}, control.Errorf(control.CodeInvalidParams, "persisted forwards need a fixed port")
 	}
-	if err := n.editConfig("rpc", func(c *config.Config) (*config.Config, error) {
+	if err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
 		c = c.Clone()
 		c.Forwards = append(c.Forwards, f)
 		return c, nil
@@ -113,13 +114,13 @@ func (n *Node) connectForward(p ConnectParams) (services.ForwardStatus, error) {
 	return st, nil
 }
 
-func (n *Node) disconnectForward(id string) (OK, error) {
+func (n *Node) disconnectForward(ctx context.Context, id string) (OK, error) {
 	nw := n.network()
 	if nw == nil {
 		return OK{}, control.Errorf(control.CodeUnavailable, "networking is not running")
 	}
 	if cfg, persisted, ok := nw.services.Lookup(id); ok && persisted {
-		err := n.editConfig("rpc", func(c *config.Config) (*config.Config, error) {
+		err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
 			c = c.Clone()
 			c.Forwards = slices.DeleteFunc(c.Forwards, func(f config.ForwardConfig) bool { return services.SameForward(f, cfg) })
 			return c, nil

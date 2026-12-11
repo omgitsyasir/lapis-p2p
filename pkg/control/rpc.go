@@ -42,6 +42,7 @@ const (
 	CodeConflict    = -32002 // state conflict (e.g. already subscribed)
 	CodeUnavailable = -32003 // not available on this transport
 	CodeAuthFailed  = -32004 // authentication or pairing failed
+	CodeForbidden   = -32005 // the caller may not do this (e.g. a remote admin changing admin roles)
 )
 
 // Request is a JSON-RPC request or notification (no ID).
@@ -190,6 +191,6 @@ func (m *Mux) JSONSchema() map[string]any {
 		"title":        "lapis-p2p control API",
 		"x-transport":  "JSON-RPC 2.0, one JSON object per line; event notifications use method " + EventNotification,
 		"x-methods":    methods,
-		"x-errorCodes": map[string]int{"parseError": CodeParseError, "invalidRequest": CodeInvalidRequest, "methodNotFound": CodeMethodNotFound, "invalidParams": CodeInvalidParams, "internalError": CodeInternalError, "notCompiled": CodeNotCompiled, "conflict": CodeConflict, "unavailable": CodeUnavailable},
+		"x-errorCodes": map[string]int{"parseError": CodeParseError, "invalidRequest": CodeInvalidRequest, "methodNotFound": CodeMethodNotFound, "invalidParams": CodeInvalidParams, "internalError": CodeInternalError, "notCompiled": CodeNotCompiled, "conflict": CodeConflict, "unavailable": CodeUnavailable, "authFailed": CodeAuthFailed, "forbidden": CodeForbidden},
 	}
 }

@@ -5,10 +5,12 @@
 // You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Package proxy is a loopback SOCKS5 (RFC 1928, CONNECT) and HTTP proxy
-// (CONNECT and absolute-form requests) that only reaches peers:
+// (CONNECT and absolute-form requests) that reaches peers:
 // <peer>.lapis, <service>.<peer>.lapis and mesh addresses. Every other
-// destination is refused, so it can never act as an open proxy. It needs
-// the proxy build tag; without it New returns ErrNotCompiled.
+// destination goes to the selected exit peer (which resolves DNS) or, with
+// none selected, is refused; it only listens on loopback, so it is never
+// an open proxy. It needs the proxy build tag; without it New returns
+// ErrNotCompiled.
 package proxy
 
 import (
@@ -55,6 +57,9 @@ type Backend interface {
 	DialMesh(ctx context.Context, id identity.DeviceID, addr netip.AddrPort) (net.Conn, error)
 	// MeshAddr returns the peer's primary mesh address (invalid if none).
 	MeshAddr(id identity.DeviceID) netip.Addr
+	// DialExit connects to host:port through the selected exit node, which
+	// resolves host itself. It returns ErrNoExit when none is selected.
+	DialExit(ctx context.Context, host string, port uint16) (net.Conn, error)
 }
 
 // Options configures a Server.

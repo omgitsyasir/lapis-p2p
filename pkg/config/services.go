@@ -66,6 +66,8 @@ type BridgeConfig struct {
 type ProxyConfig struct {
 	Enabled bool   `json:"enabled" desc:"Serve SOCKS5 and HTTP proxy requests for <peer>.lapis names and mesh addresses (requires the proxy build tag)."`
 	Address string `json:"address" desc:"Loopback listen address; SOCKS5 and HTTP share the port."`
+	// Exit is the active exit peer (lapis-p2p exit use).
+	Exit identity.DeviceID `json:"exit,omitzero" desc:"Peer whose exit node carries proxy traffic for destinations outside the mesh (DNS is resolved there). Empty: such destinations are refused."`
 }
 
 // ShareConfig is a local file or directory peers may pull.

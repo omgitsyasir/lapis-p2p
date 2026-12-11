@@ -1,0 +1,465 @@
+// Copyright (C) 2026 The lapis-p2p Authors.
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Package lapis embeds a complete lapis-p2p node in a Go program.
+//
+//	n, err := lapis.Open(filepath.Join(dataDir, "p2p"), lapis.WithDeviceName("my-app"))
+//	if err != nil { ... }
+//	defer n.Close()
+//	invite, _ := n.StartPairing(ctx, lapis.PairInvite, 10*time.Minute)
+//
+// Open initializes the profile directory on first use (identity, config,
+// API token), takes the profile lock and starts networking in the
+// background; Close stops it. Everything the daemon offers is available as
+// typed methods: pairing, peers and roles, exposing and connecting services,
+// transfers, the exit node and events. Call reaches any other control method
+// (the same JSON-RPC API as the daemon's socket, without a socket).
+//
+// The package makes no application-specific assumptions and adds no
+// dependencies beyond lapis-p2p's own packages. A profile directory is the
+// same layout the CLI uses with --home <parent> --profile <name>, so the CLI
+// can inspect an embedded node's profile while it is stopped (or while it
+// runs, with WithControlSocket).
+package lapis
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/omgitsyasir/lapis-p2p/pkg/config"
+	"github.com/omgitsyasir/lapis-p2p/pkg/control"
+	"github.com/omgitsyasir/lapis-p2p/pkg/events"
+	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
+	"github.com/omgitsyasir/lapis-p2p/pkg/node"
+	"github.com/omgitsyasir/lapis-p2p/pkg/pairing"
+	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
+	"github.com/omgitsyasir/lapis-p2p/pkg/services"
+	"github.com/omgitsyasir/lapis-p2p/pkg/transfer"
+)
+
+// Types shared with the daemon's control API.
+type (
+	DeviceID       = identity.DeviceID
+	Config         = config.Config
+	PeerConfig     = config.PeerConfig
+	Permissions    = config.Permissions
+	Service        = config.ServiceConfig
+	Share          = config.ShareConfig
+	Status         = node.Status
+	PeerStatus     = peers.Status
+	PairingSession = pairing.Info
+	Forward        = services.ForwardStatus
+	ConnectOptions = node.ConnectParams
+	Transfer       = transfer.Status
+	Event          = events.Event
+	EventType      = events.Type
+	ExitStatus     = node.ExitStatus
+	// RPCError is the error type returned for control-method failures; its
+	// Code is one of the control.Code* constants.
+	RPCError = control.Error
+)
+
+// Role is a peer's role on this device.
+type Role = string
+
+// Roles.
+const (
+	RoleRestricted Role = config.RoleRestricted
+	RoleFull       Role = config.RoleFull
+	RoleAdmin      Role = config.RoleAdmin
+)
+
+// PairMode chooses how StartPairing is shown to the other device.
+type PairMode string
+
+// Pairing modes.
+const (
+	PairCode   PairMode = "code"   // short code, same LAN
+	PairInvite PairMode = "invite" // lapis://pair URI, anywhere
+)
+
+// ParseDeviceID parses a DeviceID in its usual dashed form.
+func ParseDeviceID(s string) (DeviceID, error) { return identity.ParseDeviceID(s) }
+
+// ErrClosed is returned by calls after Close.
+var ErrClosed = errors.New("lapis: node is closed")
+
+// Option configures Open.
+type Option func(*options)
+
+type options struct {
+	logger     *slog.Logger
+	deviceName string
+	create     bool
+	control    bool
+	configure  func(*Config) error
+	start      time.Duration
+}
+
+// WithLogger sends the node's logs to l (default: discarded).
+func WithLogger(l *slog.Logger) Option { return func(o *options) { o.logger = l } }
+
+// WithDeviceName sets the device name used when the profile is created.
+func WithDeviceName(name string) Option { return func(o *options) { o.deviceName = name } }
+
+// WithCreate controls whether Open initializes a missing profile (default
+// true). With false, Open fails with node.ErrNotInitialized instead.
+func WithCreate(create bool) Option { return func(o *options) { o.create = create } }
+
+// WithControlSocket also serves the local control socket, so the lapis-p2p
+// CLI (and other processes of the same user) can talk to this node. Off by
+// default: an embedded node is driven in-process.
+func WithControlSocket(on bool) Option { return func(o *options) { o.control = on } }
+
+// WithConfig edits the profile's config before the node starts; the result
+// is validated and saved. Use it for settings read only at start (listen
+// addresses, discovery, mesh, proxy).
+func WithConfig(f func(*Config) error) Option { return func(o *options) { o.configure = f } }
+
+// Node is a running, embedded lapis-p2p node.
+type Node struct {
+	n      *node.Node
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
+}
+
+// Open starts the node whose profile lives in profileDir (created with
+// owner-only permissions if missing). The directory's base name is the
+// profile name and must match the CLI's profile rules (lower-case letters,
+// digits, '.', '_' and '-'). Open returns once the node is running.
+func Open(profileDir string, opts ...Option) (*Node, error) {
+	o := options{create: true, start: 30 * time.Second}
+	for _, f := range opts {
+		f(&o)
+	}
+	abs, err := filepath.Abs(profileDir)
+	if err != nil {
+		return nil, err
+	}
+	paths, err := config.ResolvePaths(filepath.Dir(abs), filepath.Base(abs))
+	if err != nil {
+		return nil, fmt.Errorf("lapis: profile directory %q: %w", profileDir, err)
+	}
+	if _, err := os.Stat(paths.ConfigFile); errors.Is(err, fs.ErrNotExist) && o.create {
+		if _, err := node.Init(paths, node.InitOptions{DeviceName: o.deviceName}); err != nil {
+			return nil, err
+		}
+	}
+	if o.configure != nil {
+		cfg, err := config.Load(paths.ConfigFile)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, node.ErrNotInitialized
+			}
+			return nil, err
+		}
+		if err := o.configure(cfg); err != nil {
+			return nil, err
+		}
+		if err := config.Save(paths.ConfigFile, cfg); err != nil {
+			return nil, err
+		}
+	}
+	nn, err := node.Open(node.Options{Paths: paths, Logger: o.logger, NoControlSocket: !o.control})
+	if err != nil {
+		return nil, err
+	}
+	started := nn.Events().Subscribe(4, string(events.DaemonStarted))
+	defer started.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	l := &Node{n: nn, cancel: cancel, done: make(chan struct{})}
+	go func() {
+		l.err = nn.Run(ctx)
+		close(l.done)
+	}()
+	select {
+	case <-started.C():
+		return l, nil
+	case <-l.done:
+		cancel()
+		return nil, l.err
+	case <-time.After(o.start):
+		cancel()
+		<-l.done
+		return nil, errors.New("lapis: node did not start in time")
+	}
+}
+
+// Close stops the node and waits until it has released the profile.
+func (l *Node) Close() error {
+	l.cancel()
+	<-l.done
+	return l.err
+}
+
+// Done is closed when the node has stopped (Close, or v1.daemon.shutdown).
+func (l *Node) Done() <-chan struct{} { return l.done }
+
+// Node returns the underlying node, for features without a wrapper here.
+func (l *Node) Node() *node.Node { return l.n }
+
+// ID returns this device's DeviceID.
+func (l *Node) ID() DeviceID { return l.n.DeviceID() }
+
+// Call runs any control method in-process (see 'lapis-p2p schema rpc').
+// params and result are JSON-encoded/decoded; result may be nil.
+func (l *Node) Call(ctx context.Context, method string, params, result any) error {
+	select {
+	case <-l.done:
+		return ErrClosed
+	default:
+	}
+	return l.n.Call(ctx, method, params, result)
+}
+
+// Status returns the node's status.
+func (l *Node) Status(ctx context.Context) (Status, error) {
+	var st Status
+	return st, l.Call(ctx, "v1.status", nil, &st)
+}
+
+// Config returns a copy of the running config.
+func (l *Node) Config() *Config { return l.n.Config() }
+
+// UpdateConfig edits, validates, saves and applies the config. Sections that
+// are read at start (listen, discovery, mesh, proxy address) need a restart.
+func (l *Node) UpdateConfig(ctx context.Context, f func(*Config) error) error {
+	c := l.n.Config()
+	if err := f(c); err != nil {
+		return err
+	}
+	return l.Call(ctx, "v1.config.replace", node.ConfigReplaceParams{Config: c}, nil)
+}
+
+// Events streams events of the given types (exact names or "prefix.*"; none
+// means all) until ctx is done or the node stops. A slow reader misses
+// events (an events.dropped event says how many), it never blocks the node.
+func (l *Node) Events(ctx context.Context, types ...string) <-chan Event {
+	sub := l.n.Events().Subscribe(256, types...)
+	out := make(chan Event)
+	go func() {
+		defer close(out)
+		defer sub.Close()
+		for {
+			select {
+			case ev, ok := <-sub.C():
+				if !ok {
+					return
+				}
+				select {
+				case out <- ev:
+				case <-ctx.Done():
+					return
+				case <-l.done:
+					return
+				}
+			case <-ctx.Done():
+				return
+			case <-l.done:
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// ---- peers ----
+
+// PeerSpec describes a peer to trust.
+type PeerSpec struct {
+	ID        DeviceID
+	Name      string
+	Addresses []string // default ["dynamic"]
+}
+
+// AddPeer trusts a peer (as restricted).
+func (l *Node) AddPeer(ctx context.Context, p PeerSpec) (PeerStatus, error) {
+	var st PeerStatus
+	return st, l.Call(ctx, "v1.peers.add", node.PeerAddParams{DeviceID: p.ID, Name: p.Name, Addresses: p.Addresses}, &st)
+}
+
+// RemovePeer stops trusting a peer.
+func (l *Node) RemovePeer(ctx context.Context, id DeviceID) error {
+	return l.Call(ctx, "v1.peers.remove", node.PeerParams{DeviceID: id}, nil)
+}
+
+// Peers lists trusted peers with their connection state.
+func (l *Node) Peers(ctx context.Context) ([]PeerStatus, error) {
+	var out []PeerStatus
+	return out, l.Call(ctx, "v1.peers.list", nil, &out)
+}
+
+// SetRole sets a peer's role. peer is a DeviceID, short ID or name.
+func (l *Node) SetRole(ctx context.Context, peer string, role Role) (PeerStatus, error) {
+	var st PeerStatus
+	return st, l.Call(ctx, "v1.peer.role", node.PeerRoleParams{Peer: peer, Role: role}, &st)
+}
+
+// SetPeer changes a peer's name, introducer flag, autoAccept or overrides.
+func (l *Node) SetPeer(ctx context.Context, p node.PeerSetParams) (PeerStatus, error) {
+	var st PeerStatus
+	return st, l.Call(ctx, "v1.peer.set", p, &st)
+}
+
+// Permissions returns what a peer may use on this device.
+func (l *Node) Permissions(id DeviceID) Permissions { return l.n.Permissions(id) }
+
+// WaitConnected dials the peer if needed and waits until it is connected.
+func (l *Node) WaitConnected(ctx context.Context, id DeviceID) error {
+	m := l.n.Peers()
+	if m == nil {
+		return ErrClosed
+	}
+	_, err := m.WaitConn(ctx, id)
+	return err
+}
+
+// Remote opens a JSON-RPC session to a peer that made this device an admin.
+func (l *Node) Remote(ctx context.Context, id DeviceID) (*control.Client, error) {
+	return l.n.RemoteClient(ctx, id)
+}
+
+// ---- pairing ----
+
+// StartPairing opens a single-use pairing session and returns the code or
+// invite to show the other device.
+func (l *Node) StartPairing(ctx context.Context, mode PairMode, ttl time.Duration) (PairingSession, error) {
+	var info PairingSession
+	return info, l.Call(ctx, "v1.pair.start", node.PairStartParams{Mode: string(mode), TTLSeconds: int(ttl.Seconds())}, &info)
+}
+
+// AcceptPairing pairs with the device that showed code (short code or
+// lapis://pair invite). The new peer is restricted.
+func (l *Node) AcceptPairing(ctx context.Context, code, name string) (PeerStatus, error) {
+	var st PeerStatus
+	return st, l.Call(ctx, "v1.pair.accept", node.PairAcceptParams{Code: code, Name: name}, &st)
+}
+
+// ---- services ----
+
+// Expose exposes (or replaces) a local service to the peers it allows (and
+// to full and admin peers).
+func (l *Node) Expose(ctx context.Context, s Service) error {
+	return l.Call(ctx, "v1.services.expose", node.ExposeParams{Name: s.Name, Target: s.Target, Protocols: s.Protocols, Allow: s.Allow, AllowAllTrusted: s.AllowAllTrusted, Mode: s.Mode}, nil)
+}
+
+// Unexpose stops exposing a service.
+func (l *Node) Unexpose(ctx context.Context, name string) error {
+	return l.Call(ctx, "v1.services.unexpose", node.ServiceNameParams{Name: name}, nil)
+}
+
+// Connect forwards a local loopback port to a peer's service.
+func (l *Node) Connect(ctx context.Context, o ConnectOptions) (Forward, error) {
+	var f Forward
+	return f, l.Call(ctx, "v1.services.connect", o, &f)
+}
+
+// Disconnect closes a forward (by its ID, the listen address).
+func (l *Node) Disconnect(ctx context.Context, id string) error {
+	return l.Call(ctx, "v1.services.disconnect", node.DisconnectParams{ID: id}, nil)
+}
+
+// DialService opens a TCP connection to port index (0 for single-port
+// services) of a peer's service, dialing the peer on demand, without a
+// local listening port.
+func (l *Node) DialService(ctx context.Context, peer DeviceID, service string, index int) (net.Conn, error) {
+	m := l.n.Services()
+	if m == nil {
+		return nil, ErrClosed
+	}
+	st, err := m.Open(ctx, peer, service, "tcp", index)
+	if err != nil {
+		return nil, err
+	}
+	return services.StreamConn(st, peer, service), nil
+}
+
+// ---- transfers ----
+
+// Send offers a file or directory (absolute path) to a peer.
+func (l *Node) Send(ctx context.Context, peer, path string) (Transfer, error) {
+	var t Transfer
+	return t, l.Call(ctx, "v1.transfer.send", node.TransferSendParams{Peer: peer, Path: path}, &t)
+}
+
+// Pull asks a peer for "<share>[/<path>]" into dir ("" = transfer.directory).
+func (l *Node) Pull(ctx context.Context, peer, share, dir string) (Transfer, error) {
+	var t Transfer
+	return t, l.Call(ctx, "v1.transfer.pull", node.TransferPullParams{Peer: peer, Share: share, Directory: dir}, &t)
+}
+
+// Transfers lists transfers in both directions.
+func (l *Node) Transfers(ctx context.Context) ([]Transfer, error) {
+	var out []Transfer
+	return out, l.Call(ctx, "v1.transfer.list", nil, &out)
+}
+
+// ApproveTransfer accepts a pending incoming transfer into dir ("" = default).
+func (l *Node) ApproveTransfer(ctx context.Context, id, dir string) (Transfer, error) {
+	var t Transfer
+	return t, l.Call(ctx, "v1.transfer.approve", node.TransferApproveParams{ID: id, Directory: dir}, &t)
+}
+
+// CancelTransfer stops a transfer in either direction.
+func (l *Node) CancelTransfer(ctx context.Context, id string) error {
+	return l.Call(ctx, "v1.transfer.cancel", node.TransferIDParams{ID: id}, nil)
+}
+
+// WaitTransfer waits until a transfer is completed, failed, cancelled or
+// rejected and returns its final status (an error unless completed).
+func (l *Node) WaitTransfer(ctx context.Context, id string) (Transfer, error) {
+	evs := l.Events(ctx, "transfer.*")
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		list, err := l.Transfers(ctx)
+		if err != nil {
+			return Transfer{}, err
+		}
+		for _, t := range list {
+			if t.ID != id {
+				continue
+			}
+			switch t.State {
+			case "completed":
+				return t, nil
+			case "failed", "cancelled", "rejected":
+				return t, fmt.Errorf("lapis: transfer %s %s: %s", id, t.State, t.Error)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return Transfer{}, ctx.Err()
+		case <-l.done:
+			return Transfer{}, ErrClosed
+		case <-evs:
+		case <-tick.C:
+		}
+	}
+}
+
+// ---- exit node ----
+
+// UseExit selects the peer whose exit node carries proxy traffic outside the
+// mesh ("" or "off" to stop).
+func (l *Node) UseExit(ctx context.Context, peer string) (ExitStatus, error) {
+	var st ExitStatus
+	return st, l.Call(ctx, "v1.exit.use", node.ExitUseParams{Peer: peer}, &st)
+}
+
+// DialExit connects to host:port through the selected exit peer; host names
+// are resolved by the exit node.
+func (l *Node) DialExit(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	return l.n.DialExit(ctx, host, port)
+}

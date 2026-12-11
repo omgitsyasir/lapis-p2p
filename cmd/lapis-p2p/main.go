@@ -27,6 +27,7 @@ type CLI struct {
 	Status       StatusCmd       `cmd:"" help:"Show the running daemon's status."`
 	Config       ConfigCmd       `cmd:"" help:"Read and modify the profile config."`
 	Peers        PeersCmd        `cmd:"" help:"List, add and remove trusted peers."`
+	Peer         PeerCmd         `cmd:"" help:"Set a peer's role and capabilities, or manage it remotely."`
 	Expose       ExposeCmd       `cmd:"" help:"Expose a local TCP/UDP service to peers."`
 	Unexpose     UnexposeCmd     `cmd:"" help:"Stop exposing a service."`
 	Services     ServicesCmd     `cmd:"" help:"List exposed services, peers' services and local forwards."`
@@ -40,6 +41,7 @@ type CLI struct {
 	Approve      ApproveCmd      `cmd:"" help:"Accept an incoming transfer."`
 	Reject       RejectCmd       `cmd:"" help:"Refuse an incoming transfer."`
 	Cancel       CancelCmd       `cmd:"" help:"Stop a transfer in either direction."`
+	Exit         ExitCmd         `cmd:"" help:"Choose the peer whose exit node carries proxy traffic outside the mesh."`
 	Events       EventsCmd       `cmd:"" help:"Stream daemon events (NDJSON with --json)."`
 	Capabilities CapabilitiesCmd `cmd:"" help:"Show what this binary was built with."`
 	Schema       SchemaCmd       `cmd:"" help:"Print JSON Schemas for config, events, RPC and capabilities."`

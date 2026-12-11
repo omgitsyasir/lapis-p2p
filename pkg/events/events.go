@@ -69,6 +69,12 @@ const (
 	TransferProgress  Type = "transfer.progress"
 	TransferCompleted Type = "transfer.completed"
 	TransferFailed    Type = "transfer.failed"
+
+	PeerIntroduced Type = "peer.introduced"
+	HostDenied     Type = "host.denied"
+	AdminRequest   Type = "admin.request"
+	CircuitOpened  Type = "circuit.opened"
+	CircuitClosed  Type = "circuit.closed"
 )
 
 // DaemonStartedData is the payload of DaemonStarted.
@@ -171,6 +177,11 @@ var descriptors = []Descriptor{
 	{TransferProgress, "Transfer progress (at most every 500ms per transfer).", TransferData{}},
 	{TransferCompleted, "Every file of a transfer is verified and in place.", TransferData{}},
 	{TransferFailed, "A transfer ended without completing: failed, cancelled or rejected (by either side).", TransferFailedData{}},
+	{PeerIntroduced, "An introducer added a peer from its own peer list (always as restricted).", PeerIntroducedData{}},
+	{HostDenied, "A peer asked for a host module (discovery, relay, exit, admin) it may not use, or a limit refused it.", HostDeniedData{}},
+	{AdminRequest, "An admin peer called a control method remotely (audit trail).", AdminRequestData{}},
+	{CircuitOpened, "This device's relay server joined two peers with a circuit.", CircuitData{}},
+	{CircuitClosed, "A relay circuit through this device ended.", CircuitData{}},
 	{MeshIPv4Changed, "This device moved to another mesh IPv4 address because a peer with a smaller DeviceID claimed the same one.", MeshIPv4ChangedData{}},
 }
 
@@ -330,4 +341,34 @@ type TransferFailedData struct {
 	Name      string `json:"name,omitempty"`
 	State     string `json:"state" enum:"failed,cancelled,rejected"`
 	Reason    string `json:"reason,omitempty"`
+}
+
+// PeerIntroducedData is the payload of PeerIntroduced.
+type PeerIntroducedData struct {
+	DeviceID   string `json:"deviceId"`
+	Name       string `json:"name,omitempty"`
+	Introducer string `json:"introducer"`
+}
+
+// HostDeniedData is the payload of HostDenied.
+type HostDeniedData struct {
+	DeviceID string `json:"deviceId"`
+	Module   string `json:"module" enum:"discovery,relay,exit,admin"`
+	Reason   string `json:"reason"`
+	Target   string `json:"target,omitempty" desc:"Requested peer (discovery, relay) or host:port (exit)."`
+}
+
+// AdminRequestData is the payload of AdminRequest.
+type AdminRequestData struct {
+	DeviceID string `json:"deviceId"`
+	Method   string `json:"method"`
+	Allowed  bool   `json:"allowed"`
+	Error    string `json:"error,omitempty"`
+}
+
+// CircuitData is the payload of CircuitOpened and CircuitClosed.
+type CircuitData struct {
+	From  string `json:"from" desc:"Peer that opened the circuit."`
+	To    string `json:"to"`
+	Bytes int64  `json:"bytes,omitempty" desc:"Bytes carried in both directions (circuit.closed)."`
 }

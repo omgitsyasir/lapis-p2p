@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -42,6 +43,8 @@ type daemonOpts struct {
 	mod      func(*config.Config)
 	paths    *config.Paths // already initialized (initProfile); skips init
 	rate     int64         // transfer receive rate limit (bytes/s)
+	// resolver replaces DNS for exit-node destinations.
+	resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 // initProfile initializes a profile without starting it, so a test can
@@ -90,6 +93,7 @@ func startDaemonWith(t *testing.T, name string, o daemonOpts) *daemon {
 	}
 	n.testLoopback = o.loopback
 	n.testTransferRate = o.rate
+	n.testResolver = o.resolver
 	d := &daemon{n: n, sub: n.Events().Subscribe(1024)}
 	started := n.Events().Subscribe(4, string(events.DaemonStarted))
 	defer started.Close()

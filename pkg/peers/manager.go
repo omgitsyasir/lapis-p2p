@@ -101,24 +101,28 @@ type Options struct {
 
 // Status is a snapshot of one peer.
 type Status struct {
-	DeviceID            string     `json:"deviceId"`
-	Name                string     `json:"name,omitempty"`
-	Addresses           []string   `json:"addresses"`
-	AutoAccept          bool       `json:"autoAccept"`
-	State               State      `json:"state" enum:"disconnected,dialing,connected-lan,connected-wan,relayed"`
-	Transport           string     `json:"transport,omitempty" enum:"quic,tcp,relay"`
-	Datagrams           bool       `json:"datagrams,omitempty" desc:"Mesh packets travel as QUIC datagrams (else on a framed stream)."`
-	PacketsDropped      uint64     `json:"packetsDropped,omitempty" desc:"Inbound mesh packets dropped on a full receive queue."`
-	LocalAddress        string     `json:"localAddress,omitempty"`
-	RemoteAddress       string     `json:"remoteAddress,omitempty" desc:"For relayed connections, the relay's address."`
-	Outbound            bool       `json:"outbound,omitempty"`
-	RTTMillis           *float64   `json:"rttMillis,omitempty" desc:"Last control-stream round trip; absent until measured. 0 means below the clock resolution (about 15.6ms on Windows by default, finer elsewhere)."`
-	ConnectedAt         *time.Time `json:"connectedAt,omitempty"`
-	RemoteName          string     `json:"remoteName,omitempty" desc:"Device name from the peer's hello."`
-	RemoteVersion       string     `json:"remoteVersion,omitempty"`
-	DiscoveredAddresses []string   `json:"discoveredAddresses,omitempty"`
-	LastError           string     `json:"lastError,omitempty"`
-	NextDialAt          *time.Time `json:"nextDialAt,omitempty"`
+	DeviceID            string                `json:"deviceId"`
+	Name                string                `json:"name,omitempty"`
+	Addresses           []string              `json:"addresses"`
+	AutoAccept          bool                  `json:"autoAccept"`
+	Role                string                `json:"role" enum:"restricted,full,admin" desc:"What the peer may use on this device (see v1.peer.permissions for the effective result)."`
+	Overrides           *config.PeerOverrides `json:"overrides,omitempty"`
+	Introducer          bool                  `json:"introducer,omitempty" desc:"Peers this device introduces are added (as restricted)."`
+	IntroducedBy        string                `json:"introducedBy,omitempty" desc:"Introducer that added this peer."`
+	State               State                 `json:"state" enum:"disconnected,dialing,connected-lan,connected-wan,relayed"`
+	Transport           string                `json:"transport,omitempty" enum:"quic,tcp,relay"`
+	Datagrams           bool                  `json:"datagrams,omitempty" desc:"Mesh packets travel as QUIC datagrams (else on a framed stream)."`
+	PacketsDropped      uint64                `json:"packetsDropped,omitempty" desc:"Inbound mesh packets dropped on a full receive queue."`
+	LocalAddress        string                `json:"localAddress,omitempty"`
+	RemoteAddress       string                `json:"remoteAddress,omitempty" desc:"For relayed connections, the relay's address."`
+	Outbound            bool                  `json:"outbound,omitempty"`
+	RTTMillis           *float64              `json:"rttMillis,omitempty" desc:"Last control-stream round trip; absent until measured. 0 means below the clock resolution (about 15.6ms on Windows by default, finer elsewhere)."`
+	ConnectedAt         *time.Time            `json:"connectedAt,omitempty"`
+	RemoteName          string                `json:"remoteName,omitempty" desc:"Device name from the peer's hello."`
+	RemoteVersion       string                `json:"remoteVersion,omitempty"`
+	DiscoveredAddresses []string              `json:"discoveredAddresses,omitempty"`
+	LastError           string                `json:"lastError,omitempty"`
+	NextDialAt          *time.Time            `json:"nextDialAt,omitempty"`
 }
 
 type peer struct {
@@ -833,13 +837,20 @@ func (m *Manager) status(p *peer) Status {
 // StatusFromConfig describes a configured peer with no runtime state, for
 // when no daemon is running.
 func StatusFromConfig(c config.PeerConfig) Status {
-	return Status{
+	s := Status{
 		DeviceID:   c.DeviceID.String(),
 		Name:       c.Name,
 		Addresses:  slices.Clone(c.Addresses),
 		AutoAccept: c.AutoAccept,
+		Role:       c.EffectiveRole(),
+		Overrides:  c.Overrides,
+		Introducer: c.Introducer,
 		State:      StateDisconnected,
 	}
+	if !c.IntroducedBy.IsEmpty() {
+		s.IntroducedBy = c.IntroducedBy.String()
+	}
+	return s
 }
 
 // SortStatuses orders statuses by name, then DeviceID.

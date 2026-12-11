@@ -35,6 +35,11 @@ type Config struct {
 	Proxy      ProxyConfig     `json:"proxy"`
 	Shares     []ShareConfig   `json:"shares" desc:"Local files or directories peers may pull (lapis-p2p pull)."`
 	Transfer   TransferConfig  `json:"transfer"`
+	// Peer-hosted modules this device offers to its peers (off by default;
+	// who may use them follows each peer's role and overrides).
+	DiscoveryServer DiscoveryServerConfig `json:"discoveryServer"`
+	RelayServer     RelayServerConfig     `json:"relayServer"`
+	ExitNode        ExitNodeConfig        `json:"exitNode"`
 	// Extensions holds opaque data owned by embedding applications. Keys should
 	// be reverse-DNS names (com.example.launcher). lapis-p2p never interprets it.
 	Extensions map[string]json.RawMessage `json:"extensions,omitempty" desc:"Opaque data owned by embedding applications, keyed by reverse-DNS name."`
@@ -94,8 +99,13 @@ type MeshConfig struct {
 type PeerConfig struct {
 	DeviceID   identity.DeviceID `json:"deviceId"`
 	Name       string            `json:"name,omitempty"`
-	Addresses  []string          `json:"addresses" desc:"\"dynamic\" (use discovery) and/or explicit quic://, tcp:// or relay:// URLs."`
-	AutoAccept bool              `json:"autoAccept,omitempty" desc:"Accept transfers and tunnel requests from this peer without asking (used from Phase 4 on)."`
+	Addresses  []string          `json:"addresses" desc:"\"dynamic\" (use discovery) and/or explicit quic://, tcp://, relay:// or circuit://<host DeviceID> URLs."`
+	AutoAccept bool              `json:"autoAccept,omitempty" desc:"Accept transfers from this peer without asking (same as overrides.autoAcceptTransfers: true, which wins when set)."`
+	Role       string            `json:"role,omitempty" enum:"restricted,full,admin" desc:"What the peer may use on this device: restricted (default: only services, shares and bridges that allow it explicitly, transfers need approval), full (every enabled host module and exposed service, auto-accepted transfers), admin (full plus remote management over the peer connection; only settable locally)."`
+	Overrides  *PeerOverrides    `json:"overrides,omitempty" desc:"Per-capability exceptions to the role's defaults; absent fields follow the role."`
+	Introducer bool              `json:"introducer,omitempty" desc:"Add the peers this device introduces (its own peer list) as restricted peers."`
+	// IntroducedBy records which introducer added this peer.
+	IntroducedBy identity.DeviceID `json:"introducedBy,omitzero" desc:"Introducer that added this peer automatically."`
 }
 
 // HasDynamic reports whether the peer's addresses include "dynamic".
@@ -136,6 +146,9 @@ func (c *Config) normalize() {
 		if c.Bridges[i].Peers == nil {
 			c.Bridges[i].Peers = []identity.DeviceID{}
 		}
+	}
+	if c.RelayServer.MaxCircuitsPerPeer == 0 {
+		c.RelayServer.MaxCircuitsPerPeer = DefaultMaxCircuitsPerPeer
 	}
 	if c.Proxy.Address == "" {
 		c.Proxy.Address = DefaultProxyAddress

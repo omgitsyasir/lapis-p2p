@@ -50,8 +50,10 @@ type network struct {
 	services  *services.Manager
 	bridge    *bridge.Manager
 	transfers *transfer.Manager
-	router    *mesh.Router  // nil unless the mesh is enabled and compiled in
-	proxy     *proxy.Server // nil unless the proxy is enabled and compiled in
+	router    *mesh.Router      // nil unless the mesh is enabled and compiled in
+	proxy     *proxy.Server     // nil unless the proxy is enabled and compiled in
+	host      *host             // peer-hosted modules, introductions, remote admin
+	exit      identity.DeviceID // proxy.exit last applied
 }
 
 // apply pushes live-applicable config sections to the running services.
@@ -65,6 +67,15 @@ func (nw *network) apply(cfg *config.Config) {
 			ids = append(ids, p.DeviceID)
 		}
 		nw.router.SetPeers(ids)
+	}
+	if nw.host != nil {
+		nw.host.apply()
+	}
+	if cfg.Proxy.Exit != nw.exit {
+		nw.exit = cfg.Proxy.Exit
+		if nw.proxy != nil {
+			nw.proxy.CloseIdleConnections()
+		}
 	}
 }
 
@@ -81,7 +92,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		if nw.lan != nil {
 			out = nw.lan.Lookup(id)
 		}
-		for _, a := range nw.global.Lookup(id) {
+		for _, a := range append(nw.global.Lookup(id), nw.host.lookup(id)...) {
 			if !slices.Contains(out, a) {
 				out = append(out, a)
 			}
@@ -97,6 +108,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		PunchAddrs:    func() []string { return nw.nat.PunchAddrs() },
 		PunchLoopback: n.testLoopback,
 		OnConnected: func(c *transport.Conn) {
+			nw.host.onConnected(ctx, wg, c)
 			nw.services.OnConnected(c)
 			nw.transfers.OnConnected(c)
 			if r := nw.router; r != nil {
@@ -105,21 +117,23 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 			}
 		},
 	})
-	nw.services = services.New(services.Options{Peers: nw.peers, Bus: n.bus, Logger: n.logger.With("component", "services")})
+	nw.host = newHost(n, nw)
+	nw.services = services.New(services.Options{
+		Peers: nw.peers, Bus: n.bus, Logger: n.logger.With("component", "services"),
+		FullAccess: func(id identity.DeviceID) bool { return n.perms(id).AllServices },
+	})
 	nw.bridge = bridge.New(bridge.Options{Peers: nw.peers, Bus: n.bus, Logger: n.logger.With("component", "bridge")})
 	var err error
 	nw.transfers, err = transfer.New(transfer.Options{
-		Peers:     nw.peers,
-		Bus:       n.bus,
-		Logger:    n.logger.With("component", "transfer"),
-		StateDir:  filepath.Join(n.paths.StateDir, "transfers"),
-		Directory: n.receiveDirectory,
-		AutoAccept: func(id identity.DeviceID) bool {
-			p, ok := n.Config().Peer(id)
-			return ok && p.AutoAccept
-		},
-		Shares:    func() []config.ShareConfig { return n.Config().Shares },
-		RateLimit: n.testTransferRate,
+		Peers:      nw.peers,
+		Bus:        n.bus,
+		Logger:     n.logger.With("component", "transfer"),
+		StateDir:   filepath.Join(n.paths.StateDir, "transfers"),
+		Directory:  n.receiveDirectory,
+		AutoAccept: func(id identity.DeviceID) bool { return n.perms(id).AutoAcceptTransfers },
+		FullAccess: func(id identity.DeviceID) bool { return n.perms(id).AllServices },
+		Shares:     func() []config.ShareConfig { return n.Config().Shares },
+		RateLimit:  n.testTransferRate,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("transfer: %w", err)
@@ -150,6 +164,9 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 	}
 	nw.transport = tr
 	dial := func(ctx context.Context, addr string, expect identity.DeviceID) (*transport.Conn, error) {
+		if strings.HasPrefix(addr, transport.SchemeCircuit+"://") {
+			return nw.dialCircuit(ctx, addr, expect)
+		}
 		if strings.HasPrefix(addr, transport.SchemeRelay+"://") {
 			raw, err := relay.Dial(ctx, addr, cert, expect)
 			if err != nil {
@@ -349,18 +366,24 @@ func (n *Node) addPairedPeer(p config.PeerConfig) error {
 	n.pairMu.Lock()
 	defer n.pairMu.Unlock()
 	c := n.Config()
-	if old, ok := c.Peer(p.DeviceID); ok {
-		var err error
-		if c, err = c.RemovePeer(p.DeviceID); err != nil {
+	if _, ok := c.Peer(p.DeviceID); ok {
+		// Pairing again refreshes the name and addresses but never changes
+		// what the peer may do here (role, overrides, introducer, autoAccept).
+		next, err := c.UpdatePeer(p.DeviceID, func(old *config.PeerConfig) error {
+			old.Name = cmp.Or(old.Name, p.Name)
+			for _, a := range p.Addresses {
+				if !slices.Contains(old.Addresses, a) {
+					old.Addresses = append(old.Addresses, a)
+				}
+			}
+			return nil
+		})
+		if err != nil {
 			return err
 		}
-		p.Name, p.AutoAccept = cmp.Or(old.Name, p.Name), old.AutoAccept
-		for _, a := range old.Addresses {
-			if !slices.Contains(p.Addresses, a) {
-				p.Addresses = append(p.Addresses, a)
-			}
-		}
+		return n.SetConfig(next, "pairing")
 	}
+	p.Role, p.Overrides, p.Introducer = "", nil, false // newly paired peers are always restricted
 	c, err := c.AddPeer(p)
 	if err != nil {
 		return err

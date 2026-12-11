@@ -39,6 +39,10 @@ type Options struct {
 	Peers  Peers
 	Bus    *events.Bus
 	Logger *slog.Logger
+	// FullAccess reports peers that may use every exposed service, beyond
+	// those whose allow list names them (role full or admin). Optional; it
+	// is called while config changes are applied, so it must not block.
+	FullAccess func(identity.DeviceID) bool
 
 	DialTimeout    time.Duration // dialing an exposed target, default 10s
 	UDPIdle        time.Duration // UDP session idle timeout, default 2m
@@ -84,6 +88,9 @@ func New(opts Options) *Manager {
 	}
 	if opts.Bus == nil {
 		opts.Bus = events.NewBus()
+	}
+	if opts.FullAccess == nil {
+		opts.FullAccess = func(identity.DeviceID) bool { return false }
 	}
 	opts.DialTimeout = cmp.Or(opts.DialTimeout, 10*time.Second)
 	opts.UDPIdle = cmp.Or(opts.UDPIdle, 2*time.Minute)
@@ -158,7 +165,7 @@ func (m *Manager) SetConfig(svcs []config.ServiceConfig, fwds []config.ForwardCo
 		m.services[s.Name] = s
 	}
 	for s := range m.serving {
-		if svc, ok := m.services[s.service]; !ok || !svc.Allows(s.peer) {
+		if svc, ok := m.services[s.service]; !ok || !m.allows(svc, s.peer) {
 			for _, c := range s.closers {
 				c()
 			}
@@ -186,7 +193,7 @@ func (m *Manager) manifestFor(id identity.DeviceID) []events.ServiceEntry {
 	defer m.mu.Unlock()
 	out := []events.ServiceEntry{}
 	for _, s := range m.services {
-		if !s.Allows(id) {
+		if !m.allows(s, id) {
 			continue
 		}
 		_, first, last, err := config.ParsePortRange(s.Target)
@@ -326,7 +333,7 @@ func (m *Manager) serveStream(c *transport.Conn, st transport.Stream) {
 
 	s := &served{peer: id, service: req.Service, closers: []func() error{st.Close, dst.Close}}
 	m.mu.Lock()
-	if cur, still := m.services[req.Service]; !still || !cur.Allows(id) || m.stopped {
+	if cur, still := m.services[req.Service]; !still || !m.allows(cur, id) || m.stopped {
 		m.mu.Unlock()
 		if flow != nil {
 			flow.Close()
@@ -355,7 +362,7 @@ func (m *Manager) target(id identity.DeviceID, service, proto string, index, v i
 	m.mu.Lock()
 	svc, ok := m.services[service]
 	m.mu.Unlock()
-	if !ok || v != protoVersion || !svc.Allows(id) || !slices.Contains(svc.Protocols, proto) || !m.opts.Peers.IsTrusted(id) {
+	if !ok || v != protoVersion || !m.allows(svc, id) || !slices.Contains(svc.Protocols, proto) || !m.opts.Peers.IsTrusted(id) {
 		return ""
 	}
 	host, first, last, err := config.ParsePortRange(svc.Target)
@@ -363,6 +370,11 @@ func (m *Manager) target(id identity.DeviceID, service, proto string, index, v i
 		return ""
 	}
 	return net.JoinHostPort(host, strconv.Itoa(int(first)+index))
+}
+
+// allows reports whether id may use svc: listed in it, or with full access.
+func (m *Manager) allows(svc config.ServiceConfig, id identity.DeviceID) bool {
+	return svc.Allows(id) || m.opts.FullAccess(id)
 }
 
 // relayUDP moves datagrams between a service stream (plus its datagram
