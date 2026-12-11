@@ -1,0 +1,43 @@
+lapis-p2p
+Copyright (c) 2026 Yasir Mumtaz Soomro
+
+lapis-p2p is licensed under the Mozilla Public License, v. 2.0 (MPL-2.0).
+See LICENSE.
+
+-------------------------------------------------------------------------------
+Derived source code
+-------------------------------------------------------------------------------
+
+Syncthing (https://syncthing.net) — MPL-2.0
+  Copyright (C) 2014 The Syncthing Authors.
+  This project adapts networking, cryptographic identity, discovery and relay
+  code from Syncthing. Adapted files keep their original copyright header and
+  note their modifications. Currently:
+    pkg/identity/deviceid.go  (lib/protocol/deviceid.go)
+    pkg/identity/luhn.go      (lib/protocol/luhn.go)
+    pkg/identity/cert.go      (lib/tlsutil/tlsutil.go)
+
+wireguard-go (https://git.zx2c4.com/wireguard-go) — MIT
+  Copyright (C) 2017-2025 WireGuard LLC.
+  pkg/mesh/stack.go adapts netstack setup from tun/netstack. wireguard-go is
+  also planned as an optional dependency for a standard WireGuard endpoint.
+
+-------------------------------------------------------------------------------
+Third-party dependencies (linked into release binaries)
+-------------------------------------------------------------------------------
+
+gVisor (https://gvisor.dev) — Apache License 2.0
+  Copyright The gVisor Authors. Used for the userspace network stack
+  (mesh tier only).
+
+go-winio (https://github.com/microsoft/go-winio) — MIT
+  Copyright (c) 2015 Microsoft. Windows named pipes (Windows builds only).
+
+kong (https://github.com/alecthomas/kong) — MIT
+  Copyright (C) 2018 Alec Thomas. Command-line parsing.
+
+Go extended libraries golang.org/x/sys, golang.org/x/time — BSD-3-Clause
+  Copyright 2009 The Go Authors.
+
+google/btree (https://github.com/google/btree) — Apache License 2.0
+  Copyright Google Inc. Indirect dependency of gVisor.

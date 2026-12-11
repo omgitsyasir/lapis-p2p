@@ -1,0 +1,112 @@
+// Copyright (C) 2026 The lapis-p2p Authors.
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Package capabilities reports what this build of lapis-p2p contains: build
+// tags, release tier, protocol versions and features. Embedders should check
+// it (lapis-p2p capabilities --json, or v1.capabilities) rather than parse
+// version strings.
+package capabilities
+
+import (
+	"errors"
+	"slices"
+
+	"github.com/omgitsyasir/lapis-p2p/pkg/version"
+)
+
+// ErrNotCompiled is returned by features whose build tag was not set.
+var ErrNotCompiled = errors.New("feature not compiled into this build")
+
+// Feature status values.
+const (
+	StatusStable       = "stable"
+	StatusExperimental = "experimental"
+)
+
+// Feature is one capability of this build.
+type Feature struct {
+	Name        string `json:"name"`
+	Status      string `json:"status" enum:"stable,experimental"`
+	Tag         string `json:"tag,omitempty" desc:"Build tag that enables this feature; empty for core features."`
+	Description string `json:"description"`
+}
+
+// Protocols lists wire and contract versions.
+type Protocols struct {
+	ALPN          string `json:"alpn"`
+	ControlAPI    string `json:"controlApi"`
+	ControlFormat string `json:"controlFormat"`
+	ConfigVersion int    `json:"configVersion"`
+	EventsSchema  int    `json:"eventsSchema"`
+}
+
+// Report is the full capability description.
+type Report struct {
+	version.Info
+	Tier      string    `json:"tier" enum:"core,standard,full,custom" desc:"Release tier implied by the build tags."`
+	Tags      []string  `json:"tags"`
+	Protocols Protocols `json:"protocols"`
+	Features  []Feature `json:"features"`
+}
+
+// ConfigVersion is set by the config package's version; duplicated here as a
+// constant to keep this package dependency-free. A test keeps them in sync.
+const ConfigVersion = 1
+
+var (
+	tags     []string
+	features = []Feature{
+		{Name: "identity", Status: StatusStable, Description: "Ed25519 device certificates and DeviceIDs (SHA-256, Base32 + Luhn)."},
+		{Name: "profiles", Status: StatusStable, Description: "Isolated --profile/--home instances with versioned JSON config."},
+		{Name: "control", Status: StatusStable, Description: "JSON-RPC 2.0 over NDJSON on a Unix socket or Windows named pipe."},
+		{Name: "control.http", Status: StatusExperimental, Description: "Optional loopback HTTP API with bearer-token and Host checks."},
+		{Name: "events", Status: StatusStable, Description: "Typed event stream over the control socket and NDJSON stdout."},
+	}
+)
+
+// register is called from tag-gated files' init functions.
+func register(tag string, f ...Feature) {
+	tags = append(tags, tag)
+	features = append(features, f...)
+}
+
+// Has reports whether a build tag was compiled in.
+func Has(tag string) bool { return slices.Contains(tags, tag) }
+
+// Get returns the capability report of this binary.
+func Get() Report {
+	t := slices.Clone(tags)
+	slices.Sort(t)
+	if t == nil {
+		t = []string{}
+	}
+	return Report{
+		Info: version.Get(),
+		Tier: tier(t),
+		Tags: t,
+		Protocols: Protocols{
+			ALPN:          version.ALPN,
+			ControlAPI:    version.ControlAPI,
+			ControlFormat: "jsonrpc-2.0+ndjson",
+			ConfigVersion: ConfigVersion,
+			EventsSchema:  version.EventsSchema,
+		},
+		Features: slices.Clone(features),
+	}
+}
+
+func tier(sorted []string) string {
+	switch {
+	case len(sorted) == 0:
+		return "core"
+	case slices.Equal(sorted, []string{"mesh", "proxy"}):
+		return "standard"
+	case slices.Equal(sorted, []string{"mesh", "proxy", "webrtc"}):
+		return "full"
+	default:
+		return "custom"
+	}
+}
