@@ -412,7 +412,10 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   whenever its peer list changes. On a complete list the receiver removes peers it got from that introducer
   that are no longer listed, but only while they are still *unpinned* (`removableIntroduced`: `introducedBy`
   set, role restricted, no overrides, not `introducer`, not `autoAccept`); if another introducer's last
-  complete list still has the peer, `introducedBy` moves to it instead. Event `peer.unintroduced`. **Pinning:**
+  complete list still has the peer, `introducedBy` moves to it instead. Event `peer.unintroduced`. Lists carry
+  `seq` (per introducer process, assigned under the host lock in snapshot order); sends and handling are
+  concurrent, so the receiver applies lists one at a time (`introMu`) and ignores one older than the last it
+  applied from that introducer (unless that list's connection is gone: a restarted introducer counts anew). **Pinning:**
   `v1.peer.role`, `v1.peer.set` and re-pairing clear `introducedBy`, so a peer the user touched is never removed.
 - **Relay server** (`relayServer.enabled`, `canRelay` on **both** ends, `maxCircuitsPerPeer` default 8 counted
   per peer as either end, optional `maxBytesPerSec` = an **aggregate cap per requesting peer and direction**,
@@ -463,7 +466,11 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   JSON `{type, id, data}` (max 1 MiB). Packet-stream frames are uint16-length-prefixed.
 - **Transport rank** (Phase 3): QUIC 2 > TCP 1 > relay 0. **Duplicate connections** resolve without
   negotiation: the higher rank wins; on equal rank keep the connection *dialed by the smaller DeviceID*. Both
-  ends see the same transport, so they agree. A losing or replaced connection is **retired after 2s**
+  ends see the same transport, so they agree. When both were dialed by the **same** device (a regular dial
+  racing `WaitConn`'s urgent dial), the smaller `Conn.TieBreakKey()` wins (TLS exporter
+  `EXPORTER-lapis-p2p tie-break v1`, identical on both ends): handshakes can complete in a different order on
+  each end, and "keep the first" let the ends keep different connections, so one end's service streams went
+  to a connection the other end never served (`TestSameDialerDuplicatesAgree`). A losing or replaced connection is **retired after 2s**
   (`ReplaceGrace`), not closed at once, so the other side can attach the winner first.
 - Peer states: `disconnected`, `dialing`, `connected-lan` (remote IP loopback/private/link-local),
   `connected-wan`, `relayed`. Candidates are sorted by rank, then LAN before WAN, then lexically (`rank.go`);

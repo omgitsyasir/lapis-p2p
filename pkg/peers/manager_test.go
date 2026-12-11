@@ -7,6 +7,7 @@
 package peers
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -161,6 +162,43 @@ func TestSimultaneousDialKeepsOneConnection(t *testing.T) {
 	}
 	if c := smaller.m.Conn(otherOf(smaller, a, b).id.DeviceID()); !c.Outbound() {
 		t.Fatal("kept connection was not dialed by the smaller DeviceID")
+	}
+}
+
+// TestSameDialerDuplicatesAgree: two connections dialed by the same device
+// (a regular dial racing an on-demand one) can complete in a different order
+// on each end. Both ends must still keep the same one; otherwise streams one
+// end opens on "its" connection are never served by the other (the CI failure
+// of pkg/lapis DialService on Windows).
+func TestSameDialerDuplicatesAgree(t *testing.T) {
+	a, b := newTNode(t, "alice"), newTNode(t, "bob")
+	a.trust(b) // no addresses: neither manager dials on its own
+	b.trust(a)
+	dial := func() *transport.Conn {
+		t.Helper()
+		c, err := a.tr.Dial(t.Context(), b.addr("quic"), b.id.DeviceID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c1 := dial()
+	waitFor(t, "b attached the first connection", func() bool { return b.m.Conn(a.id.DeviceID()) != nil })
+	c2 := dial()
+	waitFor(t, "b saw the second connection", func() bool {
+		b.m.mu.Lock()
+		defer b.m.mu.Unlock()
+		return len(b.m.retiring) > 0
+	})
+	// b attached c1 then c2; a attaches them the other way round.
+	a.m.Attach(c2)
+	a.m.Attach(c1)
+	ka, kb := a.m.Conn(b.id.DeviceID()).TieBreakKey(), b.m.Conn(a.id.DeviceID()).TieBreakKey()
+	if ka == nil || !bytes.Equal(ka, kb) {
+		t.Fatalf("ends kept different connections: %x vs %x", ka, kb)
+	}
+	if bytes.Equal(c1.TieBreakKey(), c2.TieBreakKey()) {
+		t.Fatal("two connections share a tie-break key")
 	}
 }
 

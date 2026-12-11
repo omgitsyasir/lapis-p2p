@@ -12,6 +12,7 @@
 package peers
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -501,12 +502,21 @@ func (m *Manager) dialedBySmaller(c *transport.Conn) bool {
 
 // better reports whether c should replace old. Both ends see the same
 // transport for a connection, so ranking by transport first and then by the
-// tie-break gives the same answer on both sides.
+// tie-break gives the same answer on both sides. When both were dialed by the
+// same device (a regular dial racing an on-demand one, or both racing a hole
+// punch), the smaller TLS tie-break key wins: the order in which the two
+// handshakes complete may differ between the ends, and keeping the first one
+// would let each end keep a different connection, leaving the other end's
+// streams unserved.
 func (m *Manager) better(c, old *transport.Conn) bool {
 	if rc, ro := connRank(c), connRank(old); rc != ro {
 		return rc > ro
 	}
-	return m.dialedBySmaller(c) && !m.dialedBySmaller(old)
+	if sc, so := m.dialedBySmaller(c), m.dialedBySmaller(old); sc != so {
+		return sc
+	}
+	kc, ko := c.TieBreakKey(), old.TieBreakKey()
+	return kc != nil && ko != nil && bytes.Compare(kc, ko) < 0
 }
 
 // Attach adopts an authenticated connection (inbound from the transport, or

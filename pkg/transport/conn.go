@@ -93,6 +93,9 @@ type Conn struct {
 	flowSeq atomic.Uint64
 	flowMu  sync.Mutex
 	flows   map[flowKey]*Flow
+
+	tieOnce sync.Once
+	tieKey  []byte
 }
 
 // ErrClosed is the cause recorded when Close is called locally without a reason.
@@ -211,6 +214,22 @@ func (c *Conn) SupportsDatagrams() bool { return c.sess.supportsDatagrams() }
 func (c *Conn) ExportKeyingMaterial(label string, context []byte, n int) ([]byte, error) {
 	cs := c.sess.tlsState()
 	return cs.ExportKeyingMaterial(label, context, n)
+}
+
+// tieBreakLabel is the TLS exporter label of TieBreakKey.
+const tieBreakLabel = "EXPORTER-lapis-p2p tie-break v1"
+
+// TieBreakKey is a value both ends of this connection compute identically
+// (a TLS exporter) and that differs between connections. Duplicate
+// connections dialed by the same device are told apart with it: their
+// handshakes may finish in a different order on each end, so "keep the first
+// one" would let the two ends keep different connections. It is nil if the
+// TLS state cannot export (never for a working connection).
+func (c *Conn) TieBreakKey() []byte {
+	c.tieOnce.Do(func() {
+		c.tieKey, _ = c.ExportKeyingMaterial(tieBreakLabel, nil, 16)
+	})
+	return c.tieKey
 }
 
 // Control returns the control stream. Exactly one goroutine may call Receive on it.

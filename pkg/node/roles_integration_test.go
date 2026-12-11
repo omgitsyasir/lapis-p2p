@@ -267,6 +267,24 @@ func TestIntroducer(t *testing.T) {
 		_, e := bob.n.Config().Peer(erin.DeviceID())
 		return d && e
 	})
+	// Lists are sent and handled concurrently, so an older list (here: the
+	// first one, without dave and erin) may be processed last. It must be
+	// ignored, not remove the peers a newer list added.
+	bob.n.mu.Lock()
+	bh := bob.n.net.host
+	bob.n.mu.Unlock()
+	bh.mu.Lock()
+	seen := bh.introSeen[alice.id()]
+	bh.mu.Unlock()
+	if seen.seq < 2 {
+		t.Fatalf("last list from alice has seq %d, want ≥ 2", seen.seq)
+	}
+	bh.applyIntroductions(seen.conn, introduceMsg{Peers: []introducedPeer{{DeviceID: carol.id()}}, Complete: true, Seq: 1})
+	for _, id := range []identity.DeviceID{dave.DeviceID(), erin.DeviceID()} {
+		if _, ok := bob.n.Config().Peer(id); !ok {
+			t.Fatalf("stale introduction list removed %s", id)
+		}
+	}
 	if err := bob.c.Call(t.Context(), "v1.peer.set", PeerSetParams{Peer: erin.DeviceID().String(), Name: new("erin")}, nil); err != nil {
 		t.Fatal(err)
 	}
