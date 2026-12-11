@@ -55,6 +55,11 @@ type Node struct {
 	started  time.Time
 	httpAddr string
 	net      *network
+	pairMu   sync.Mutex // serialises config edits from pairing
+
+	// testLoopback lets tests on one host use loopback addresses for hole
+	// punching and global discovery. Never set outside tests.
+	testLoopback bool
 
 	shutdown     chan string
 	shutdownOnce sync.Once

@@ -12,6 +12,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/omgitsyasir/lapis-p2p/pkg/control"
 )
 
 // TestExitCodes pins the CLI's exit-code and JSON-output contract.
@@ -62,5 +64,15 @@ func TestExitCodes(t *testing.T) {
 		if (tc.jsonKind != "") != isErr || (isErr && e["kind"] != tc.jsonKind) {
 			t.Errorf("%s: got %v, want error kind %q", name, v, tc.jsonKind)
 		}
+	}
+}
+
+func TestClassifyAuthFailed(t *testing.T) {
+	code, kind := classify(control.Errorf(control.CodeAuthFailed, "pairing: wrong code"))
+	if code != ExitAuth || kind != "auth_failed" {
+		t.Fatalf("got %d %q", code, kind)
+	}
+	if code, _ := classify(control.Errorf(control.CodeInvalidParams, "x")); code != ExitInvalidConfig {
+		t.Fatalf("invalid params → %d", code)
 	}
 }

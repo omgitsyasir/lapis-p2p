@@ -17,24 +17,39 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/pkg/config"
+	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/mesh"
 	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
+	"github.com/omgitsyasir/lapis-p2p/pkg/relay/relaytest"
 )
 
 // TestMeshOverPeerConnection connects two daemons, gives each a gVisor
 // netstack, pumps raw IP packets over their authenticated peer connection and
 // runs a TCP echo across the mesh. Over QUIC, small packets use datagrams and
 // full-MTU segments exceed the datagram limit and take the framed stream;
-// over TCP everything takes the stream path.
+// over TCP and through a (mock strelaysrv) relay everything takes the
+// stream path.
 func TestMeshOverPeerConnection(t *testing.T) {
-	for _, scheme := range []string{"quic", "tcp"} {
+	for _, scheme := range []string{"quic", "tcp", "relay"} {
 		t.Run(scheme, func(t *testing.T) {
 			alice := startDaemon(t, "alice", false, 0)
-			bob := startDaemon(t, "bob", false, 0)
-			bob.addPeer(t, alice)
-			alice.addPeer(t, bob, bob.addr(scheme))
+			want := peers.StateConnectedLAN
+			var bob *daemon
+			if scheme == "relay" {
+				rs := relaytest.New(t)
+				bob = startDaemonWith(t, "bob", daemonOpts{mod: func(c *config.Config) { c.Relays = []string{rs.URL()} }})
+				bob.waitEvent(t, events.RelayJoined, nil)
+				bob.addPeer(t, alice)
+				alice.addPeer(t, bob, rs.URL())
+				want = peers.StateRelayed
+			} else {
+				bob = startDaemon(t, "bob", false, 0)
+				bob.addPeer(t, alice)
+				alice.addPeer(t, bob, bob.addr(scheme))
+			}
 			eventually(t, "connected", 15*time.Second, func() bool {
-				return alice.peer(t, bob).State == peers.StateConnectedLAN && bob.peer(t, alice).State == peers.StateConnectedLAN
+				return alice.peer(t, bob).State == want && bob.peer(t, alice).State == want
 			})
 
 			stackFor := func(d *daemon) (*mesh.Stack, netip.Addr) {

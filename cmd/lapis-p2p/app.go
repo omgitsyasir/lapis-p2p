@@ -127,6 +127,8 @@ func classify(err error) (int, string) {
 		return ExitNotCompiled, "not_compiled"
 	case errors.As(err, &re) && re.Code == control.CodeNotCompiled:
 		return ExitNotCompiled, "not_compiled"
+	case errors.As(err, &re) && re.Code == control.CodeAuthFailed:
+		return ExitAuth, "auth_failed"
 	case errors.As(err, &fe), errors.As(err, &re) && re.Code == control.CodeInvalidParams:
 		return ExitInvalidConfig, "invalid"
 	default:

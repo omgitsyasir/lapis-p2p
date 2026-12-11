@@ -6,8 +6,9 @@
 
 // Package peers tracks trusted peers and keeps one authenticated connection
 // to each: it authorizes handshakes, dials with exponential backoff, resolves
-// simultaneous connections deterministically, measures RTT over the control
-// stream and publishes peer events.
+// simultaneous connections deterministically, upgrades connections to better
+// transports (relay → TCP → QUIC, including coordinated UDP hole punching),
+// measures RTT over the control stream and publishes peer events.
 package peers
 
 import (
@@ -32,7 +33,7 @@ import (
 // State is a peer's connection state.
 type State string
 
-// Connection states. StateRelayed is used from Phase 3.
+// Connection states.
 const (
 	StateDisconnected State = "disconnected"
 	StateDialing      State = "dialing"
@@ -41,13 +42,20 @@ const (
 	StateRelayed      State = "relayed"
 )
 
+func (s State) String() string { return string(s) }
+
+// Connected reports whether s is one of the connected states.
+func (s State) Connected() bool {
+	return s == StateConnectedLAN || s == StateConnectedWAN || s == StateRelayed
+}
+
 // ErrNotTrusted is returned by Authorize for devices that are not configured.
 var ErrNotTrusted = errors.New("device is not a trusted peer")
 
 // ErrNotConnected is returned when an operation needs a live connection.
 var ErrNotConnected = errors.New("peer is not connected")
 
-// Dialer opens pinned connections (implemented by *transport.Transport).
+// Dialer opens pinned connections to quic://, tcp:// and relay:// addresses.
 type Dialer interface {
 	Dial(ctx context.Context, addr string, expect identity.DeviceID) (*transport.Conn, error)
 }
@@ -56,15 +64,30 @@ type Dialer interface {
 type Options struct {
 	Self   identity.DeviceID
 	Dialer Dialer
-	// Lookup returns discovered addresses for a peer configured as "dynamic". Optional.
+	// Lookup returns discovered addresses for a peer configured as "dynamic".
+	// It must not block; slow sources (global discovery) answer from cache
+	// and call Wake when fresh results arrive. Optional.
 	Lookup func(identity.DeviceID) []string
-	Peers  []config.PeerConfig
-	Bus    *events.Bus
-	Logger *slog.Logger
+	// PunchAddrs returns this device's externally reachable QUIC addresses
+	// (STUN-mapped or port-mapped) to offer in hole-punch requests. Optional.
+	PunchAddrs func() []string
+	// PunchLoopback accepts loopback addresses in hole-punch offers. Only
+	// useful for tests and single-host setups; off by default.
+	PunchLoopback bool
+	Peers         []config.PeerConfig
+	Bus           *events.Bus
+	Logger        *slog.Logger
 
 	BackoffMin   time.Duration // default 1s
 	BackoffMax   time.Duration // default 2m
+	UpgradeMin   time.Duration // first upgrade attempt after connecting; default 2s
+	UpgradeMax   time.Duration // default 5m
 	PingInterval time.Duration // default 15s
+	// ReplaceGrace keeps a replaced or losing duplicate connection open this
+	// long so the other side can switch over first; closing it at once can
+	// reach the peer before its own replacement is attached, which it would
+	// see as a disconnect. Default 2s.
+	ReplaceGrace time.Duration
 	DialTimeout  time.Duration // per address, default 10s
 }
 
@@ -75,11 +98,11 @@ type Status struct {
 	Addresses           []string   `json:"addresses"`
 	AutoAccept          bool       `json:"autoAccept"`
 	State               State      `json:"state" enum:"disconnected,dialing,connected-lan,connected-wan,relayed"`
-	Transport           string     `json:"transport,omitempty" enum:"quic,tcp"`
+	Transport           string     `json:"transport,omitempty" enum:"quic,tcp,relay"`
 	Datagrams           bool       `json:"datagrams,omitempty" desc:"Mesh packets travel as QUIC datagrams (else on a framed stream)."`
 	PacketsDropped      uint64     `json:"packetsDropped,omitempty" desc:"Inbound mesh packets dropped on a full receive queue."`
 	LocalAddress        string     `json:"localAddress,omitempty"`
-	RemoteAddress       string     `json:"remoteAddress,omitempty"`
+	RemoteAddress       string     `json:"remoteAddress,omitempty" desc:"For relayed connections, the relay's address."`
 	Outbound            bool       `json:"outbound,omitempty"`
 	RTTMillis           *float64   `json:"rttMillis,omitempty" desc:"Last control-stream round trip; absent until measured. 0 means below the clock resolution (about 15.6ms on Windows by default, finer elsewhere)."`
 	ConnectedAt         *time.Time `json:"connectedAt,omitempty"`
@@ -94,29 +117,40 @@ type peer struct {
 	cfg         config.PeerConfig
 	conn        *transport.Conn
 	state       State
-	dialing     bool
+	dialing     bool // a dial or an upgrade attempt is running
 	backoff     time.Duration
 	nextDial    time.Time
+	upBackoff   time.Duration
+	nextUpgrade time.Time
+	punching    bool
 	lastErr     string
 	rtt         time.Duration
 	rttOK       bool // rtt holds a measurement; 0 is a valid one on coarse clocks
 	connectedAt time.Time
 }
 
+// ControlHandler handles a control message type on a peer connection.
+type ControlHandler func(c *transport.Conn, msg transport.Message)
+
 // Manager owns the connections to trusted peers.
 type Manager struct {
 	opts Options
 	wake chan struct{}
 
-	mu    sync.Mutex
-	peers map[identity.DeviceID]*peer
+	mu       sync.Mutex
+	ctx      context.Context // set by Run; background work stops with it
+	peers    map[identity.DeviceID]*peer
+	handlers map[string]ControlHandler
+	retiring map[*transport.Conn]*time.Timer
+	wg       sync.WaitGroup
 
-	pingID  atomic.Uint64
-	pingMu  sync.Mutex
-	pending map[uint64]chan struct{}
+	pingID    atomic.Uint64
+	pingMu    sync.Mutex // guards pending and punchAcks
+	pending   map[uint64]chan struct{}
+	punchAcks map[uint64]chan []string
 }
 
-// New returns a manager. Set Options.Dialer before Run.
+// New returns a manager. Set Options.Dialer (or call SetDialer) before Run.
 func New(opts Options) *Manager {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
@@ -127,16 +161,28 @@ func New(opts Options) *Manager {
 	if opts.Lookup == nil {
 		opts.Lookup = func(identity.DeviceID) []string { return nil }
 	}
+	if opts.PunchAddrs == nil {
+		opts.PunchAddrs = func() []string { return nil }
+	}
 	opts.BackoffMin = cmp.Or(opts.BackoffMin, time.Second)
 	opts.BackoffMax = cmp.Or(opts.BackoffMax, 2*time.Minute)
+	opts.UpgradeMin = cmp.Or(opts.UpgradeMin, 2*time.Second)
+	opts.UpgradeMax = cmp.Or(opts.UpgradeMax, 5*time.Minute)
 	opts.PingInterval = cmp.Or(opts.PingInterval, 15*time.Second)
+	opts.ReplaceGrace = cmp.Or(opts.ReplaceGrace, 2*time.Second)
 	opts.DialTimeout = cmp.Or(opts.DialTimeout, 10*time.Second)
 	m := &Manager{
-		opts:    opts,
-		wake:    make(chan struct{}, 1),
-		peers:   map[identity.DeviceID]*peer{},
-		pending: map[uint64]chan struct{}{},
+		opts:      opts,
+		wake:      make(chan struct{}, 1),
+		ctx:       context.Background(),
+		peers:     map[identity.DeviceID]*peer{},
+		handlers:  map[string]ControlHandler{},
+		retiring:  map[*transport.Conn]*time.Timer{},
+		pending:   map[uint64]chan struct{}{},
+		punchAcks: map[uint64]chan []string{},
 	}
+	m.handlers[msgPunch] = m.handlePunch
+	m.handlers[msgPunchAck] = m.handlePunchAck
 	m.SetPeers(opts.Peers)
 	return m
 }
@@ -146,6 +192,15 @@ func New(opts Options) *Manager {
 func (m *Manager) SetDialer(d Dialer) {
 	m.mu.Lock()
 	m.opts.Dialer = d
+	m.mu.Unlock()
+}
+
+// HandleControl registers a handler for a control message type received from
+// any connected peer. Types "ping", "pong", "punch" and "punch-ack" are
+// reserved. Handlers run on the connection's read loop and must not block.
+func (m *Manager) HandleControl(typ string, h ControlHandler) {
+	m.mu.Lock()
+	m.handlers[typ] = h
 	m.mu.Unlock()
 }
 
@@ -159,7 +214,7 @@ func (m *Manager) SetPeers(list []config.PeerConfig) {
 			p.cfg = c
 			continue
 		}
-		m.peers[c.DeviceID] = &peer{cfg: c, state: StateDisconnected, backoff: m.opts.BackoffMin}
+		m.peers[c.DeviceID] = &peer{cfg: c, state: StateDisconnected, backoff: m.opts.BackoffMin, upBackoff: m.opts.UpgradeMin}
 	}
 	var drop []*transport.Conn
 	for id, p := range m.peers {
@@ -174,7 +229,7 @@ func (m *Manager) SetPeers(list []config.PeerConfig) {
 	for _, c := range drop {
 		c.Close("peer removed")
 	}
-	m.Wake(identity.DeviceID{})
+	m.signal()
 }
 
 // IsTrusted reports whether id is a configured peer.
@@ -186,7 +241,7 @@ func (m *Manager) IsTrusted(id identity.DeviceID) bool {
 }
 
 // Authorize implements transport.Authorizer: only configured peers may
-// connect in either direction. (Pairing, Phase 4, adds a temporary exception.)
+// connect in either direction. Pairing adds its exception in the node.
 func (m *Manager) Authorize(id identity.DeviceID, _ bool) error {
 	if id == m.opts.Self {
 		return errors.New("connection to self")
@@ -203,23 +258,35 @@ func (m *Manager) OnReject(id identity.DeviceID, inbound bool, reason string) {
 	m.opts.Bus.Publish(events.PeerRejected, events.PeerRejectedData{DeviceID: id.String(), Inbound: inbound, Reason: reason})
 }
 
-// Wake schedules an immediate dial attempt for id (for example after LAN
-// discovery saw it), resetting its backoff. The zero ID just wakes the loop.
+// Wake schedules an immediate dial (or, if connected, upgrade) attempt for
+// id, for example after discovery found new addresses, resetting its backoff.
+// The zero ID just wakes the loop.
 func (m *Manager) Wake(id identity.DeviceID) {
 	if !id.IsEmpty() {
 		m.mu.Lock()
 		if p, ok := m.peers[id]; ok {
-			p.backoff = m.opts.BackoffMin
-			p.nextDial = time.Time{}
+			p.backoff, p.nextDial = m.opts.BackoffMin, time.Time{}
+			p.upBackoff, p.nextUpgrade = m.opts.UpgradeMin, time.Time{}
 		}
 		m.mu.Unlock()
 	}
 	m.signal()
 }
 
-// Run dials disconnected peers until ctx is done, then closes all connections.
+// signal wakes the dial loop without changing any schedule.
+func (m *Manager) signal() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run dials disconnected peers and upgrades connected ones until ctx is
+// done, then closes all connections.
 func (m *Manager) Run(ctx context.Context) error {
-	var wg sync.WaitGroup
+	m.mu.Lock()
+	m.ctx = ctx
+	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
 		var conns []*transport.Conn
@@ -228,19 +295,28 @@ func (m *Manager) Run(ctx context.Context) error {
 				conns = append(conns, p.conn)
 			}
 		}
+		for c, t := range m.retiring {
+			t.Stop()
+			conns = append(conns, c)
+		}
+		clear(m.retiring)
 		m.mu.Unlock()
 		for _, c := range conns {
 			c.Close("shutting down")
 		}
-		wg.Wait()
+		m.wg.Wait()
 	}()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
-		for _, id := range m.due() {
-			wg.Go(func() { m.dial(ctx, id) })
+		dials, upgrades := m.due()
+		for _, id := range dials {
+			m.wg.Go(func() { m.dial(ctx, id) })
 		}
-		timer.Reset(m.untilNextDial())
+		for _, id := range upgrades {
+			m.wg.Go(func() { m.upgrade(ctx, id) })
+		}
+		timer.Reset(m.untilNext())
 		select {
 		case <-ctx.Done():
 			return nil
@@ -250,73 +326,68 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 }
 
-// untilNextDial returns how long the dial loop may sleep: until the earliest
-// scheduled retry, but at most 5s so newly discovered addresses are noticed
+// untilNext returns how long the loop may sleep: until the earliest scheduled
+// dial or upgrade, but at most 5s so newly discovered addresses are noticed
 // even without a Wake.
-func (m *Manager) untilNextDial() time.Duration {
+func (m *Manager) untilNext() time.Duration {
 	const maxSleep = 5 * time.Second
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	d := maxSleep
 	now := time.Now()
 	for _, p := range m.peers {
-		if p.conn == nil && !p.dialing && !p.nextDial.IsZero() {
-			d = min(d, max(p.nextDial.Sub(now), 5*time.Millisecond))
+		if p.dialing {
+			continue
+		}
+		next := p.nextDial
+		if p.conn != nil {
+			next = p.nextUpgrade
+		}
+		if !next.IsZero() {
+			d = min(d, max(next.Sub(now), 5*time.Millisecond))
 		}
 	}
 	return d
 }
 
-// due marks and returns peers that should be dialed now.
-func (m *Manager) due() []identity.DeviceID {
+// due marks and returns peers to dial and connected peers to try upgrading.
+func (m *Manager) due() (dials, upgrades []identity.DeviceID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.opts.Dialer == nil {
-		return nil
+		return nil, nil
 	}
 	now := time.Now()
-	var out []identity.DeviceID
 	for id, p := range m.peers {
-		if p.conn != nil || p.dialing || now.Before(p.nextDial) || len(m.candidates(p)) == 0 {
+		if p.dialing {
+			continue
+		}
+		if p.conn == nil {
+			if now.Before(p.nextDial) || len(m.candidates(p)) == 0 {
+				continue
+			}
+			p.dialing = true
+			p.state = StateDialing
+			dials = append(dials, id)
+			continue
+		}
+		if now.Before(p.nextUpgrade) || !m.canUpgrade(p) {
 			continue
 		}
 		p.dialing = true
-		p.state = StateDialing
-		out = append(out, id)
+		upgrades = append(upgrades, id)
 	}
-	return out
+	return dials, upgrades
 }
 
-// candidates returns the addresses to try, QUIC before TCP. Caller holds m.mu.
+// candidates returns the addresses to dial, best first (see sortCandidates).
+// Caller holds m.mu.
 func (m *Manager) candidates(p *peer) []string {
-	var out []string
-	for _, a := range p.cfg.Addresses {
-		if a != "dynamic" && !slices.Contains(out, a) {
-			out = append(out, a)
-		}
-	}
+	addrs := slices.Clone(p.cfg.Addresses)
 	if p.cfg.HasDynamic() {
-		for _, a := range m.opts.Lookup(p.cfg.DeviceID) {
-			if !slices.Contains(out, a) {
-				out = append(out, a)
-			}
-		}
+		addrs = append(addrs, m.opts.Lookup(p.cfg.DeviceID)...)
 	}
-	slices.SortStableFunc(out, func(a, b string) int {
-		return cmp.Compare(schemeRank(a), schemeRank(b))
-	})
-	return out
-}
-
-func schemeRank(addr string) int {
-	switch {
-	case strings.HasPrefix(addr, "quic://"):
-		return 0
-	case strings.HasPrefix(addr, "tcp://"):
-		return 1
-	default:
-		return 2 // relay:// (Phase 3) and unknown: unsupported for now
-	}
+	return sortCandidates(addrs)
 }
 
 func (m *Manager) dial(ctx context.Context, id identity.DeviceID) {
@@ -330,70 +401,78 @@ func (m *Manager) dial(ctx context.Context, id identity.DeviceID) {
 	dialer := m.opts.Dialer
 	m.mu.Unlock()
 
-	var errs []string
-	for _, addr := range addrs {
-		if schemeRank(addr) > 1 {
-			continue
+	c, errs := m.tryDial(ctx, dialer, id, addrs)
+	if c != nil {
+		m.mu.Lock()
+		if p, ok := m.peers[id]; ok {
+			p.dialing = false
 		}
-		dctx, cancel := context.WithTimeout(ctx, m.opts.DialTimeout)
-		c, err := dialer.Dial(dctx, addr, id)
-		cancel()
-		if err == nil {
-			m.mu.Lock()
-			if p, ok := m.peers[id]; ok {
-				p.dialing = false
-			}
-			m.mu.Unlock()
-			m.Attach(c)
-			return
-		}
-		errs = append(errs, err.Error())
-		if ctx.Err() != nil {
-			break
-		}
+		m.mu.Unlock()
+		m.Attach(c)
+		return
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if p, ok := m.peers[id]; ok {
 		p.dialing = false
 		if p.conn == nil {
 			p.state = StateDisconnected
 		}
 		p.lastErr = strings.Join(errs, "; ")
-		// Exponential backoff with ±20% jitter.
-		jitter := time.Duration(float64(p.backoff) * (0.8 + 0.4*rand.Float64()))
-		p.nextDial = time.Now().Add(jitter)
+		p.nextDial = time.Now().Add(jitter(p.backoff))
 		p.backoff = min(p.backoff*2, m.opts.BackoffMax)
 	}
+	m.mu.Unlock()
 	m.signal() // the loop may be sleeping without knowing this retry time
 }
 
-// signal wakes the dial loop without changing any schedule.
-func (m *Manager) signal() {
-	select {
-	case m.wake <- struct{}{}:
-	default:
+// tryDial dials addrs in order and returns the first connection.
+func (m *Manager) tryDial(ctx context.Context, dialer Dialer, id identity.DeviceID, addrs []string) (*transport.Conn, []string) {
+	var errs []string
+	for _, addr := range addrs {
+		dctx, cancel := context.WithTimeout(ctx, m.opts.DialTimeout)
+		c, err := dialer.Dial(dctx, addr, id)
+		cancel()
+		if err == nil {
+			return c, errs
+		}
+		errs = append(errs, err.Error())
+		if ctx.Err() != nil {
+			break
+		}
 	}
+	return nil, errs
 }
 
-// preferred reports whether c should win over another live connection to the
-// same peer. Both sides must agree without talking, so the connection dialed
-// by the device with the smaller DeviceID wins.
-func (m *Manager) preferred(c *transport.Conn) bool {
-	dialer := m.opts.Self
+// jitter spreads d by ±20%.
+func jitter(d time.Duration) time.Duration {
+	return time.Duration(float64(d) * (0.8 + 0.4*rand.Float64()))
+}
+
+// dialedBySmaller is the duplicate tie-break within one transport rank: both
+// sides must agree without talking, so the connection dialed by the device
+// with the smaller DeviceID wins.
+func (m *Manager) dialedBySmaller(c *transport.Conn) bool {
+	dialer, other := m.opts.Self, c.RemoteID()
 	if !c.Outbound() {
-		dialer = c.RemoteID()
-	}
-	other := c.RemoteID()
-	if !c.Outbound() {
-		other = m.opts.Self
+		dialer, other = other, dialer
 	}
 	return dialer.Compare(other) < 0
 }
 
+// better reports whether c should replace old. Both ends see the same
+// transport for a connection, so ranking by transport first and then by the
+// tie-break gives the same answer on both sides.
+func (m *Manager) better(c, old *transport.Conn) bool {
+	if rc, ro := connRank(c), connRank(old); rc != ro {
+		return rc > ro
+	}
+	return m.dialedBySmaller(c) && !m.dialedBySmaller(old)
+}
+
 // Attach adopts an authenticated connection (inbound from the transport, or
-// outbound from dial). Duplicate connections are resolved deterministically.
+// outbound from a dial). Duplicates are resolved deterministically: a better
+// transport wins, then the tie-break.
 func (m *Manager) Attach(c *transport.Conn) {
 	id := c.RemoteID()
 	m.mu.Lock()
@@ -403,33 +482,55 @@ func (m *Manager) Attach(c *transport.Conn) {
 		c.Close("not a trusted peer")
 		return
 	}
+	upgraded := false
 	if old := p.conn; old != nil && old.Err() == nil {
-		if !m.preferred(c) || m.preferred(old) {
+		if !m.better(c, old) {
+			m.retire(c, "duplicate connection")
 			m.mu.Unlock()
-			c.Close("duplicate connection")
 			return
 		}
-		old.Close("replaced by preferred connection")
+		upgraded = connRank(c) > connRank(old)
+		m.retire(old, "replaced by a preferred connection")
 	}
 	p.conn = c
 	p.state = classify(c)
 	p.connectedAt = time.Now()
 	p.lastErr = ""
 	p.backoff = m.opts.BackoffMin
+	p.upBackoff = m.opts.UpgradeMin
+	p.nextUpgrade = time.Now().Add(jitter(p.upBackoff))
 	p.rtt, p.rttOK = 0, false
+	state := p.state
 	m.mu.Unlock()
 
-	m.opts.Logger.Info("peer connected", "device", id, "transport", c.Transport(), "remote", c.RemoteAddr(), "outbound", c.Outbound())
+	m.opts.Logger.Info("peer connected", "device", id, "transport", c.Transport(), "remote", c.RemoteAddr(), "outbound", c.Outbound(), "upgrade", upgraded)
 	m.opts.Bus.Publish(events.PeerConnected, events.PeerConnectedData{
-		DeviceID: id.String(), Name: c.Hello().DeviceName, State: string(p.state),
+		DeviceID: id.String(), Name: c.Hello().DeviceName, State: string(state),
 		Transport: c.Transport(), RemoteAddress: c.RemoteAddr().String(), Outbound: c.Outbound(),
+		Upgrade: upgraded,
 	})
-	go m.serve(c)
+	m.wg.Go(func() { m.serve(c) })
+	m.signal()
+}
+
+// retire closes c after the grace period. Its read loop keeps answering
+// pings meanwhile; detach ignores it because it is no longer p.conn.
+// Caller holds m.mu.
+func (m *Manager) retire(c *transport.Conn, reason string) {
+	m.retiring[c] = time.AfterFunc(m.opts.ReplaceGrace, func() {
+		c.Close(reason)
+		m.mu.Lock()
+		delete(m.retiring, c)
+		m.mu.Unlock()
+	})
 }
 
 func classify(c *transport.Conn) State {
+	if c.Transport() == transport.SchemeRelay {
+		return StateRelayed
+	}
 	ap, err := netip.ParseAddrPort(c.RemoteAddr().String())
-	if err == nil && transport.IsLocalNetwork(ap.Addr()) {
+	if err == nil && transport.IsLocalNetwork(ap.Addr().Unmap()) {
 		return StateConnectedLAN
 	}
 	return StateConnectedWAN
@@ -437,7 +538,10 @@ func classify(c *transport.Conn) State {
 
 // serve runs the control loop for one connection until it ends.
 func (m *Manager) serve(c *transport.Conn) {
-	ctx, cancel := context.WithCancel(context.Background())
+	m.mu.Lock()
+	parent := m.ctx
+	m.mu.Unlock()
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	go func() {
 		select {
@@ -464,7 +568,14 @@ func (m *Manager) serve(c *transport.Conn) {
 			}
 			m.pingMu.Unlock()
 		default:
-			m.opts.Logger.Debug("ignoring unknown control message", "device", c.RemoteID(), "type", msg.Type)
+			m.mu.Lock()
+			h := m.handlers[msg.Type]
+			m.mu.Unlock()
+			if h != nil {
+				h(c, msg)
+			} else {
+				m.opts.Logger.Debug("ignoring unknown control message", "device", c.RemoteID(), "type", msg.Type)
+			}
 		}
 	}
 	c.Close("control stream ended")
@@ -550,7 +661,7 @@ func (m *Manager) detach(c *transport.Conn) {
 	}
 	m.opts.Logger.Info("peer disconnected", "device", id, "reason", reason)
 	m.opts.Bus.Publish(events.PeerDisconnected, events.PeerDisconnectedData{DeviceID: id.String(), Reason: reason})
-	m.Wake(identity.DeviceID{})
+	m.signal()
 }
 
 // Conn returns the live connection to id, or nil.
@@ -634,5 +745,3 @@ func SortStatuses(s []Status) {
 		return cmp.Or(cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)), cmp.Compare(a.DeviceID, b.DeviceID))
 	})
 }
-
-func (s State) String() string { return string(s) }

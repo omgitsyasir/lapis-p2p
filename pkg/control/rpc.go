@@ -41,6 +41,7 @@ const (
 	CodeNotCompiled = -32001 // feature missing from this build tier
 	CodeConflict    = -32002 // state conflict (e.g. already subscribed)
 	CodeUnavailable = -32003 // not available on this transport
+	CodeAuthFailed  = -32004 // authentication or pairing failed
 )
 
 // Request is a JSON-RPC request or notification (no ID).

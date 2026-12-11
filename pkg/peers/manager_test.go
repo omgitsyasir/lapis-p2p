@@ -26,9 +26,11 @@ type tnode struct {
 	tr  *transport.Transport
 	bus *events.Bus
 	sub *events.Subscription
+
+	dialer Dialer // defaults to tr
 }
 
-func newTNode(t *testing.T, name string) *tnode {
+func newTNode(t *testing.T, name string, mods ...func(*tnode, *Options)) *tnode {
 	t.Helper()
 	id, err := identity.Generate()
 	if err != nil {
@@ -36,11 +38,15 @@ func newTNode(t *testing.T, name string) *tnode {
 	}
 	n := &tnode{id: id, bus: events.NewBus()}
 	n.sub = n.bus.Subscribe(256)
-	n.m = New(Options{
+	opts := Options{
 		Self: id.DeviceID(), Bus: n.bus,
 		BackoffMin: 100 * time.Millisecond, BackoffMax: time.Second, PingInterval: time.Hour,
-		DialTimeout: 3 * time.Second,
-	})
+		DialTimeout: 3 * time.Second, UpgradeMin: 100 * time.Millisecond, UpgradeMax: time.Second,
+	}
+	for _, mod := range mods {
+		mod(n, &opts)
+	}
+	n.m = New(opts)
 	n.tr, err = transport.New(transport.Options{
 		Identity:  id,
 		Listen:    []string{"quic://127.0.0.1:0", "tcp://127.0.0.1:0"},
@@ -51,7 +57,10 @@ func newTNode(t *testing.T, name string) *tnode {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.m.SetDialer(n.tr)
+	if n.dialer == nil {
+		n.dialer = n.tr
+	}
+	n.m.SetDialer(n.dialer)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{}, 2)
 	go func() { n.tr.Serve(ctx, n.m.Attach); done <- struct{}{} }()

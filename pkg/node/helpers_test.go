@@ -35,6 +35,8 @@ func initTestProfile(t *testing.T, p *config.Paths, name string, lan bool, group
 	cfg.Discovery.Local.IPv4Group = fmt.Sprintf("239.192.152.149:%d", groupPort)
 	cfg.Discovery.Local.IPv6Group = fmt.Sprintf("[ff12::4c50:3250]:%d", groupPort)
 	cfg.Discovery.Local.IntervalSeconds = 5
+	// Never send SSDP or NAT-PMP to the real gateway from tests.
+	cfg.NAT.UPnP, cfg.NAT.NATPMP = false, false
 	if err := config.Save(p.ConfigFile, cfg); err != nil {
 		t.Fatal(err)
 	}

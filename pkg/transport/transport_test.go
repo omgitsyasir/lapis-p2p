@@ -386,3 +386,66 @@ func TestParseAddr(t *testing.T) {
 		t.Fatalf("%+v %v", a, err)
 	}
 }
+
+func TestExportKeyingMaterialMatches(t *testing.T) {
+	for _, scheme := range []string{"quic", "tcp"} {
+		t.Run(scheme, func(t *testing.T) {
+			out, in := connect(t, newNode(t, "a", loopback()...), newNode(t, "b", loopback()...), scheme)
+			x, err1 := out.ExportKeyingMaterial("lapis-p2p test", nil, 32)
+			y, err2 := in.ExportKeyingMaterial("lapis-p2p test", nil, 32)
+			if err1 != nil || err2 != nil || !bytes.Equal(x, y) || len(x) != 32 {
+				t.Fatalf("exporter mismatch: %x %v / %x %v", x, err1, y, err2)
+			}
+			z, _ := out.ExportKeyingMaterial("other label", nil, 32)
+			if bytes.Equal(x, z) {
+				t.Fatal("label not bound")
+			}
+		})
+	}
+}
+
+// TestRelayedStream runs the relay code path over an in-memory pipe, which is
+// what a relay session looks like to each end: an opaque byte stream.
+func TestRelayedStream(t *testing.T) {
+	a, b := newNode(t, "a", loopback()...), newNode(t, "b", loopback()...)
+	a.trust(b.id.DeviceID())
+	b.trust(a.id.DeviceID())
+	ra, rb := net.Pipe()
+	inc := make(chan *Conn, 1)
+	go func() {
+		c, err := b.tr.AcceptRelayed(t.Context(), rb)
+		if err != nil {
+			t.Error(err)
+		}
+		inc <- c
+	}()
+	out, err := a.tr.DialRelayed(t.Context(), ra, b.id.DeviceID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := <-inc
+	if in == nil {
+		t.FailNow()
+	}
+	defer out.Close("done")
+	defer in.Close("done")
+	if out.Transport() != SchemeRelay || in.Transport() != SchemeRelay || out.SupportsDatagrams() {
+		t.Fatalf("kinds %s/%s datagrams=%v", out.Transport(), in.Transport(), out.SupportsDatagrams())
+	}
+	// Mesh packets over a relay always take the framed stream.
+	if err := out.SendPacket(bytes.Repeat([]byte{7}, 1400)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if p, err := in.ReceivePacket(ctx); err != nil || len(p) != 1400 {
+		t.Fatalf("packet over relay: %d %v", len(p), err)
+	}
+
+	// Pinning still applies: expecting the wrong device fails.
+	ra2, rb2 := net.Pipe()
+	go b.tr.AcceptRelayed(t.Context(), rb2)
+	if _, err := a.tr.DialRelayed(t.Context(), ra2, a.id.DeviceID()); err == nil {
+		t.Fatal("relayed dial accepted the wrong device")
+	}
+}

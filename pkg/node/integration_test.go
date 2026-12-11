@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
 	"github.com/omgitsyasir/lapis-p2p/pkg/discovery"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
@@ -31,12 +32,35 @@ type daemon struct {
 
 func startDaemon(t *testing.T, name string, lan bool, groupPort int) *daemon {
 	t.Helper()
+	return startDaemonWith(t, name, daemonOpts{lan: lan, group: groupPort})
+}
+
+type daemonOpts struct {
+	lan      bool
+	group    int
+	loopback bool // allow loopback for hole punching and global discovery
+	mod      func(*config.Config)
+}
+
+func startDaemonWith(t *testing.T, name string, o daemonOpts) *daemon {
+	t.Helper()
 	p := testPaths(t)
-	initTestProfile(t, p, name, lan, groupPort)
+	initTestProfile(t, p, name, o.lan, o.group)
+	if o.mod != nil {
+		cfg, err := config.Load(p.ConfigFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.mod(cfg)
+		if err := config.Save(p.ConfigFile, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
 	n, err := Open(Options{Paths: p})
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.testLoopback = o.loopback
 	d := &daemon{n: n, sub: n.Events().Subscribe(1024)}
 	started := n.Events().Subscribe(4, string(events.DaemonStarted))
 	defer started.Close()
@@ -153,8 +177,11 @@ func TestLANDiscoveryAndPinning(t *testing.T) {
 	}); len(ev.Data.(events.PeerDiscoveredData).Addresses) == 0 {
 		t.Fatal("discovered bob without addresses")
 	}
-	eventually(t, "alice↔bob connected over LAN", 15*time.Second, func() bool {
-		return alice.peer(t, bob).State == peers.StateConnectedLAN && bob.peer(t, alice).State == peers.StateConnectedLAN
+	// A transient QUIC failure may connect over TCP first; the upgrade loop
+	// must then move the connection to QUIC (the Windows CI flake).
+	eventually(t, "alice↔bob connected over LAN via QUIC", 30*time.Second, func() bool {
+		a, b := alice.peer(t, bob), bob.peer(t, alice)
+		return a.State == peers.StateConnectedLAN && b.State == peers.StateConnectedLAN && a.Transport == "quic" && b.Transport == "quic"
 	})
 	st := alice.peer(t, bob)
 	if st.Transport != "quic" || st.RemoteName != "bob" || len(st.DiscoveredAddresses) == 0 {

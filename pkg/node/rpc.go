@@ -17,8 +17,10 @@ import (
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
 	"github.com/omgitsyasir/lapis-p2p/pkg/discovery"
+	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/mesh"
+	"github.com/omgitsyasir/lapis-p2p/pkg/pairing"
 	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
 	"github.com/omgitsyasir/lapis-p2p/pkg/version"
 )
@@ -39,6 +41,29 @@ type Status struct {
 	PeersConnected int         `json:"peersConnected"`
 	PeersTotal     int         `json:"peersTotal"`
 	Mesh           MeshAddress `json:"mesh"`
+
+	ExternalAddresses []string                 `json:"externalAddresses" desc:"Addresses learnt from STUN and port mappings."`
+	NATMappings       []events.NATMapping      `json:"natMappings"`
+	Relay             string                   `json:"relay,omitempty" desc:"relay:// URL this device is joined to and reachable at."`
+	GlobalDiscovery   []discovery.ServerStatus `json:"globalDiscovery"`
+	PairingSessions   int                      `json:"pairingSessions"`
+}
+
+// PairStartParams opens a pairing session on this (host) device.
+type PairStartParams struct {
+	Mode       string `json:"mode" enum:"code,invite" desc:"code: short code for the LAN; invite: lapis://pair URI usable anywhere."`
+	TTLSeconds int    `json:"ttlSeconds,omitempty" desc:"Session lifetime; default 600."`
+}
+
+// PairAcceptParams pairs with the device that issued a code or invite.
+type PairAcceptParams struct {
+	Code string `json:"code" desc:"Short code (1234-ABCD-EFGH) or lapis://pair invite URI."`
+	Name string `json:"name,omitempty" desc:"Name to store for the new peer; default: the name it announces."`
+}
+
+// PairCancelParams ends a pairing session.
+type PairCancelParams struct {
+	SessionID string `json:"sessionId"`
 }
 
 // MeshAddress shows the addresses this device will use on the mesh.
@@ -173,6 +198,62 @@ func newMux(n *Node) *control.Mux {
 		control.Typed("v1.discovery.lan", "Devices currently announcing themselves on the LAN, trusted or not.", func(context.Context, struct{}) ([]discovery.Entry, error) {
 			return n.LANDevices(), nil
 		}),
+		control.Typed("v1.discovery.global", "State of each global discovery server.", func(context.Context, struct{}) ([]discovery.ServerStatus, error) {
+			return n.globalStatus(), nil
+		}),
+		control.Typed("v1.pair.start", "Open a pairing session (single use; ends after success, expiry or too many wrong attempts).", func(_ context.Context, p PairStartParams) (pairing.Info, error) {
+			m := n.Pairing()
+			if m == nil {
+				return pairing.Info{}, control.Errorf(control.CodeUnavailable, "networking is not running")
+			}
+			if p.TTLSeconds < 0 || p.TTLSeconds > 7*24*3600 {
+				return pairing.Info{}, control.Errorf(control.CodeInvalidParams, "ttlSeconds must be between 0 and 604800")
+			}
+			info, err := m.Start(p.Mode, time.Duration(p.TTLSeconds)*time.Second)
+			if errors.Is(err, pairing.ErrNoLAN) || errors.Is(err, pairing.ErrNoAddresses) {
+				return info, control.Errorf(control.CodeUnavailable, "%v", err)
+			} else if err != nil {
+				return info, control.Errorf(control.CodeInvalidParams, "%v", err)
+			}
+			return info, nil
+		}),
+		control.Typed("v1.pair.accept", "Pair with the device that showed this code or invite; on success both devices trust each other.", func(ctx context.Context, p PairAcceptParams) (peers.Status, error) {
+			m := n.Pairing()
+			if m == nil {
+				return peers.Status{}, control.Errorf(control.CodeUnavailable, "networking is not running")
+			}
+			pc, err := m.Accept(ctx, p.Code, p.Name)
+			switch {
+			case err == nil:
+				return n.peerStatus(pc.DeviceID), nil
+			case errors.Is(err, pairing.ErrWrongCode), errors.Is(err, pairing.ErrNotFound):
+				return peers.Status{}, control.Errorf(control.CodeAuthFailed, "%v", err)
+			case errors.Is(err, pairing.ErrNoLAN):
+				return peers.Status{}, control.Errorf(control.CodeUnavailable, "%v", err)
+			case errors.Is(err, pairing.ErrAlreadyPaired):
+				return peers.Status{}, control.Errorf(control.CodeConflict, "%v", err)
+			case errors.Is(err, pairing.ErrInvalidCode):
+				return peers.Status{}, control.Errorf(control.CodeInvalidParams, "%v", err)
+			default:
+				return peers.Status{}, control.Errorf(control.CodeAuthFailed, "%v", err)
+			}
+		}),
+		control.Typed("v1.pair.list", "Open pairing sessions on this device.", func(context.Context, struct{}) ([]pairing.Info, error) {
+			if m := n.Pairing(); m != nil {
+				return m.Sessions(), nil
+			}
+			return []pairing.Info{}, nil
+		}),
+		control.Typed("v1.pair.cancel", "End a pairing session.", func(_ context.Context, p PairCancelParams) (OK, error) {
+			m := n.Pairing()
+			if m == nil {
+				return OK{}, control.Errorf(control.CodeUnavailable, "networking is not running")
+			}
+			if err := m.Cancel(p.SessionID); err != nil {
+				return OK{}, control.Errorf(control.CodeInvalidParams, "%v", err)
+			}
+			return OK{true}, nil
+		}),
 		control.Typed("v1.daemon.shutdown", "Stop the daemon gracefully.", func(context.Context, struct{}) (OK, error) {
 			n.Shutdown("rpc")
 			return OK{true}, nil
@@ -203,6 +284,15 @@ func (n *Node) status() Status {
 		LANDiscovery:   cfg.Discovery.Local.Enabled,
 		Mesh:           MeshAddress{Enabled: cfg.Mesh.Enabled},
 	}
+	st.ExternalAddresses, st.NATMappings, st.GlobalDiscovery = []string{}, []events.NATMapping{}, n.globalStatus()
+	if nw := n.network(); nw != nil {
+		if a := nw.nat.ExternalAddresses(); a != nil {
+			st.ExternalAddresses = a
+		}
+		st.NATMappings = nw.nat.Mappings()
+		st.Relay = nw.relay.URL()
+		st.PairingSessions = len(nw.pairing.Sessions())
+	}
 	for _, p := range n.peerList() {
 		st.PeersTotal++
 		if p.ConnectedAt != nil {
@@ -223,6 +313,13 @@ func (n *Node) status() Status {
 		}
 	}
 	return st
+}
+
+func (n *Node) globalStatus() []discovery.ServerStatus {
+	if nw := n.network(); nw != nil {
+		return nw.global.Status()
+	}
+	return []discovery.ServerStatus{}
 }
 
 // peerList returns live peer status, or config-only status before networking starts.

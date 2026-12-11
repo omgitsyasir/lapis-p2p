@@ -49,6 +49,10 @@ type announcement struct {
 	ID        identity.DeviceID `json:"id"`
 	Addresses []string          `json:"addresses"`
 	Instance  int64             `json:"instance"`
+	// Pair is the room tag of an open LAN pairing session (pkg/pairing), so
+	// a device entering the code can find us. Optional; ignored by older
+	// receivers.
+	Pair string `json:"pair,omitempty"`
 }
 
 // Options configures Local.
@@ -77,6 +81,7 @@ type Entry struct {
 	Addresses  []string          `json:"addresses"`
 	InstanceID int64             `json:"instanceId"`
 	LastSeen   time.Time         `json:"lastSeen"`
+	PairTag    string            `json:"pairTag,omitempty" desc:"Set while the device has a LAN pairing session open."`
 }
 
 // Local runs LAN multicast discovery.
@@ -85,8 +90,35 @@ type Local struct {
 	instance int64
 	force    chan struct{}
 
-	mu    sync.Mutex
-	cache map[identity.DeviceID]*Entry
+	mu      sync.Mutex
+	cache   map[identity.DeviceID]*Entry
+	pairTag string
+}
+
+// pairInterval is the announcement interval while a pairing session is open.
+const pairInterval = 2 * time.Second
+
+// SetPairTag starts (tag != "") or stops advertising a pairing room tag and
+// announces immediately.
+func (l *Local) SetPairTag(tag string) {
+	l.mu.Lock()
+	l.pairTag = tag
+	l.mu.Unlock()
+	select {
+	case l.force <- struct{}{}:
+	default:
+	}
+}
+
+// FindPair returns devices currently advertising tag.
+func (l *Local) FindPair(tag string) []Entry {
+	var out []Entry
+	for _, e := range l.Entries() {
+		if tag != "" && e.PairTag == tag {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // NewLocal returns a LAN discovery service. Call Run to start it.
@@ -145,15 +177,22 @@ func (l *Local) Run(ctx context.Context) error {
 		wg.Go(func() { l.recvLoop(ctx, b) })
 	}
 
-	tick := time.NewTicker(l.opts.Interval)
-	defer tick.Stop()
+	timer := time.NewTimer(l.opts.Interval)
+	defer timer.Stop()
 	for {
 		l.announce(beacons)
 		l.expire()
+		l.mu.Lock()
+		wait := l.opts.Interval
+		if l.pairTag != "" {
+			wait = min(wait, pairInterval)
+		}
+		l.mu.Unlock()
+		timer.Reset(wait)
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-tick.C:
+		case <-timer.C:
 		case <-l.force:
 		}
 	}
@@ -195,12 +234,15 @@ func (l *Local) announce(beacons []beacon) {
 }
 
 func (l *Local) packet() ([]byte, bool) {
-	addrs := expandAddresses(l.opts.Addresses())
+	addrs := ExpandAddresses(l.opts.Addresses())
 	if len(addrs) == 0 {
 		return nil, false
 	}
 	for {
-		body, err := json.Marshal(announcement{ID: l.opts.Self, Addresses: addrs, Instance: l.instance})
+		l.mu.Lock()
+		tag := l.pairTag
+		l.mu.Unlock()
+		body, err := json.Marshal(announcement{ID: l.opts.Self, Addresses: addrs, Instance: l.instance, Pair: tag})
 		if err != nil {
 			return nil, false
 		}
@@ -214,9 +256,9 @@ func (l *Local) packet() ([]byte, bool) {
 	}
 }
 
-// expandAddresses keeps every listen URL and, for unspecified hosts, adds the
+// ExpandAddresses keeps every listen URL and, for unspecified hosts, adds the
 // concrete addresses of active non-loopback interfaces of the same family.
-func expandAddresses(listen []string) []string {
+func ExpandAddresses(listen []string) []string {
 	var out []string
 	add := func(s string) {
 		if !slices.Contains(out, s) {
@@ -317,7 +359,7 @@ func (l *Local) handle(pkt []byte, src net.Addr) {
 		e = &Entry{DeviceID: ann.ID}
 		l.cache[ann.ID] = e
 	}
-	e.Addresses, e.InstanceID, e.LastSeen = addrs, ann.Instance, time.Now()
+	e.Addresses, e.InstanceID, e.LastSeen, e.PairTag = addrs, ann.Instance, time.Now(), ann.Pair
 	l.mu.Unlock()
 
 	if !isNew {

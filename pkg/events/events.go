@@ -48,6 +48,14 @@ const (
 	PeerConnected    Type = "peer.connected"
 	PeerDisconnected Type = "peer.disconnected"
 	PeerRejected     Type = "peer.rejected"
+
+	NATChanged  Type = "nat.changed"
+	RelayJoined Type = "relay.joined"
+	RelayLeft   Type = "relay.left"
+
+	PairStarted   Type = "pair.started"
+	PairSucceeded Type = "pair.succeeded"
+	PairFailed    Type = "pair.failed"
 )
 
 // DaemonStartedData is the payload of DaemonStarted.
@@ -83,7 +91,7 @@ type PeerDiscoveredData struct {
 	DeviceID   string   `json:"deviceId"`
 	Addresses  []string `json:"addresses"`
 	InstanceID int64    `json:"instanceId" desc:"Random per daemon start; a change means the device restarted."`
-	Source     string   `json:"source" enum:"lan"`
+	Source     string   `json:"source" enum:"lan,global"`
 	Trusted    bool     `json:"trusted"`
 }
 
@@ -98,9 +106,10 @@ type PeerConnectedData struct {
 	DeviceID      string `json:"deviceId"`
 	Name          string `json:"name,omitempty" desc:"Name the peer announced in its hello."`
 	State         string `json:"state" enum:"connected-lan,connected-wan,relayed"`
-	Transport     string `json:"transport" enum:"quic,tcp"`
-	RemoteAddress string `json:"remoteAddress"`
+	Transport     string `json:"transport" enum:"quic,tcp,relay"`
+	RemoteAddress string `json:"remoteAddress" desc:"For relayed connections, the relay's address."`
 	Outbound      bool   `json:"outbound"`
+	Upgrade       bool   `json:"upgrade,omitempty" desc:"This connection replaced a live one on a worse transport (relay→tcp→quic)."`
 }
 
 // PeerDisconnectedData is the payload of PeerDisconnected.
@@ -134,6 +143,64 @@ var descriptors = []Descriptor{
 	{PeerConnected, "An authenticated connection to a trusted peer is up.", PeerConnectedData{}},
 	{PeerDisconnected, "The connection to a peer ended.", PeerDisconnectedData{}},
 	{PeerRejected, "A connection was refused during the TLS handshake.", PeerRejectedData{}},
+	{NATChanged, "The set of externally reachable addresses (STUN, UPnP, NAT-PMP) changed.", NATChangedData{}},
+	{RelayJoined, "This device joined a relay and is reachable through it.", RelayJoinedData{}},
+	{RelayLeft, "The connection to a joined relay ended.", RelayLeftData{}},
+	{PairStarted, "A pairing session is waiting for the other device.", PairStartedData{}},
+	{PairSucceeded, "Pairing completed; the other device is now a trusted peer.", PairSucceededData{}},
+	{PairFailed, "A pairing attempt failed (wrong code, timeout, cancelled).", PairFailedData{}},
+}
+
+// NATChangedData is the payload of NATChanged.
+type NATChangedData struct {
+	ExternalAddresses []string     `json:"externalAddresses" desc:"Addresses other devices can dial, as announced to global discovery."`
+	Mappings          []NATMapping `json:"mappings"`
+}
+
+// NATMapping describes one discovered or requested external endpoint.
+type NATMapping struct {
+	Method    string `json:"method" enum:"stun,upnp,natpmp"`
+	Protocol  string `json:"protocol" enum:"udp,tcp"`
+	Internal  string `json:"internal" desc:"Local listen address (host:port)."`
+	External  string `json:"external" desc:"Public address (host:port)."`
+	ExpiresAt string `json:"expiresAt,omitempty" desc:"RFC 3339 lease expiry for port mappings."`
+}
+
+// RelayJoinedData is the payload of RelayJoined.
+type RelayJoinedData struct {
+	URL string `json:"url" desc:"relay:// URL announced to peers."`
+}
+
+// RelayLeftData is the payload of RelayLeft.
+type RelayLeftData struct {
+	URL    string `json:"url"`
+	Reason string `json:"reason"`
+}
+
+// PairStartedData is the payload of PairStarted.
+type PairStartedData struct {
+	SessionID string `json:"sessionId"`
+	Mode      string `json:"mode" enum:"code,invite"`
+	ExpiresAt string `json:"expiresAt"`
+}
+
+// PairSucceededData is the payload of PairSucceeded.
+type PairSucceededData struct {
+	SessionID string `json:"sessionId,omitempty" desc:"Set on the device that started the session."`
+	DeviceID  string `json:"deviceId"`
+	Name      string `json:"name,omitempty"`
+	Mode      string `json:"mode" enum:"code,invite"`
+	Role      string `json:"role" enum:"host,acceptor"`
+}
+
+// PairFailedData is the payload of PairFailed.
+type PairFailedData struct {
+	SessionID string `json:"sessionId,omitempty"`
+	DeviceID  string `json:"deviceId,omitempty" desc:"The other device, if the handshake got that far."`
+	Mode      string `json:"mode" enum:"code,invite"`
+	Role      string `json:"role" enum:"host,acceptor"`
+	Reason    string `json:"reason"`
+	Final     bool   `json:"final,omitempty" desc:"The session is over (expired, cancelled, too many attempts, or the acceptor gave up). Host-side attempts that leave the session open are not final."`
 }
 
 // Descriptors lists every event type this build can emit.

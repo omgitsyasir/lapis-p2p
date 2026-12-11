@@ -18,6 +18,8 @@ import (
 const (
 	SchemeQUIC = "quic"
 	SchemeTCP  = "tcp"
+	// SchemeRelay names connections carried over a relay (TLS+yamux on a relayed TCP stream).
+	SchemeRelay = "relay"
 )
 
 // Addr is a parsed transport URL such as quic://192.0.2.1:22000.

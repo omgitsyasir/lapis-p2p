@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -37,6 +38,19 @@ func (t *Transport) PacketConn(family string) net.PacketConn {
 		return nil
 	}
 	return &transportPacketConn{tran: tr}
+}
+
+// QUICFamilies lists the families ("4", "6", "") that have a QUIC listener,
+// i.e. the valid arguments to PacketConn.
+func (t *Transport) QUICFamilies() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]string, 0, len(t.quicTr))
+	for f := range t.quicTr {
+		out = append(out, f)
+	}
+	slices.Sort(out)
+	return out
 }
 
 type transportPacketConn struct {

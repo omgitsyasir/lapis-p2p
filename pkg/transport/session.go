@@ -8,6 +8,7 @@ package transport
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -40,6 +41,7 @@ type session interface {
 	localAddr() net.Addr
 	remoteAddr() net.Addr
 	kind() string
+	tlsState() tls.ConnectionState
 }
 
 // ---- QUIC ----
@@ -89,6 +91,9 @@ func (s quicSession) done() <-chan struct{}     { return s.c.Context().Done() }
 func (s quicSession) localAddr() net.Addr       { return s.c.LocalAddr() }
 func (s quicSession) remoteAddr() net.Addr      { return s.c.RemoteAddr() }
 func (s quicSession) kind() string              { return SchemeQUIC }
+func (s quicSession) tlsState() tls.ConnectionState {
+	return s.c.ConnectionState().TLS
+}
 
 // quicStream makes Close close both directions, like a net.Conn.
 type quicStream struct{ *quic.Stream }
@@ -102,7 +107,8 @@ func (s quicStream) Close() error {
 
 type yamuxSession struct {
 	s    *yamux.Session
-	conn net.Conn
+	conn *tls.Conn
+	k    string // SchemeTCP, or SchemeRelay for relayed streams
 }
 
 func yamuxConfig() *yamux.Config {
@@ -163,4 +169,5 @@ func (s yamuxSession) close(string) error                            { return s.
 func (s yamuxSession) done() <-chan struct{}                         { return s.s.CloseChan() }
 func (s yamuxSession) localAddr() net.Addr                           { return s.conn.LocalAddr() }
 func (s yamuxSession) remoteAddr() net.Addr                          { return s.conn.RemoteAddr() }
-func (yamuxSession) kind() string                                    { return SchemeTCP }
+func (s yamuxSession) kind() string                                  { return s.k }
+func (s yamuxSession) tlsState() tls.ConnectionState                 { return s.conn.ConnectionState() }

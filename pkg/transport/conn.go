@@ -179,6 +179,14 @@ func (c *Conn) RemoteAddr() net.Addr { return c.sess.remoteAddr() }
 // SupportsDatagrams reports whether packets can travel as QUIC datagrams.
 func (c *Conn) SupportsDatagrams() bool { return c.sess.supportsDatagrams() }
 
+// ExportKeyingMaterial derives n bytes bound to this connection's TLS session
+// (RFC 8446 §7.5 / RFC 9266 "tls-exporter" channel binding). Both ends get the
+// same bytes only if they share one TLS session, i.e. no one sits in between.
+func (c *Conn) ExportKeyingMaterial(label string, context []byte, n int) ([]byte, error) {
+	cs := c.sess.tlsState()
+	return cs.ExportKeyingMaterial(label, context, n)
+}
+
 // Control returns the control stream. Exactly one goroutine may call Receive on it.
 func (c *Conn) Control() *ControlStream { return c.control }
 

@@ -19,6 +19,10 @@ Syncthing (https://syncthing.net) — MPL-2.0
     pkg/transport/packetconn.go  (lib/connections/quic_misc.go)
     pkg/discovery/beacon.go   (lib/beacon/multicast.go)
     pkg/discovery/local.go    (lib/discover/local.go)
+    pkg/discovery/global.go   (lib/discover/global.go)
+    pkg/relay/protocol.go     (lib/relay/protocol/*.go)
+    pkg/relay/client.go       (lib/relay/client/*.go)
+    pkg/nat/upnp.go           (lib/upnp/upnp.go, igd_service.go)
 
 wireguard-go (https://git.zx2c4.com/wireguard-go) — MIT
   Copyright (C) 2017-2025 WireGuard LLC.
@@ -44,6 +48,15 @@ quic-go (https://github.com/quic-go/quic-go) — MIT
 
 yamux (https://github.com/hashicorp/yamux) — MPL-2.0
   Copyright (c) 2014 HashiCorp, Inc. Stream multiplexing over TLS-over-TCP.
+
+pake/v3 (https://github.com/schollz/pake) — MIT
+  Copyright (c) 2018 Zack. Password-authenticated key exchange for pairing.
+
+edwards25519 (https://filippo.io/edwards25519) — BSD-3-Clause
+  Copyright (c) 2009 The Go Authors. Indirect dependency of pake/v3.
+
+siec (https://github.com/tscholl2/siec) — MIT
+  Copyright (c) 2021 Travis. Indirect dependency of pake/v3.
 
 Go extended libraries golang.org/x/sys, golang.org/x/time, golang.org/x/net,
 golang.org/x/crypto — BSD-3-Clause

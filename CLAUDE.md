@@ -79,10 +79,16 @@ launchers, save syncers, co-op LAN tools, and self-hosted file or game servers.
   (§7).
 - **Current direct dependencies:** `github.com/alecthomas/kong` (CLI), `github.com/Microsoft/go-winio` (Windows
   pipes), `golang.org/x/sys`, `golang.org/x/net` (multicast `ipv4`/`ipv6`), `gvisor.dev/gvisor` (pinned),
-  `github.com/quic-go/quic-go` (QUIC, MIT; requires go 1.26), and `github.com/hashicorp/yamux` (MPL-2.0, stream
-  multiplexing over TLS-over-TCP, zero dependencies; approved by the maintainer in Phase 2).
+  `github.com/quic-go/quic-go` (QUIC, MIT; requires go 1.26), `github.com/hashicorp/yamux` (MPL-2.0, stream
+  multiplexing over TLS-over-TCP, zero dependencies; approved by the maintainer in Phase 2), and
+  `github.com/schollz/pake/v3` (MIT; pulls in `filippo.io/edwards25519` and `github.com/tscholl2/siec`; Phase 3).
+- **`pake/v3` is not CPace.** It is a SPAKE2-style balanced PAKE (Boneh–Shoup), used on P-256 with both DeviceIDs
+  bound in (`InitCurveWithIdentities`). `schollz/pqpake` (the actual CPace + ML-KEM) was rejected in Phase 3: it
+  requires go 1.27.4 and calls itself unaudited research software. Revisit if it stabilises and the go floor allows.
+- Phase 3 needed **none** of `calmh/xdr`, `go-nat-pmp`, `goupnp` or `go-stun`: the relay XDR codec, NAT-PMP,
+  UPnP IGD (adapted from Syncthing) and STUN are small and implemented in-tree.
 - **Approved for upcoming phases** (add to `NOTICE` when they land): `github.com/calmh/xdr`, `github.com/jackpal/go-nat-pmp`, `github.com/huin/goupnp` (or adapted Syncthing `upnp`),
-  `github.com/ccding/go-stun`, `github.com/schollz/pake/v3` (or `schollz/pqpake`), `lukechampine.com/blake3`,
+  `github.com/ccding/go-stun`, `lukechampine.com/blake3`,
   `golang.zx2c4.com/wireguard` (`wireguard` tag only), and `github.com/pion/webrtc/v4` (`webrtc` tag only).
   Ask before adding anything else, especially anything with a large transitive tree.
 - Prefer the stdlib where it suffices: `crypto/hkdf`, `crypto/ecdh` and `crypto/rand.Text` are already used.
@@ -122,16 +128,20 @@ pkg/control/            JSON-RPC 2.0/NDJSON server+client, Unix socket / named p
 pkg/capabilities/       compiled-feature report and tier; tag_*.go register tagged features
 pkg/mesh/               addressing, PacketLink (all tiers); gVisor netstack + Pump (mesh tag) + stubs
 pkg/transport/          QUIC + TLS-over-TCP (yamux), DeviceID-pinned mTLS, stream classes, datagrams, shared UDP socket
-pkg/discovery/          LAN multicast discovery (beacon + announcement cache, peer.discovered/lost)
-pkg/peers/              trusted-peer manager: authorize, dial/backoff, duplicate tie-break, RTT, peer events
+pkg/discovery/          LAN multicast discovery (beacon, cache, pair tags) + global stdiscosrv client (global.go)
+pkg/discovery/discotest mock stdiscosrv for tests (importable)
+pkg/peers/              trusted-peer manager: authorize, dial/backoff, rank + tie-break, upgrade loop, hole punch
+pkg/nat/                STUN on the shared QUIC socket, NAT-PMP, UPnP IGD, default gateway, nat.changed
+pkg/relay/              strelaysrv protocol (XDR), client (join/invite/session), Service (stay joined, failover)
+pkg/relay/relaytest     mock strelaysrv for tests (importable)
+pkg/pairing/            short codes, lapis://pair invites, PAKE + channel-bound confirmation, session manager
 pkg/node/               composition root for one profile: Init, Open, Run, RPC methods, RPCSchema
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
 scripts/build.sh        release builds
 .github/workflows/ci.yml
 ```
-Future packages: `pkg/nat`, `pkg/relay`, `pkg/pair`, `pkg/transfer`,
-`pkg/proxy`, `pkg/webrtc`.
+Future packages: `pkg/transfer`, `pkg/proxy`, `pkg/webrtc`.
 
 ---
 
@@ -173,11 +183,11 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 |---|---|---|
 | ✅ `protocol/deviceid.go`, `protocol/luhn.go` | `pkg/identity` | legacy 52-char form rejected; protobuf helpers dropped |
 | ✅ `tlsutil/tlsutil.go` (cert generation) | `pkg/identity/cert.go` | Ed25519 only, 20-year lifetime |
-| `relay/protocol`, `relay/client` | `pkg/relay` | swap suture/slogutil/osutil for `context` + `log/slog` |
-| `beacon` | `pkg/discovery/beacon` | multicast v4 and v6, our groups |
-| `discover/global.go`, `discover/local.go` | `pkg/discovery` | own local packet format/magic; the global client is JSON |
-| `stun`, `pmp`, `upnp`, `nat` | `pkg/nat` | small option structs instead of `lib/config` |
-| `connections/quic_*.go` | `pkg/transport` | transport registry, STUN socket sharing, keepalive 15s, `EnableDatagrams` |
+| ✅ `relay/protocol`, `relay/client` | `pkg/relay` | swap suture/slogutil/osutil for `context` + `log/slog` |
+| ✅ `beacon` | `pkg/discovery/beacon.go` | multicast v4 and v6, our groups |
+| ✅ `discover/global.go`, `discover/local.go` | `pkg/discovery` | own local packet format/magic; the global client is JSON |
+| ✅ `stun`, `pmp`, `upnp`, `nat` | `pkg/nat` | small option structs instead of `lib/config`; only `upnp.go` is adapted, STUN/NAT-PMP are original |
+| ✅ `connections/quic_*.go` | `pkg/transport` | transport registry, STUN socket sharing, keepalive 15s, `EnableDatagrams` |
 
 ---
 
@@ -218,16 +228,30 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `v1.status` reports only the *candidate*.
 - `wireguard-go` stays optional (later `wireguard` tag), solely for a standard WireGuard UDP endpoint.
 
-### 8.3 Pairing
-- PAKE (`schollz/pake/v3`, or `schollz/pqpake` CPace+ML-KEM as croc v11 uses) needs a **rendezvous** for short
-  codes. `stdiscosrv` can't provide one. Modes:
-  1. **LAN:** the beacon carries `H(code-derived room id)`; PAKE then runs over a direct connection.
-  2. **Invite token:** a copyable/QR string with the DeviceID, a one-time secret and optional address hints. No
-     server.
-  3. **Internet short codes:** an optional configurable rendezvous (`config.rendezvous`, empty by default; later a
-     VPS service).
-- PAKE confirmation is **channel-bound**: MAC over `ExportKeyingMaterial("lapis-p2p pair", ...)` and both
-  DeviceIDs.
+### 8.3 Pairing (implemented in Phase 3, `pkg/pairing`)
+- PAKE: `schollz/pake/v3` on P-256 with both DeviceIDs as identities (see §3: not CPace). The password is
+  `SHA-256("lapis-p2p pair password v1|<mode>|<secret>")`, never raw text.
+- The **host** opens a session (`v1.pair.start`); the **acceptor** dials it (`v1.pair.accept`). Modes:
+  1. **LAN code** `RRRR-XXXX-XXXX`: 4-digit room + 40-bit Crockford base32 secret (input is case-insensitive,
+     O→0, I/L→1, dashes/spaces ignored). The LAN announcement carries an optional `pair` field =
+     `hex(SHA-256("lapis-p2p pair room v1|" + room)[:8])`; while a session is open the beacon interval drops to
+     2s. Only the room tag is broadcast; the secret never leaves the devices except as PAKE input.
+  2. **Invite URI** `lapis://pair?v=1&id=<DeviceID>&k=<session>&s=<26-char secret>&n=<name>&a=<addr>…`: no
+     server; the acceptor pins `id` in TLS; `a` lists concrete LAN, external and relay addresses.
+  3. **Internet short codes** via `config.rendezvous` (empty by default) are still to do (§13 extras).
+- Handshake on the control stream of the pairing connection: `pair.hello {v, mode, session, pake}` →
+  `pair.pake` → `pair.confirm` (acceptor MAC) → `pair.confirm` (host MAC) or `pair.error {reason, wrongCode}`.
+  MAC = HMAC-SHA256(PAKE key, "lapis-p2p pair confirm v1|<role>|" ‖ transcript), transcript = length-prefixed
+  label, mode, session, acceptor ID, host ID and **TLS exporter** `EXPORTER-lapis-p2p pair v1` (32 bytes;
+  works over QUIC, TCP and relayed TLS). The host verifies the acceptor first, so a wrong guess learns nothing.
+- Sessions are **single use**, expire (default 10 min, max 7 days), and end after **3 wrong attempts**; only one
+  code session at a time. After sending `pair.error` the host waits (≤2s) for the acceptor to close, because
+  closing a QUIC connection discards unread stream data.
+- **Authorizer exception** (node): an untrusted device passes the TLS handshake only *inbound while a session is
+  open*, or *outbound to the device we are dialing to pair*. Untrusted inbound connections go to
+  `pairing.HandleInbound`, never to the peer manager. On success the peer is persisted (`addPairedPeer`,
+  merging with an existing entry; addresses `["dynamic", …addresses that worked]`) and the pairing connection
+  is handed to the peer manager.
 
 ### 8.4 Transfer
 - FastCDC (gear hash, ~16/64/256 KiB min/avg/max) for chunk boundaries. **BLAKE3** for chunk IDs and the file root
@@ -241,16 +265,24 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 ### 8.6 Transport, LAN discovery and peers (Phase 2)
 - TLS 1.3 only, `RequireAnyClientCert`, Ed25519-only peer certs, self-connections refused, and
   **session tickets disabled** so resumption can never skip the pinning callback. ALPN is checked after the
-  handshake on both QUIC and TCP. The `Authorizer` callback is the single point where pairing (Phase 4) will add a
-  temporary exception; today only configured peers pass, in both directions.
+  handshake on both QUIC and TCP. The `Authorizer` callback is the single point where pairing adds its
+  temporary exception (§8.3); otherwise only configured peers pass, in both directions.
 - Connection setup: the dialer opens the control stream and both sides exchange a JSON `hello`
   (`deviceName`, `version`, `tier`) with a 10s handshake timeout. Control messages are uint32-length-prefixed
   JSON `{type, id, data}` (max 1 MiB). Packet-stream frames are uint16-length-prefixed.
-- **Duplicate connections** (simultaneous dial) resolve without negotiation: keep the connection *dialed by the
-  smaller DeviceID*.
+- **Transport rank** (Phase 3): QUIC 2 > TCP 1 > relay 0. **Duplicate connections** resolve without
+  negotiation: the higher rank wins; on equal rank keep the connection *dialed by the smaller DeviceID*. Both
+  ends see the same transport, so they agree. A losing or replaced connection is **retired after 2s**
+  (`ReplaceGrace`), not closed at once, so the other side can attach the winner first.
 - Peer states: `disconnected`, `dialing`, `connected-lan` (remote IP loopback/private/link-local),
-  `connected-wan`, `relayed` (reserved for Phase 3). Dial order: QUIC before TCP, static addresses before
-  discovered. Backoff 1s→2m doubling with ±20% jitter; LAN discovery of a trusted peer resets it.
+  `connected-wan`, `relayed`. Candidates are sorted by rank, then LAN before WAN, then lexically (`rank.go`);
+  `dynamic` and unknown schemes are dropped. Backoff 1s→2m doubling with ±20% jitter; discovery of a trusted
+  peer resets it.
+- **Upgrade loop:** a connected peer below QUIC rank is retried in the background (2s→5m backoff): first better
+  candidates, then a **hole punch**: `punch {addresses}` / `punch-ack {addresses}` control messages exchange
+  STUN-mapped `quic://` addresses (literal IPs only, no loopback/multicast/unspecified, ≤8), and both sides dial
+  each other at once over the shared QUIC socket. The Windows "TCP instead of QUIC" flake was a transient QUIC
+  failure with nothing retrying it; the upgrade loop fixes that class of problem.
 - LAN packet: magic `0x4C503250` ("LP2P") + version byte `1` + JSON `{id, addresses, instance}`, ≤1400 bytes,
   ≤16 addresses. Unspecified listen hosts are announced as-is (receiver substitutes the source IP) plus concrete
   interface addresses. Receivers reject hostnames, and loopback addresses from other machines. Devices expire
@@ -261,8 +293,38 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Config stays **JSON** (`config.json`). TOML was suggested in the Phase 2 brief, but strict unknown-field
   rejection, JSON Pointer editing and schema generation all depend on JSON; switching needs maintainer agreement.
 - Tests use loopback listeners and a random multicast port on the real group addresses, never the default port,
-  so they don't interact with running daemons. The dev machine runs Tailscale (`100.x`, `fd7a:115c:a1e0::/48`),
+  so they don't interact with running daemons. Node tests also turn **UPnP/NAT-PMP off** (both default on) so
+  they never talk to the real gateway, and use `Node.testLoopback` to allow loopback addresses for punching and
+  global discovery. The dev machine runs Tailscale (`100.x`, `fd7a:115c:a1e0::/48`),
   which confirms the §6 non-collision rules matter in practice.
+
+### 8.7 WAN connectivity (Phase 3)
+- **STUN** (`pkg/nat`): RFC 5389 Binding over each QUIC socket (`Transport.PacketConn`), retransmit from 250ms,
+  re-query every 90s to keep the mapping warm. Results feed `ExternalAddresses()` (announced) and
+  `PunchAddrs()` (QUIC only). `nat.stunServers` is empty by default, so STUN is off unless configured.
+- **Port mapping:** NAT-PMP first, then UPnP IGD (SSDP to `239.255.255.250:1900`, a protocol constant, not an
+  endpoint), on the default gateway only; 1h leases renewed at half; mappings removed on shutdown. Loopback and
+  IPv6-specific listeners are never mapped. UPnP error 725 falls back to a permanent lease. NAT-PMP lifetimes
+  under 1s are rounded up, because 0 means *delete*.
+- **Global discovery** (`discovery.global`, the config key stays camelCase `global`): stdiscosrv API with mTLS.
+  `?id=` pins the server's DeviceID **inside the TLS handshake** (nothing is sent to an impostor); `insecure`,
+  `noannounce`, `nolookup` as upstream; https only. Announce shortly after start, on address change (≥10s
+  apart), and on `Reannounce-After` (default 30 min); errors honour `Retry-After` (default 5 min). Announced:
+  listen URLs (unspecified hosts are filled in by the server), NAT external addresses, the relay URL. Filtered
+  out: loopback, link-local, private, CGNAT `100.64/10`, Tailscale `fd7a:115c:a1e0::/48`, our ULAs, addresses
+  on point-to-point interfaces, hostnames. `Lookup` never blocks: cache 5 min; 404/errors are cached for
+  `Retry-After` (≥1s, 60s default); results publish `peer.discovered` with `source: "global"` and wake the
+  peer. With no servers it is inert.
+- **Relays** (`relays`): relay:// URLs (`?id=` pins the relay; `token=` is never shown in public URLs) or
+  `dynamic+https://` pools (strelaypoolsrv JSON, shuffled). The service stays joined to one relay at a time,
+  fails over in order with 5s→5m backoff, answers pings, and accepts at most 8 concurrent session setups.
+  strelaysrv gives the **requester** `ServerSocket=false`: it runs the TLS *client* over the session. Over the
+  raw session we run our normal DeviceID-pinned TLS + yamux (`Transport.DialRelayed/AcceptRelayed`), so the
+  relay sees only ciphertext. Relayed connections have no datagrams (packets use the stream) and state
+  `relayed`; the upgrade loop keeps trying to punch to direct QUIC.
+- The node composes everything in `pkg/node/network.go`: one dialer routes `relay://` through the relay;
+  peer lookup = LAN + global.
+
 ---
 
 ## 9. Control plane contracts (IPC / CLI / config) — implemented in Phase 1
@@ -290,13 +352,17 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `PIPE_REJECT_REMOTE_CLIENTS`.
 - Protocol: **JSON-RPC 2.0, one object per line**, max 1 MiB per line, no batches, up to 16 concurrent requests per
   connection. Methods are versioned `v1.<area>.<verb>`. Params are decoded strictly (unknown fields rejected).
-- Error codes: the JSON-RPC standard set plus `-32001` notCompiled, `-32002` conflict, `-32003` unavailable.
+- Error codes: the JSON-RPC standard set plus `-32001` notCompiled, `-32002` conflict, `-32003` unavailable,
+  `-32004` authFailed (pairing; the CLI maps it to exit code 5).
 - Events: after `v1.events.subscribe {types?, buffer?}` the server pushes
   `{"jsonrpc":"2.0","method":"v1.event","params":<Event>}`. Notifications may arrive before the subscribe response.
 - Methods: `v1.methods`, `v1.status`, `v1.capabilities`, `v1.config.get|set|unset|replace`,
   `v1.daemon.shutdown`, `v1.events.subscribe|unsubscribe`; Phase 2: `v1.peers.list|add|remove|ping`,
-  `v1.discovery.lan`. `v1.status` includes `listen` (bound URLs with real ports), `lanDiscovery`,
-  `peersConnected`, `peersTotal`. Embedders may add methods via `Node.Mux()` in their own
+  `v1.discovery.lan`; Phase 3: `v1.discovery.global`, `v1.pair.start {mode, ttlSeconds}`,
+  `v1.pair.accept {code, name}` (code = short code or invite URI; returns the new peer's status),
+  `v1.pair.list`, `v1.pair.cancel {sessionId}`. `v1.status` includes `listen` (bound URLs with real ports),
+  `lanDiscovery`, `peersConnected`, `peersTotal`, and since Phase 3 `externalAddresses`, `natMappings`,
+  `relay`, `globalDiscovery`, `pairingSessions`. Embedders may add methods via `Node.Mux()` in their own
   `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
@@ -309,15 +375,21 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Envelope `{seq, time, type, data}`. `seq` increases by one per published event; a gap means the subscriber was
   slow. A slow subscriber then gets `events.dropped {count}` (seq 0) before its next event. Publish never blocks.
 - Current types: `daemon.started` (now with `listenAddresses`), `daemon.stopping`, `config.changed`,
-  `events.dropped`, `peer.discovered`, `peer.lost`, `peer.connected`, `peer.disconnected`, `peer.rejected`. Types and fields are a
+  `events.dropped`, `peer.discovered` (`source`: `lan`/`global`), `peer.lost`, `peer.connected` (`transport`:
+  `quic`/`tcp`/`relay`, `upgrade`), `peer.disconnected`, `peer.rejected`; Phase 3: `nat.changed`,
+  `relay.joined`, `relay.left`, `pair.started`, `pair.succeeded`, `pair.failed` (`final` = the session or
+  attempt is over; host-side wrong guesses that leave the session open are not final). Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI
 - Commands: `init`, `daemon [--init]`, `status`, `config show|get|set|unset|path|validate`,
   `peers [list] | add <id> [--name] [--addr ...] [--no-discovery] [--auto-accept] | remove <id>`,
-  `events [-t types]`, `capabilities`, `schema [all|config|events|rpc|capabilities]`, `version`.
+  `events [-t types]`, `pair [--invite] [--ttl 10m] [--no-wait]`, `accept <code-or-invite> [--name]`,
+  `capabilities`, `schema [all|config|events|rpc|capabilities]`, `version`. `pair` waits for the outcome (Ctrl-C
+  cancels the session) and exits 5 on failure; with `--json` it prints the session object, then the outcome.
+  `accept` is a top-level verb for pairing; a later transfer "accept" must use a different name or a subcommand.
   `peers add/remove` go through the daemon when it holds the lock, otherwise edit config offline (same rule as
-  `config set`). Later: `pair`, `send`, `pull`, `tunnel`, `proxy`. Don't add stub commands before they work.
+  `config set`). Later: `send`, `pull`, `tunnel`, `proxy`. Don't add stub commands before they work.
 - `--json`: stdout carries **only** machine output, either one JSON object or NDJSON for streams (`daemon --json`
   streams every event, `events --json`). Logs go to stderr (JSON-formatted in `--json` mode). Errors in `--json`
   mode are `{"error":{"kind","exitCode","message"}}` on stdout, even for parse errors.
@@ -408,9 +480,10 @@ scripts/build.sh                                  # all tiers × targets
 2. ✅ **Transport + LAN:** QUIC (datagrams on) / TCP+TLS(yamux) with ALPN `lapis-p2p/1` and DeviceID pinning,
    stream classes + priorities, datagram→stream packet fallback, multicast beacon (v4+v6), peer manager with
    backoff and duplicate tie-break, `peers` add/list/remove, peer events, `mesh.Pump` over a peer connection.
-3. **Internet reachability:** STUN on the QUIC socket, UPnP/NAT-PMP, global discovery client, relay client,
-   connection ranking (LAN > direct > relay).
-4. **Pairing:** invite tokens, LAN PAKE, channel binding, `pair`.
+3. ✅ **Internet reachability:** STUN on the QUIC socket, UPnP/NAT-PMP, global discovery client, relay client and
+   service, transport ranking + background upgrade, coordinated hole punching (relay/TCP → QUIC).
+4. ✅ **Pairing** (delivered with Phase 3): LAN short codes, `lapis://pair` invites, PAKE + TLS channel binding,
+   `pair`/`accept`, `v1.pair.*`. Internet short codes via rendezvous move to the extras.
 5. **Transfer:** FastCDC + BLAKE3 manifests, `send`/`pull`, resume, multi-source, low-priority bulk connection.
 6. **Mesh (`mesh`):** packet router (datagrams + stream fallback), IPv4 collision negotiation, `tunnel` port
    forwards, broadcast bridge with game profiles.

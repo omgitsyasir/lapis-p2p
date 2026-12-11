@@ -326,3 +326,31 @@ func TestRealMulticast(t *testing.T) {
 }
 
 func mustAddr(s string) netip.Addr { return netip.MustParseAddr(s) }
+
+func TestPairTagAdvertised(t *testing.T) {
+	h := &hub{}
+	a, _ := startPeer(t, h, "192.0.2.1", time.Hour, "quic://0.0.0.0:1111")
+	b, _ := startPeer(t, h, "192.0.2.2", time.Hour, "quic://0.0.0.0:2222")
+	waitEvent(t, b.sub, events.PeerDiscovered, time.Second)
+	a.local.SetPairTag("room-tag")
+	deadline := time.Now().Add(5 * time.Second)
+	for len(b.local.FindPair("room-tag")) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("pair tag not seen")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if e := b.local.FindPair("room-tag")[0]; e.DeviceID != a.id || e.Addresses[0] != "quic://192.0.2.1:1111" {
+		t.Fatalf("entry %+v", e)
+	}
+	if len(b.local.FindPair("other")) != 0 || len(b.local.FindPair("")) != 0 {
+		t.Fatal("matched the wrong tag")
+	}
+	a.local.SetPairTag("")
+	for len(b.local.FindPair("room-tag")) != 0 {
+		if time.Now().After(deadline.Add(5 * time.Second)) {
+			t.Fatal("pair tag not cleared")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

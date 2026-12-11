@@ -218,29 +218,50 @@ func (t *Transport) handleQUIC(ctx context.Context, qc *quic.Conn, handle func(*
 }
 
 func (t *Transport) handleTCP(ctx context.Context, raw net.Conn, handle func(*Conn)) {
+	c, err := t.acceptStream(ctx, raw, SchemeTCP)
+	if err != nil {
+		t.opts.Logger.Debug("inbound TCP connection failed", "remote", raw.RemoteAddr(), "err", err)
+		return
+	}
+	handle(c)
+}
+
+// AcceptRelayed runs the inbound (TLS server) side of a peer connection over
+// an already established relayed byte stream. Authorization and pinning are
+// exactly as for direct connections; the relay sees only TLS ciphertext.
+func (t *Transport) AcceptRelayed(ctx context.Context, raw net.Conn) (*Conn, error) {
+	return t.acceptStream(ctx, raw, SchemeRelay)
+}
+
+// DialRelayed runs the outbound (TLS client) side over a relayed byte stream,
+// pinned to expect.
+func (t *Transport) DialRelayed(ctx context.Context, raw net.Conn, expect identity.DeviceID) (*Conn, error) {
+	if expect.IsEmpty() {
+		raw.Close()
+		return nil, errors.New("transport: dial requires the expected device ID")
+	}
+	return t.dialStream(ctx, raw, expect, SchemeRelay)
+}
+
+func (t *Transport) acceptStream(ctx context.Context, raw net.Conn, kind string) (*Conn, error) {
 	tc := tls.Server(raw, t.serverTLS())
 	hctx, cancel := context.WithTimeout(ctx, t.opts.HandshakeTimeout)
 	defer cancel()
 	if err := tc.HandshakeContext(hctx); err != nil {
 		raw.Close()
-		return
+		return nil, err
 	}
 	id, err := peerDeviceID(tc.ConnectionState())
 	if err != nil {
 		tc.Close()
-		return
+		return nil, err
 	}
 	ys, err := yamux.Server(tc, yamuxConfig())
 	if err != nil {
 		tc.Close()
-		return
+		return nil, err
 	}
-	c, err := newConn(ctx, yamuxSession{s: ys, conn: tc}, id, false, t.opts.Hello(), t.opts.HandshakeTimeout)
-	if err != nil {
-		t.opts.Logger.Debug("inbound TCP hello failed", "device", id, "err", err)
-		return
-	}
-	handle(c)
+	return newConn(ctx, yamuxSession{s: ys, conn: tc, k: kind}, id, false, t.opts.Hello(), t.opts.HandshakeTimeout)
 }
 
 // Dial connects to addr (a quic:// or tcp:// URL) and requires the peer to
@@ -322,10 +343,20 @@ func (t *Transport) dialTCP(ctx context.Context, a Addr, expect identity.DeviceI
 	if err != nil {
 		return nil, fmt.Errorf("transport: dial %s: %w", a, err)
 	}
-	tc := tls.Client(raw, t.clientTLS(expect))
-	if err := tc.HandshakeContext(ctx); err != nil {
-		raw.Close()
+	c, err := t.dialStream(ctx, raw, expect, SchemeTCP)
+	if err != nil {
 		return nil, fmt.Errorf("transport: dial %s: %w", a, err)
+	}
+	return c, nil
+}
+
+func (t *Transport) dialStream(ctx context.Context, raw net.Conn, expect identity.DeviceID, kind string) (*Conn, error) {
+	tc := tls.Client(raw, t.clientTLS(expect))
+	hctx, cancel := context.WithTimeout(ctx, t.opts.HandshakeTimeout)
+	defer cancel()
+	if err := tc.HandshakeContext(hctx); err != nil {
+		raw.Close()
+		return nil, err
 	}
 	if _, err := peerDeviceID(tc.ConnectionState()); err != nil {
 		tc.Close()
@@ -336,7 +367,7 @@ func (t *Transport) dialTCP(ctx context.Context, a Addr, expect identity.DeviceI
 		tc.Close()
 		return nil, err
 	}
-	return newConn(ctx, yamuxSession{s: ys, conn: tc}, expect, true, t.opts.Hello(), t.opts.HandshakeTimeout)
+	return newConn(ctx, yamuxSession{s: ys, conn: tc, k: kind}, expect, true, t.opts.Hello(), t.opts.HandshakeTimeout)
 }
 
 // Close stops all listeners and sockets. Existing connections on QUIC sockets
