@@ -81,7 +81,7 @@ type Status struct {
 	LocalAddress        string     `json:"localAddress,omitempty"`
 	RemoteAddress       string     `json:"remoteAddress,omitempty"`
 	Outbound            bool       `json:"outbound,omitempty"`
-	RTTMillis           float64    `json:"rttMillis,omitempty"`
+	RTTMillis           *float64   `json:"rttMillis,omitempty" desc:"Last control-stream round trip; absent until measured. 0 means below the clock resolution (about 15.6ms on Windows by default, finer elsewhere)."`
 	ConnectedAt         *time.Time `json:"connectedAt,omitempty"`
 	RemoteName          string     `json:"remoteName,omitempty" desc:"Device name from the peer's hello."`
 	RemoteVersion       string     `json:"remoteVersion,omitempty"`
@@ -99,6 +99,7 @@ type peer struct {
 	nextDial    time.Time
 	lastErr     string
 	rtt         time.Duration
+	rttOK       bool // rtt holds a measurement; 0 is a valid one on coarse clocks
 	connectedAt time.Time
 }
 
@@ -415,7 +416,7 @@ func (m *Manager) Attach(c *transport.Conn) {
 	p.connectedAt = time.Now()
 	p.lastErr = ""
 	p.backoff = m.opts.BackoffMin
-	p.rtt = 0
+	p.rtt, p.rttOK = 0, false
 	m.mu.Unlock()
 
 	m.opts.Logger.Info("peer connected", "device", id, "transport", c.Transport(), "remote", c.RemoteAddr(), "outbound", c.Outbound())
@@ -513,7 +514,7 @@ func (m *Manager) ping(ctx context.Context, c *transport.Conn) (time.Duration, e
 	rtt := time.Since(start)
 	m.mu.Lock()
 	if p, ok := m.peers[c.RemoteID()]; ok && p.conn == c {
-		p.rtt = rtt
+		p.rtt, p.rttOK = rtt, true
 	}
 	m.mu.Unlock()
 	return rtt, nil
@@ -538,7 +539,7 @@ func (m *Manager) detach(c *transport.Conn) {
 	}
 	p.conn = nil
 	p.state = StateDisconnected
-	p.rtt = 0
+	p.rtt, p.rttOK = 0, false
 	// Reconnect soon, but not in a tight loop if the peer keeps dropping us.
 	p.nextDial = time.Now().Add(p.backoff)
 	m.mu.Unlock()
@@ -604,7 +605,10 @@ func (m *Manager) status(p *peer) Status {
 		s.Outbound = c.Outbound()
 		s.RemoteName = c.Hello().DeviceName
 		s.RemoteVersion = c.Hello().Version
-		s.RTTMillis = float64(p.rtt.Microseconds()) / 1000
+		if p.rttOK {
+			ms := float64(p.rtt.Microseconds()) / 1000
+			s.RTTMillis = &ms
+		}
 	} else if !p.nextDial.IsZero() && !p.dialing {
 		at := p.nextDial.UTC()
 		s.NextDialAt = &at

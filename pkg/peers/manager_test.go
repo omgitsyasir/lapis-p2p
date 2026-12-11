@@ -111,11 +111,13 @@ func TestConnectAndPing(t *testing.T) {
 		t.Fatalf("status: %+v", s)
 	}
 	rtt, err := a.m.Ping(t.Context(), b.id.DeviceID())
-	if err != nil || rtt <= 0 {
+	// A loopback round trip can measure exactly 0 where the clock is coarse
+	// (Windows ticks every ~15.6ms), so only negative values are wrong.
+	if err != nil || rtt < 0 {
 		t.Fatalf("ping: %v %v", rtt, err)
 	}
-	if s, _ := a.m.Get(b.id.DeviceID()); s.RTTMillis <= 0 {
-		t.Fatal("RTT not recorded")
+	if s, _ := a.m.Get(b.id.DeviceID()); s.RTTMillis == nil || *s.RTTMillis < 0 {
+		t.Fatalf("RTT not recorded: %v", s.RTTMillis)
 	}
 }
 

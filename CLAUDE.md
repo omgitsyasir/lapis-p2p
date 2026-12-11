@@ -80,7 +80,7 @@ launchers, save syncers, co-op LAN tools, and self-hosted file or game servers.
 - **Current direct dependencies:** `github.com/alecthomas/kong` (CLI), `github.com/Microsoft/go-winio` (Windows
   pipes), `golang.org/x/sys`, `golang.org/x/net` (multicast `ipv4`/`ipv6`), `gvisor.dev/gvisor` (pinned),
   `github.com/quic-go/quic-go` (QUIC, MIT; requires go 1.26), and `github.com/hashicorp/yamux` (MPL-2.0, stream
-  multiplexing over TLS-over-TCP, zero dependencies; added in Phase 2, pending maintainer sign-off).
+  multiplexing over TLS-over-TCP, zero dependencies; approved by the maintainer in Phase 2).
 - **Approved for upcoming phases** (add to `NOTICE` when they land): `github.com/calmh/xdr`, `github.com/jackpal/go-nat-pmp`, `github.com/huin/goupnp` (or adapted Syncthing `upnp`),
   `github.com/ccding/go-stun`, `github.com/schollz/pake/v3` (or `schollz/pqpake`), `lukechampine.com/blake3`,
   `golang.zx2c4.com/wireguard` (`wireguard` tag only), and `github.com/pion/webrtc/v4` (`webrtc` tag only).
@@ -387,6 +387,13 @@ scripts/build.sh                                  # all tiers × targets
   access" prompt, and **Public** networks block inbound by default. Ship from a stable install path (a versioned
   directory re-prompts on every update), make outbound-only + relay degrade gracefully, and add an opt-in elevated
   `lapis-p2p firewall install` (netsh) later. Loopback binds never prompt.
+- **Windows multicast loopback is receive-side.** Winsock applies `IP_MULTICAST_LOOP` to the receiving socket
+  (Unix applies it to the sender), and `net.ListenMulticastUDP` turns it **off**. Any multicast receiver
+  (beacon now, mDNS later) must turn it back on, or same-host daemons never hear each other on Windows.
+  Guarded by `TestLoopbackEnabled`. Multicast tests must **fail**, not skip, when packets don't loop back.
+- **Windows clock resolution is coarse** (`time.Now` ticks about every 15.6ms by default). Never assert a
+  measured duration is `> 0`. Localhost RTTs can be exactly 0, so "not measured" is a nil pointer, never 0
+  (`peers.Status.RTTMillis`).
 - **SteamOS:** immutable root, so install to `~/.local/bin` and run as a `systemd --user` unit. If the parent
   launcher is a Flatpak, its `$XDG_RUNTIME_DIR` is sandboxed: use `--home` or a path both sides can reach.
 - **Fedora dev boxes:** firewalld's FedoraWorkstation zone allows high ports; other distros may not.

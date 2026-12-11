@@ -251,6 +251,29 @@ func TestPacketSizeBounded(t *testing.T) {
 	}
 }
 
+// TestLoopbackEnabled guards against net.ListenMulticastUDP's default
+// (loopback off on the receive socket), which hides same-host senders on
+// Windows. Checked on every OS because the default is applied everywhere.
+func TestLoopbackEnabled(t *testing.T) {
+	if len(multicastInterfaces()) == 0 {
+		t.Skip("no multicast-capable interface")
+	}
+	for _, group := range []string{"239.192.152.149", "[ff12::4c50:3250]"} {
+		b, err := newMulticast(fmt.Sprintf("%s:%d", group, 30000+rand.IntN(20000)))
+		if err != nil {
+			t.Logf("%s: %v", group, err)
+			continue
+		}
+		for name, c := range map[string]net.PacketConn{"recv": b.recv, "send": b.send} {
+			on, err := loopback(c, b.v6)
+			if err != nil || !on {
+				t.Errorf("%s %s socket: loopback=%v err=%v", group, name, on, err)
+			}
+		}
+		b.Close()
+	}
+}
+
 // TestRealMulticast sends over the OS multicast stack on a random port.
 func TestRealMulticast(t *testing.T) {
 	if len(multicastInterfaces()) == 0 {
@@ -292,7 +315,9 @@ func TestRealMulticast(t *testing.T) {
 				case <-got:
 					return
 				case <-ctx.Done():
-					t.Skip("multicast packets not looped back on this host")
+					// Not a skip: daemons on one host depend on loopback
+					// (this is what caught the Windows receive-side bug).
+					t.Fatal("multicast packet not delivered to a receiver on the same host")
 				case <-time.After(200 * time.Millisecond):
 				}
 			}

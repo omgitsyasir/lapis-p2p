@@ -58,8 +58,8 @@ func (c *PeersListCmd) Run(app *App) error {
 		for _, s := range list {
 			id, _ := identity.ParseDeviceID(s.DeviceID)
 			rtt := "-"
-			if s.RTTMillis > 0 {
-				rtt = fmt.Sprintf("%.1fms", s.RTTMillis)
+			if s.RTTMillis != nil {
+				rtt = fmt.Sprintf("%.1fms", *s.RTTMillis)
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", dash(s.Name), id.Short(), s.State, dash(s.Transport), dash(s.RemoteAddress), rtt)
 		}

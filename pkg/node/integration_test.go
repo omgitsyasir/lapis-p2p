@@ -163,7 +163,7 @@ func TestLANDiscoveryAndPinning(t *testing.T) {
 
 	// Control messages: ping over the control stream through the RPC API.
 	var ping PingResult
-	if err := alice.c.Call(t.Context(), "v1.peers.ping", PeerParams{DeviceID: bob.id()}, &ping); err != nil || ping.RTTMillis <= 0 {
+	if err := alice.c.Call(t.Context(), "v1.peers.ping", PeerParams{DeviceID: bob.id()}, &ping); err != nil || ping.RTTMillis < 0 { // 0 is valid on coarse (Windows) clocks
 		t.Fatalf("v1.peers.ping: %+v %v", ping, err)
 	}
 

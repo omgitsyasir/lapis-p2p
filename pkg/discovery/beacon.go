@@ -93,23 +93,49 @@ func newMulticast(group string) (*multicastBeacon, error) {
 	if recv == nil {
 		return nil, fmt.Errorf("discovery: listen %s: %w", group, err)
 	}
+	// ListenMulticastUDP turns IP_MULTICAST_LOOP off on the socket it
+	// returns. On Unix that option governs what a socket *sends* and is
+	// irrelevant here, but Winsock applies it to the *receive* path: with it
+	// off, Windows never delivers multicast sent from this host, so two
+	// daemons (profiles) on one Windows machine could not find each other.
+	if err := setLoopback(recv, v6); err != nil {
+		recv.Close()
+		return nil, fmt.Errorf("discovery: enable multicast loopback: %w", err)
+	}
 	send, err := net.ListenPacket(network, ":0")
 	if err != nil {
 		recv.Close()
 		return nil, err
 	}
 	b := &multicastBeacon{group: gaddr, v6: v6, recv: recv, send: send, joined: map[int]bool{first: true}}
+	// On Unix, loopback on the sending socket lets other daemons on this host
+	// hear us. Announcements never leave the local link (TTL/hop limit 1).
 	if v6 {
-		p := ipv6.NewPacketConn(send)
-		p.SetMulticastHopLimit(1)
-		p.SetMulticastLoopback(true)
+		ipv6.NewPacketConn(send).SetMulticastHopLimit(1)
 	} else {
-		p := ipv4.NewPacketConn(send)
-		p.SetMulticastTTL(1)
-		p.SetMulticastLoopback(true)
+		ipv4.NewPacketConn(send).SetMulticastTTL(1)
 	}
+	setLoopback(send, v6)
 	b.joinAll()
 	return b, nil
+}
+
+// setLoopback enables IP_MULTICAST_LOOP / IPV6_MULTICAST_LOOP on c. The option
+// must be on for both sockets to work on every OS: Unix reads it on send and
+// Windows on receive.
+func setLoopback(c net.PacketConn, v6 bool) error {
+	if v6 {
+		return ipv6.NewPacketConn(c).SetMulticastLoopback(true)
+	}
+	return ipv4.NewPacketConn(c).SetMulticastLoopback(true)
+}
+
+// loopback reports whether IP_MULTICAST_LOOP is on for c (for tests).
+func loopback(c net.PacketConn, v6 bool) (bool, error) {
+	if v6 {
+		return ipv6.NewPacketConn(c).MulticastLoopback()
+	}
+	return ipv4.NewPacketConn(c).MulticastLoopback()
 }
 
 // joinAll joins the group on interfaces that appeared since the last call.

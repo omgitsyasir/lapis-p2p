@@ -79,7 +79,7 @@ type PeerParams struct {
 
 // PingResult is the result of v1.peers.ping.
 type PingResult struct {
-	RTTMillis float64 `json:"rttMillis"`
+	RTTMillis float64 `json:"rttMillis" desc:"0 means below the clock resolution (coarse on Windows)."`
 }
 
 // OK is a generic acknowledgement.
