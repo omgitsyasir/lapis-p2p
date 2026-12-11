@@ -40,13 +40,40 @@ type daemonOpts struct {
 	group    int
 	loopback bool // allow loopback for hole punching and global discovery
 	mod      func(*config.Config)
+	paths    *config.Paths // already initialized (initProfile); skips init
+}
+
+// initProfile initializes a profile without starting it, so a test can
+// learn its DeviceID first.
+func initProfile(t *testing.T, name string, mod func(*config.Config)) (*config.Paths, identity.DeviceID) {
+	t.Helper()
+	p := testPaths(t)
+	initTestProfile(t, p, name, false, 0)
+	if mod != nil {
+		cfg, err := config.Load(p.ConfigFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mod(cfg)
+		if err := config.Save(p.ConfigFile, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, err := identity.Load(p.CertFile, p.KeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, id.DeviceID()
 }
 
 func startDaemonWith(t *testing.T, name string, o daemonOpts) *daemon {
 	t.Helper()
-	p := testPaths(t)
-	initTestProfile(t, p, name, o.lan, o.group)
-	if o.mod != nil {
+	p := o.paths
+	if p == nil {
+		p = testPaths(t)
+		initTestProfile(t, p, name, o.lan, o.group)
+	}
+	if o.mod != nil && o.paths == nil {
 		cfg, err := config.Load(p.ConfigFile)
 		if err != nil {
 			t.Fatal(err)

@@ -56,6 +56,11 @@ const (
 	PairStarted   Type = "pair.started"
 	PairSucceeded Type = "pair.succeeded"
 	PairFailed    Type = "pair.failed"
+
+	ServicesManifest Type = "services.manifest"
+	ServiceDenied    Type = "service.denied"
+	ForwardFailed    Type = "forward.failed"
+	BridgeDropped    Type = "bridge.dropped"
 )
 
 // DaemonStartedData is the payload of DaemonStarted.
@@ -149,6 +154,10 @@ var descriptors = []Descriptor{
 	{PairStarted, "A pairing session is waiting for the other device.", PairStartedData{}},
 	{PairSucceeded, "Pairing completed; the other device is now a trusted peer.", PairSucceededData{}},
 	{PairFailed, "A pairing attempt failed (wrong code, timeout, cancelled).", PairFailedData{}},
+	{ServicesManifest, "A peer announced the services this device may use.", ServicesManifestData{}},
+	{ServiceDenied, "A peer asked for a service it may not use (or that does not exist).", ServiceDeniedData{}},
+	{ForwardFailed, "A local connection to a forward could not reach the peer's service.", ForwardFailedData{}},
+	{BridgeDropped, "Bridge packets were dropped by the rate limit (reported at most every 10s).", BridgeDroppedData{}},
 }
 
 // NATChangedData is the payload of NATChanged.
@@ -229,4 +238,40 @@ func JSONSchema() map[string]any {
 		"oneOf":         variants,
 		"discriminator": map[string]any{"propertyName": "type"},
 	}
+}
+
+// ServiceEntry describes one service in a manifest.
+type ServiceEntry struct {
+	Name      string   `json:"name"`
+	Protocols []string `json:"protocols"`
+	Port      uint16   `json:"port" desc:"First target port on the exposing device."`
+	Count     int      `json:"count" desc:"Number of consecutive ports."`
+}
+
+// ServicesManifestData is the payload of ServicesManifest.
+type ServicesManifestData struct {
+	DeviceID string         `json:"deviceId"`
+	Services []ServiceEntry `json:"services"`
+}
+
+// ServiceDeniedData is the payload of ServiceDenied.
+type ServiceDeniedData struct {
+	DeviceID string `json:"deviceId"`
+	Service  string `json:"service"`
+	Proto    string `json:"proto"`
+}
+
+// ForwardFailedData is the payload of ForwardFailed.
+type ForwardFailedData struct {
+	Listen   string `json:"listen"`
+	DeviceID string `json:"deviceId"`
+	Service  string `json:"service"`
+	Proto    string `json:"proto"`
+	Reason   string `json:"reason"`
+}
+
+// BridgeDroppedData is the payload of BridgeDropped.
+type BridgeDroppedData struct {
+	Bridge string `json:"bridge"`
+	Count  int    `json:"count"`
 }

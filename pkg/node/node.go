@@ -135,7 +135,7 @@ func (n *Node) SetConfig(c *config.Config, source string) error {
 	}
 	n.cfg = c.Clone()
 	if n.net != nil {
-		n.net.peers.SetPeers(n.cfg.Peers)
+		n.net.apply(n.cfg)
 	}
 	n.bus.Publish(events.ConfigChanged, events.ConfigChangedData{Source: source})
 	return nil

@@ -10,20 +10,26 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/pkg/bridge"
 	"github.com/omgitsyasir/lapis-p2p/pkg/capabilities"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/discovery"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
+	"github.com/omgitsyasir/lapis-p2p/pkg/mesh"
 	"github.com/omgitsyasir/lapis-p2p/pkg/nat"
 	"github.com/omgitsyasir/lapis-p2p/pkg/pairing"
 	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
+	"github.com/omgitsyasir/lapis-p2p/pkg/proxy"
 	"github.com/omgitsyasir/lapis-p2p/pkg/relay"
+	"github.com/omgitsyasir/lapis-p2p/pkg/services"
 	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
 	"github.com/omgitsyasir/lapis-p2p/pkg/version"
 )
@@ -37,6 +43,24 @@ type network struct {
 	nat       *nat.Service
 	relay     *relay.Service
 	pairing   *pairing.Manager
+	services  *services.Manager
+	bridge    *bridge.Manager
+	router    *mesh.Router  // nil unless the mesh is enabled and compiled in
+	proxy     *proxy.Server // nil unless the proxy is enabled and compiled in
+}
+
+// apply pushes live-applicable config sections to the running services.
+func (nw *network) apply(cfg *config.Config) {
+	nw.peers.SetPeers(cfg.Peers)
+	nw.services.SetConfig(cfg.Services, cfg.Forwards)
+	nw.bridge.SetConfig(cfg.Bridges)
+	if nw.router != nil {
+		ids := make([]identity.DeviceID, 0, len(cfg.Peers))
+		for _, p := range cfg.Peers {
+			ids = append(ids, p.DeviceID)
+		}
+		nw.router.SetPeers(ids)
+	}
 }
 
 // startNetwork binds the transport and starts every network service.
@@ -67,7 +91,18 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		Lookup:        lookup,
 		PunchAddrs:    func() []string { return nw.nat.PunchAddrs() },
 		PunchLoopback: n.testLoopback,
+		OnConnected: func(c *transport.Conn) {
+			nw.services.OnConnected(c)
+			if r := nw.router; r != nil {
+				wg.Go(func() { r.Attach(ctx, c.RemoteID(), c) })
+			}
+		},
 	})
+	nw.services = services.New(services.Options{Peers: nw.peers, Bus: n.bus, Logger: n.logger.With("component", "services")})
+	nw.bridge = bridge.New(bridge.Options{Peers: nw.peers, Bus: n.bus, Logger: n.logger.With("component", "bridge")})
+	if err := n.startMesh(nw, cfg); err != nil {
+		return nil, err
+	}
 
 	tr, err := transport.New(transport.Options{
 		Identity: n.id,
@@ -208,6 +243,28 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 	wg.Go(func() { nw.nat.Run(ctx) })
 	wg.Go(func() { nw.relay.Run(ctx) })
 	wg.Go(func() { nw.global.Run(ctx) })
+	if cfg.Proxy.Enabled {
+		px, err := proxy.New(proxy.Options{Address: cfg.Proxy.Address, Backend: &proxyBackend{n: n, nw: nw}, Logger: n.logger.With("component", "proxy")})
+		switch {
+		case errors.Is(err, proxy.ErrNotCompiled):
+			n.logger.Warn("proxy.enabled is set but this build has no proxy support (build tag proxy)")
+		case err != nil:
+			tr.Close()
+			return nil, fmt.Errorf("proxy: %w", err)
+		default:
+			nw.proxy = px
+			wg.Go(func() { px.Run(ctx) })
+		}
+	}
+	nw.apply(cfg)
+	wg.Go(func() { nw.services.Run(ctx) })
+	wg.Go(func() { nw.bridge.Run(ctx) })
+	if r := nw.router; r != nil {
+		wg.Go(func() {
+			r.Run(ctx)
+			r.Stack().Close()
+		})
+	}
 	wg.Go(func() { tr.Serve(ctx, handleInbound) })
 	wg.Go(func() { nw.peers.Run(ctx) })
 
@@ -284,6 +341,50 @@ func (n *Node) addPairedPeer(p config.PeerConfig) error {
 		return err
 	}
 	return n.SetConfig(c, "pairing")
+}
+
+// startMesh creates the netstack and router when mesh.enabled is set and
+// the binary has the mesh tag.
+func (n *Node) startMesh(nw *network, cfg *config.Config) error {
+	if !cfg.Mesh.Enabled {
+		return nil
+	}
+	prefix, err1 := netip.ParsePrefix(cfg.Mesh.IPv6Prefix)
+	cidr, err2 := netip.ParsePrefix(cfg.Mesh.IPv4CIDR)
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
+	addrs := mesh.Addresses(prefix, cidr, n.DeviceID())
+	opts := mesh.Options{IPv6: addrs[0], MTU: cfg.Mesh.MTU}
+	if len(addrs) > 1 {
+		opts.IPv4 = addrs[1]
+	}
+	st, err := mesh.NewStack(opts)
+	if errors.Is(err, mesh.ErrNotCompiled) {
+		n.logger.Warn("mesh.enabled is set but this build has no mesh support (build tag mesh)")
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("mesh: %w", err)
+	}
+	nw.router = mesh.NewRouter(st, prefix, cidr, nw.peers.Wake)
+	return nil
+}
+
+// MeshStack returns the node's mesh netstack (to listen or dial on the
+// mesh), or nil when the mesh is not running.
+func (n *Node) MeshStack() *mesh.Stack {
+	if nw := n.network(); nw != nil && nw.router != nil {
+		return nw.router.Stack()
+	}
+	return nil
+}
+
+// Services returns the services manager of a running node, or nil.
+func (n *Node) Services() *services.Manager {
+	if nw := n.network(); nw != nil {
+		return nw.services
+	}
+	return nil
 }
 
 func (n *Node) network() *network {

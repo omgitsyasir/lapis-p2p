@@ -38,14 +38,18 @@ const (
 	ClassPackets StreamClass = 2
 	// ClassBulk streams carry file/chunk transfers.
 	ClassBulk StreamClass = 3
+	// ClassService streams carry one forwarded TCP connection or UDP session
+	// to an exposed service (pkg/services).
+	ClassService StreamClass = 4
 )
 
 // MaxPacketSize is the largest mesh packet accepted by SendPacket.
 const MaxPacketSize = 65535
 
 const (
-	packetQueue = 1024
-	bulkQueue   = 16
+	packetQueue  = 1024
+	bulkQueue    = 16
+	serviceQueue = 64
 )
 
 // Hello is exchanged on the control stream right after the TLS handshake.
@@ -69,6 +73,8 @@ type Conn struct {
 	packets chan []byte
 	dropped atomic.Uint64 // inbound packets dropped because the receive queue was full
 	bulk    chan Stream
+	svc     chan Stream
+	active  atomic.Int64 // open service and bulk streams
 
 	pktMu  sync.Mutex
 	pktOut Stream
@@ -84,6 +90,7 @@ func newConn(ctx context.Context, sess session, remote identity.DeviceID, outbou
 		outbound: outbound,
 		packets:  make(chan []byte, packetQueue),
 		bulk:     make(chan Stream, bulkQueue),
+		svc:      make(chan Stream, serviceQueue),
 	}
 	c.ctx, c.cancel = context.WithCancelCause(context.Background())
 
@@ -224,7 +231,54 @@ func (c *Conn) OpenBulk(ctx context.Context) (Stream, error) {
 		st.Close()
 		return nil, err
 	}
-	return st, nil
+	return c.track(st), nil
+}
+
+// OpenService opens a stream for a forwarded connection (urgency between
+// mesh packets and bulk data).
+func (c *Conn) OpenService(ctx context.Context) (Stream, error) {
+	st, err := c.sess.openStream(ctx, ClassService)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := st.Write([]byte{byte(ClassService)}); err != nil {
+		st.Close()
+		return nil, err
+	}
+	return c.track(st), nil
+}
+
+// AcceptService waits for the peer to open a service stream.
+func (c *Conn) AcceptService(ctx context.Context) (Stream, error) {
+	select {
+	case st := <-c.svc:
+		return st, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.ctx.Done():
+		return nil, context.Cause(c.ctx)
+	}
+}
+
+// ActiveStreams counts open service and bulk streams. A connection that is
+// being replaced stays open while it carries any (see pkg/peers).
+func (c *Conn) ActiveStreams() int64 { return c.active.Load() }
+
+// trackedStream decrements the active count once, on Close.
+type trackedStream struct {
+	Stream
+	once sync.Once
+	n    *atomic.Int64
+}
+
+func (s *trackedStream) Close() error {
+	s.once.Do(func() { s.n.Add(-1) })
+	return s.Stream.Close()
+}
+
+func (c *Conn) track(st Stream) Stream {
+	c.active.Add(1)
+	return &trackedStream{Stream: st, n: &c.active}
 }
 
 // AcceptBulk waits for the peer to open a bulk stream.
@@ -341,10 +395,18 @@ func (c *Conn) dispatch(st Stream) {
 	case ClassPackets:
 		c.readPacketStream(st)
 	case ClassBulk:
+		ts := c.track(st)
 		select {
-		case c.bulk <- st:
+		case c.bulk <- ts:
 		default:
-			st.Close() // nobody accepting bulk streams
+			ts.Close() // nobody accepting bulk streams
+		}
+	case ClassService:
+		ts := c.track(st)
+		select {
+		case c.svc <- ts:
+		default:
+			ts.Close() // nobody accepting, or overloaded
 		}
 	default:
 		st.Close() // a second control stream or unknown class

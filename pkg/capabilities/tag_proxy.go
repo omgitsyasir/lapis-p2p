@@ -8,6 +8,9 @@
 
 package capabilities
 
-// The proxy tag is reserved for SOCKS5 / HTTP CONNECT exit and WebDAV; no
-// features are implemented yet, so only the tag is recorded.
-func init() { register("proxy") }
+func init() {
+	register("proxy", Feature{
+		Name: "proxy", Status: StatusExperimental, Tag: "proxy",
+		Description: "Loopback SOCKS5 and HTTP CONNECT proxy to <peer>.lapis names and mesh addresses only.",
+	})
+}

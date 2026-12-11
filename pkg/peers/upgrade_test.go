@@ -10,10 +10,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
@@ -159,4 +161,60 @@ type dialerFunc func(ctx context.Context, addr string, id identity.DeviceID) (*t
 
 func (f dialerFunc) Dial(ctx context.Context, addr string, id identity.DeviceID) (*transport.Conn, error) {
 	return f(ctx, addr, id)
+}
+
+// TestRetireKeepsActiveStreams: a forwarded stream on the TCP connection
+// survives the upgrade to QUIC; the old connection closes once it ends.
+func TestRetireKeepsActiveStreams(t *testing.T) {
+	first := make(chan *transport.Conn, 1)
+	a := newTNode(t, "alice", func(n *tnode, o *Options) {
+		n.dialer = &flakyDialer{inner: dialerFunc(func(ctx context.Context, addr string, id identity.DeviceID) (*transport.Conn, error) {
+			return n.tr.Dial(ctx, addr, id)
+		})}
+		o.OnConnected = func(c *transport.Conn) {
+			select {
+			case first <- c:
+			default:
+			}
+		}
+	})
+	b := newTNode(t, "bob", func(_ *tnode, o *Options) {
+		o.OnConnected = func(c *transport.Conn) {
+			go func() { // echo every service stream
+				for {
+					st, err := c.AcceptService(context.Background())
+					if err != nil {
+						return
+					}
+					go func() { io.Copy(st, st); st.Close() }()
+				}
+			}()
+		}
+	})
+	b.trust(a)
+	a.trust(b, b.addr("tcp"), b.addr("quic"))
+
+	old := <-first
+	if old.Transport() != "tcp" {
+		t.Fatalf("first connection is %s", old.Transport())
+	}
+	st, err := old.OpenService(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "upgraded", func() bool {
+		s, _ := a.m.Get(b.id.DeviceID())
+		return s.Transport == "quic"
+	})
+	time.Sleep(3 * time.Second) // past ReplaceGrace (2s)
+	st.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := st.Write([]byte("still here")); err != nil {
+		t.Fatalf("stream on the replaced connection was cut: %v", err)
+	}
+	buf := make([]byte, 10)
+	if _, err := io.ReadFull(st, buf); err != nil || string(buf) != "still here" {
+		t.Fatalf("echo over the replaced connection: %q %v", buf, err)
+	}
+	st.Close()
+	waitFor(t, "replaced connection closed after its last stream", func() bool { return old.Err() != nil })
 }

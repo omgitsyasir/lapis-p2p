@@ -64,6 +64,14 @@ var (
 		{Name: "control", Status: StatusStable, Description: "JSON-RPC 2.0 over NDJSON on a Unix socket or Windows named pipe."},
 		{Name: "control.http", Status: StatusExperimental, Description: "Optional loopback HTTP API with bearer-token and Host checks."},
 		{Name: "events", Status: StatusStable, Description: "Typed event stream over the control socket and NDJSON stdout."},
+		{Name: "transport", Status: StatusStable, Description: "QUIC and TLS-over-TCP (yamux) peer connections with DeviceID-pinned mTLS."},
+		{Name: "discovery.lan", Status: StatusStable, Description: "LAN multicast announcements (IPv4 and IPv6)."},
+		{Name: "discovery.global", Status: StatusExperimental, Description: "stdiscosrv-compatible global discovery client (no servers by default)."},
+		{Name: "nat", Status: StatusExperimental, Description: "STUN on the shared QUIC socket, NAT-PMP and UPnP port mapping, hole punching."},
+		{Name: "relay", Status: StatusExperimental, Description: "strelaysrv-compatible relay client with end-to-end TLS (no relays by default)."},
+		{Name: "pairing", Status: StatusExperimental, Description: "LAN short codes and lapis://pair invites with PAKE and TLS channel binding."},
+		{Name: "services", Status: StatusExperimental, Description: "Expose local TCP/UDP services to peers and forward loopback ports to them, with on-demand dialing."},
+		{Name: "bridge", Status: StatusExperimental, Description: "UDP broadcast/multicast discovery bridge for LAN games."},
 	}
 )
 

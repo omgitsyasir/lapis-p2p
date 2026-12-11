@@ -29,6 +29,10 @@ type Config struct {
 	Control    ControlConfig   `json:"control"`
 	Mesh       MeshConfig      `json:"mesh"`
 	Peers      []PeerConfig    `json:"peers"`
+	Services   []ServiceConfig `json:"services" desc:"Local endpoints exposed to peers (lapis-p2p expose)."`
+	Forwards   []ForwardConfig `json:"forwards" desc:"Persisted local port forwards to peers' services (lapis-p2p connect --persist)."`
+	Bridges    []BridgeConfig  `json:"bridges" desc:"UDP broadcast/multicast discovery bridges (LAN games)."`
+	Proxy      ProxyConfig     `json:"proxy"`
 	// Extensions holds opaque data owned by embedding applications. Keys should
 	// be reverse-DNS names (com.example.launcher). lapis-p2p never interprets it.
 	Extensions map[string]json.RawMessage `json:"extensions,omitempty" desc:"Opaque data owned by embedding applications, keyed by reverse-DNS name."`
@@ -111,6 +115,28 @@ func (c *Config) normalize() {
 	}
 	if c.Peers == nil {
 		c.Peers = []PeerConfig{}
+	}
+	if c.Services == nil {
+		c.Services = []ServiceConfig{}
+	}
+	for i := range c.Services {
+		if c.Services[i].Allow == nil {
+			c.Services[i].Allow = []identity.DeviceID{}
+		}
+	}
+	if c.Forwards == nil {
+		c.Forwards = []ForwardConfig{}
+	}
+	if c.Bridges == nil {
+		c.Bridges = []BridgeConfig{}
+	}
+	for i := range c.Bridges {
+		if c.Bridges[i].Peers == nil {
+			c.Bridges[i].Peers = []identity.DeviceID{}
+		}
+	}
+	if c.Proxy.Address == "" {
+		c.Proxy.Address = DefaultProxyAddress
 	}
 	for i := range c.Peers {
 		if c.Peers[i].Addresses == nil {

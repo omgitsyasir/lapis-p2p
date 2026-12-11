@@ -244,3 +244,38 @@ func testID(t *testing.T) identity.DeviceID {
 	}
 	return id.DeviceID()
 }
+
+func TestServicesValidation(t *testing.T) {
+	id, _ := identity.Generate()
+	ok := Default()
+	ok.Services = []ServiceConfig{{Name: "immich", Protocols: []string{"tcp"}, Target: "127.0.0.1:2283", Allow: []identity.DeviceID{id.DeviceID()}},
+		{Name: "moonlight", Protocols: []string{"tcp", "udp"}, Target: "127.0.0.1:47984-48010", AllowAllTrusted: true}}
+	ok.Forwards = []ForwardConfig{{Peer: id.DeviceID(), Service: "immich", Protocols: []string{"tcp"}, Listen: "127.0.0.1:2283"},
+		{Peer: id.DeviceID(), Service: "moonlight", Protocols: []string{"tcp", "udp"}, Listen: "localhost:47984-48010"}}
+	ok.Bridges = []BridgeConfig{{Name: "minecraft", Port: 4445, Group: "224.0.2.60"}}
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, mod := range map[string]func(*Config){
+		"dup service":      func(c *Config) { c.Services = append(c.Services, c.Services[0]) },
+		"bad name":         func(c *Config) { c.Services[0].Name = "Immich" },
+		"no protocol":      func(c *Config) { c.Services[0].Protocols = nil },
+		"range too big":    func(c *Config) { c.Services[0].Target = "127.0.0.1:1-1000" },
+		"reversed range":   func(c *Config) { c.Services[0].Target = "127.0.0.1:20-10" },
+		"lan forward":      func(c *Config) { c.Forwards[0].Listen = "192.168.1.2:2283" },
+		"overlap":          func(c *Config) { c.Forwards[0].Listen = "127.0.0.1:47990"; c.Forwards[0].Protocols = []string{"udp"} },
+		"no peer":          func(c *Config) { c.Forwards[0].Peer = identity.DeviceID{} },
+		"discovery port":   func(c *Config) { c.Bridges[0].Port = 21027 },
+		"unicast group":    func(c *Config) { c.Bridges[0].Group = "10.0.0.1" },
+		"proxy on the LAN": func(c *Config) { c.Proxy.Address = "0.0.0.0:1080" },
+	} {
+		c := ok.Clone()
+		mod(c)
+		if c.Validate() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, a, b, err := ParsePortRange("[::1]:10-12"); err != nil || a != 10 || b != 12 {
+		t.Fatal(a, b, err)
+	}
+}

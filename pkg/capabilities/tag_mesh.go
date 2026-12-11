@@ -11,6 +11,6 @@ package capabilities
 func init() {
 	register("mesh", Feature{
 		Name: "mesh", Status: StatusExperimental, Tag: "mesh",
-		Description: "Userspace virtual network (gVisor netstack); IPv6 ULA primary, IPv4 secondary addressing.",
+		Description: "Userspace virtual network (gVisor netstack) routed over peer connections; IPv6 ULA primary, IPv4 secondary addressing.",
 	})
 }

@@ -64,6 +64,7 @@ func (c *Config) Validate() error {
 
 	v.httpAPI(c.Control.HTTP)
 	v.mesh(c.Mesh)
+	v.services(c)
 
 	seen := map[identity.DeviceID]bool{}
 	for i, p := range c.Peers {

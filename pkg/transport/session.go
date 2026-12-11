@@ -21,6 +21,8 @@ import (
 // Stream is a bidirectional byte stream inside a peer connection.
 type Stream interface {
 	io.ReadWriteCloser // Close closes both directions
+	// CloseWrite sends EOF to the peer and keeps reading possible.
+	CloseWrite() error
 	SetDeadline(time.Time) error
 	SetReadDeadline(time.Time) error
 	SetWriteDeadline(time.Time) error
@@ -56,6 +58,8 @@ func quicUrgency(class StreamClass) (int8, bool) {
 		return 0, false
 	case ClassPackets:
 		return 1, true
+	case ClassService:
+		return 2, true
 	default:
 		return 5, true
 	}
@@ -103,6 +107,14 @@ func (s quicStream) Close() error {
 	return s.Stream.Close()
 }
 
+func (s quicStream) CloseWrite() error { return s.Stream.Close() }
+
+// yamuxStream adds CloseWrite; yamux's Close already only half-closes (it
+// sends FIN and reads continue until the peer's FIN).
+type yamuxStream struct{ *yamux.Stream }
+
+func (s yamuxStream) CloseWrite() error { return s.Stream.Close() }
+
 // ---- yamux over TLS/TCP ----
 
 type yamuxSession struct {
@@ -133,7 +145,10 @@ func (s yamuxSession) openStream(ctx context.Context, _ StreamClass) (Stream, er
 	}()
 	select {
 	case r := <-ch:
-		return r.st, r.err
+		if r.err != nil {
+			return nil, r.err
+		}
+		return yamuxStream{r.st}, nil
 	case <-ctx.Done():
 		go func() {
 			if r := <-ch; r.st != nil {
@@ -156,7 +171,10 @@ func (s yamuxSession) acceptStream(ctx context.Context) (Stream, error) {
 	}()
 	select {
 	case r := <-ch:
-		return r.st, r.err
+		if r.err != nil {
+			return nil, r.err
+		}
+		return yamuxStream{r.st}, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

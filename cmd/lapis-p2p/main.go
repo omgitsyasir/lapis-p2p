@@ -27,6 +27,11 @@ type CLI struct {
 	Status       StatusCmd       `cmd:"" help:"Show the running daemon's status."`
 	Config       ConfigCmd       `cmd:"" help:"Read and modify the profile config."`
 	Peers        PeersCmd        `cmd:"" help:"List, add and remove trusted peers."`
+	Expose       ExposeCmd       `cmd:"" help:"Expose a local TCP/UDP service to peers."`
+	Unexpose     UnexposeCmd     `cmd:"" help:"Stop exposing a service."`
+	Services     ServicesCmd     `cmd:"" help:"List exposed services, peers' services and local forwards."`
+	Connect      ConnectCmd      `cmd:"" help:"Forward a local loopback port to a peer's service."`
+	Disconnect   DisconnectCmd   `cmd:"" help:"Close a local forward."`
 	Pair         PairCmd         `cmd:"" help:"Show a pairing code (or invite) for another device to accept."`
 	Accept       AcceptCmd       `cmd:"" help:"Pair with the device that showed a code or invite."`
 	Events       EventsCmd       `cmd:"" help:"Stream daemon events (NDJSON with --json)."`

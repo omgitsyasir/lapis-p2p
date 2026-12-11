@@ -15,6 +15,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net/netip"
@@ -88,7 +89,14 @@ type Options struct {
 	// reach the peer before its own replacement is attached, which it would
 	// see as a disconnect. Default 2s.
 	ReplaceGrace time.Duration
-	DialTimeout  time.Duration // per address, default 10s
+	// RetireMax bounds how long a replaced connection is kept open while it
+	// still carries service or bulk streams (forwarded TCP connections
+	// survive an upgrade until they end). Default 1h.
+	RetireMax   time.Duration
+	DialTimeout time.Duration // per address, default 10s
+	// OnConnected is called for every connection that becomes a peer's
+	// current one (including upgrades). It must not block.
+	OnConnected func(c *transport.Conn)
 }
 
 // Status is a snapshot of one peer.
@@ -123,6 +131,7 @@ type peer struct {
 	upBackoff   time.Duration
 	nextUpgrade time.Time
 	punching    bool
+	urgent      bool // an on-demand dial (WaitConn) is running beside the regular one
 	lastErr     string
 	rtt         time.Duration
 	rttOK       bool // rtt holds a measurement; 0 is a valid one on coarse clocks
@@ -142,6 +151,7 @@ type Manager struct {
 	peers    map[identity.DeviceID]*peer
 	handlers map[string]ControlHandler
 	retiring map[*transport.Conn]*time.Timer
+	connCh   chan struct{} // closed and replaced whenever a connection attaches
 	wg       sync.WaitGroup
 
 	pingID    atomic.Uint64
@@ -170,6 +180,7 @@ func New(opts Options) *Manager {
 	opts.UpgradeMax = cmp.Or(opts.UpgradeMax, 5*time.Minute)
 	opts.PingInterval = cmp.Or(opts.PingInterval, 15*time.Second)
 	opts.ReplaceGrace = cmp.Or(opts.ReplaceGrace, 2*time.Second)
+	opts.RetireMax = cmp.Or(opts.RetireMax, time.Hour)
 	opts.DialTimeout = cmp.Or(opts.DialTimeout, 10*time.Second)
 	m := &Manager{
 		opts:      opts,
@@ -178,6 +189,7 @@ func New(opts Options) *Manager {
 		peers:     map[identity.DeviceID]*peer{},
 		handlers:  map[string]ControlHandler{},
 		retiring:  map[*transport.Conn]*time.Timer{},
+		connCh:    make(chan struct{}),
 		pending:   map[uint64]chan struct{}{},
 		punchAcks: map[uint64]chan []string{},
 	}
@@ -390,6 +402,29 @@ func (m *Manager) candidates(p *peer) []string {
 	return sortCandidates(addrs)
 }
 
+// urgentDial is one extra dial attempt for WaitConn; duplicate resolution
+// sorts out a race with the regular dial.
+func (m *Manager) urgentDial(id identity.DeviceID) {
+	defer func() {
+		m.mu.Lock()
+		if p, ok := m.peers[id]; ok {
+			p.urgent = false
+		}
+		m.mu.Unlock()
+	}()
+	m.mu.Lock()
+	p, ok := m.peers[id]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	addrs, dialer, ctx := m.candidates(p), m.opts.Dialer, m.ctx
+	m.mu.Unlock()
+	if c, _ := m.tryDial(ctx, dialer, id, addrs); c != nil {
+		m.Attach(c)
+	}
+}
+
 func (m *Manager) dial(ctx context.Context, id identity.DeviceID) {
 	m.mu.Lock()
 	p, ok := m.peers[id]
@@ -501,6 +536,8 @@ func (m *Manager) Attach(c *transport.Conn) {
 	p.nextUpgrade = time.Now().Add(jitter(p.upBackoff))
 	p.rtt, p.rttOK = 0, false
 	state := p.state
+	close(m.connCh)
+	m.connCh = make(chan struct{})
 	m.mu.Unlock()
 
 	m.opts.Logger.Info("peer connected", "device", id, "transport", c.Transport(), "remote", c.RemoteAddr(), "outbound", c.Outbound(), "upgrade", upgraded)
@@ -509,6 +546,9 @@ func (m *Manager) Attach(c *transport.Conn) {
 		Transport: c.Transport(), RemoteAddress: c.RemoteAddr().String(), Outbound: c.Outbound(),
 		Upgrade: upgraded,
 	})
+	if m.opts.OnConnected != nil {
+		m.opts.OnConnected(c)
+	}
 	m.wg.Go(func() { m.serve(c) })
 	m.signal()
 }
@@ -517,12 +557,62 @@ func (m *Manager) Attach(c *transport.Conn) {
 // pings meanwhile; detach ignores it because it is no longer p.conn.
 // Caller holds m.mu.
 func (m *Manager) retire(c *transport.Conn, reason string) {
-	m.retiring[c] = time.AfterFunc(m.opts.ReplaceGrace, func() {
-		c.Close(reason)
+	m.retireAfter(c, reason, m.opts.ReplaceGrace, time.Now())
+}
+
+// retireAfter closes c after d, or later while it still carries streams.
+// Callers hold m.mu.
+func (m *Manager) retireAfter(c *transport.Conn, reason string, d time.Duration, since time.Time) {
+	m.retiring[c] = time.AfterFunc(d, func() {
 		m.mu.Lock()
+		if _, ok := m.retiring[c]; ok && c.ActiveStreams() > 0 && c.Err() == nil && time.Since(since) < m.opts.RetireMax {
+			m.retireAfter(c, reason, max(m.opts.ReplaceGrace, time.Second), since)
+			m.mu.Unlock()
+			return
+		}
 		delete(m.retiring, c)
 		m.mu.Unlock()
+		c.Close(reason)
 	})
+}
+
+// WaitConn returns id's connection, asking for an immediate dial and
+// waiting until ctx is done if the peer is not connected (on-demand
+// connection for forwarded services).
+func (m *Manager) WaitConn(ctx context.Context, id identity.DeviceID) (*transport.Conn, error) {
+	woken := false
+	for {
+		m.mu.Lock()
+		p, ok := m.peers[id]
+		if !ok {
+			m.mu.Unlock()
+			return nil, ErrNotTrusted
+		}
+		if c := p.conn; c != nil && c.Err() == nil {
+			m.mu.Unlock()
+			return c, nil
+		}
+		ch := m.connCh
+		// A dial already in flight may be stuck in a slow retransmit (e.g.
+		// a QUIC Initial sent before the peer was up); race a fresh one.
+		startUrgent := !woken && p.dialing && !p.urgent && m.opts.Dialer != nil
+		if startUrgent {
+			p.urgent = true
+		}
+		m.mu.Unlock()
+		if !woken {
+			m.Wake(id)
+			woken = true
+		}
+		if startUrgent {
+			m.wg.Go(func() { m.urgentDial(id) })
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("peer %s not connected: %w", id.Short(), ctx.Err())
+		}
+	}
 }
 
 func classify(c *transport.Conn) State {
@@ -665,6 +755,19 @@ func (m *Manager) detach(c *transport.Conn) {
 }
 
 // Conn returns the live connection to id, or nil.
+// Conns returns the current connection of every connected peer.
+func (m *Manager) Conns() []*transport.Conn {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*transport.Conn, 0, len(m.peers))
+	for _, p := range m.peers {
+		if p.conn != nil && p.conn.Err() == nil {
+			out = append(out, p.conn)
+		}
+	}
+	return out
+}
+
 func (m *Manager) Conn(id identity.DeviceID) *transport.Conn {
 	m.mu.Lock()
 	defer m.mu.Unlock()

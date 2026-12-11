@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/pkg/bridge"
 	"github.com/omgitsyasir/lapis-p2p/pkg/capabilities"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
@@ -22,6 +23,7 @@ import (
 	"github.com/omgitsyasir/lapis-p2p/pkg/mesh"
 	"github.com/omgitsyasir/lapis-p2p/pkg/pairing"
 	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
+	"github.com/omgitsyasir/lapis-p2p/pkg/services"
 	"github.com/omgitsyasir/lapis-p2p/pkg/version"
 )
 
@@ -47,6 +49,52 @@ type Status struct {
 	Relay             string                   `json:"relay,omitempty" desc:"relay:// URL this device is joined to and reachable at."`
 	GlobalDiscovery   []discovery.ServerStatus `json:"globalDiscovery"`
 	PairingSessions   int                      `json:"pairingSessions"`
+	MeshRunning       bool                     `json:"meshRunning" desc:"The mesh netstack and router are running (mesh.enabled and the mesh build tag)."`
+	ProxyAddress      string                   `json:"proxyAddress,omitempty" desc:"Bound SOCKS5/HTTP proxy address, when running."`
+	Forwards          int                      `json:"forwards"`
+}
+
+// ExposeParams exposes (or replaces) a local service.
+type ExposeParams struct {
+	Name            string              `json:"name"`
+	Target          string              `json:"target" desc:"host:port or host:first-last."`
+	Protocols       []string            `json:"protocols,omitempty" desc:"Default [\"tcp\"]."`
+	Allow           []identity.DeviceID `json:"allow,omitempty"`
+	AllowAllTrusted bool                `json:"allowAllTrusted,omitempty"`
+}
+
+// ServiceNameParams names an exposed service.
+type ServiceNameParams struct {
+	Name string `json:"name"`
+}
+
+// ConnectParams creates a local forward to a peer's service.
+type ConnectParams struct {
+	Peer                  string   `json:"peer" desc:"Peer DeviceID, short ID or name."`
+	Service               string   `json:"service"`
+	Protocols             []string `json:"protocols,omitempty" desc:"Default: what the peer's manifest offers, else [\"tcp\"]."`
+	Listen                string   `json:"listen,omitempty" desc:"Loopback host:port[-last]; default: the service's own ports on 127.0.0.1 (from the manifest)."`
+	Persist               bool     `json:"persist,omitempty" desc:"Store in config.json and restore at start (needs fixed ports)."`
+	ConnectTimeoutSeconds int      `json:"connectTimeoutSeconds,omitempty"`
+}
+
+// DisconnectParams closes a forward.
+type DisconnectParams struct {
+	ID string `json:"id" desc:"Forward ID (its listen address)."`
+}
+
+// RemoteServices is one peer's manifest.
+type RemoteServices struct {
+	DeviceID string                `json:"deviceId"`
+	Name     string                `json:"name,omitempty"`
+	Services []events.ServiceEntry `json:"services"`
+}
+
+// ServicesList is the result of v1.services.list.
+type ServicesList struct {
+	Exposed   []config.ServiceConfig   `json:"exposed"`
+	Available []RemoteServices         `json:"available" desc:"Services peers offer to this device (last manifest each)."`
+	Forwards  []services.ForwardStatus `json:"forwards"`
 }
 
 // PairStartParams opens a pairing session on this (host) device.
@@ -254,6 +302,40 @@ func newMux(n *Node) *control.Mux {
 			}
 			return OK{true}, nil
 		}),
+		control.Typed("v1.services.list", "Exposed services, services peers offer to this device, and local forwards.", func(context.Context, struct{}) (ServicesList, error) {
+			return n.servicesList(), nil
+		}),
+		control.Typed("v1.services.expose", "Expose a local TCP/UDP endpoint to allowed peers (persisted; replaces a service of the same name).", func(_ context.Context, p ExposeParams) (config.ServiceConfig, error) {
+			s := config.ServiceConfig{Name: p.Name, Target: p.Target, Protocols: p.Protocols, Allow: p.Allow, AllowAllTrusted: p.AllowAllTrusted}
+			if len(s.Protocols) == 0 {
+				s.Protocols = []string{"tcp"}
+			}
+			if s.Allow == nil {
+				s.Allow = []identity.DeviceID{}
+			}
+			if err := n.editConfig("rpc", func(c *config.Config) (*config.Config, error) { return c.SetService(s), nil }); err != nil {
+				return config.ServiceConfig{}, invalid(err)
+			}
+			return s, nil
+		}),
+		control.Typed("v1.services.unexpose", "Stop exposing a service; open connections to it are closed.", func(_ context.Context, p ServiceNameParams) (OK, error) {
+			if err := n.editConfig("rpc", func(c *config.Config) (*config.Config, error) { return c.RemoveService(p.Name) }); err != nil {
+				return OK{}, invalid(err)
+			}
+			return OK{true}, nil
+		}),
+		control.Typed("v1.services.connect", "Forward a local loopback port to a peer's service; the peer is dialed on demand.", func(_ context.Context, p ConnectParams) (services.ForwardStatus, error) {
+			return n.connectForward(p)
+		}),
+		control.Typed("v1.services.disconnect", "Close a local forward (and remove it from config if persisted).", func(_ context.Context, p DisconnectParams) (OK, error) {
+			return n.disconnectForward(p.ID)
+		}),
+		control.Typed("v1.bridges.list", "UDP broadcast bridges and their counters.", func(context.Context, struct{}) ([]bridge.Status, error) {
+			if nw := n.network(); nw != nil {
+				return nw.bridge.Status(), nil
+			}
+			return []bridge.Status{}, nil
+		}),
 		control.Typed("v1.daemon.shutdown", "Stop the daemon gracefully.", func(context.Context, struct{}) (OK, error) {
 			n.Shutdown("rpc")
 			return OK{true}, nil
@@ -292,6 +374,11 @@ func (n *Node) status() Status {
 		st.NATMappings = nw.nat.Mappings()
 		st.Relay = nw.relay.URL()
 		st.PairingSessions = len(nw.pairing.Sessions())
+		st.MeshRunning = nw.router != nil
+		if nw.proxy != nil {
+			st.ProxyAddress = nw.proxy.Addr()
+		}
+		st.Forwards = len(nw.services.Forwards())
 	}
 	for _, p := range n.peerList() {
 		st.PeersTotal++

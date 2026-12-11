@@ -99,14 +99,15 @@ launchers, save syncers, co-op LAN tools, and self-hosted file or game servers.
 
 | Binary | Tags | Tier name | Contents |
 |---|---|---|---|
-| `lapis-p2p-core` | *(none)* | `core` | identity, profiles/config, control socket + HTTP API, events; later transport, discovery, relay, NAT, pairing, transfer |
-| `lapis-p2p` | `mesh,proxy` | `standard` | core + userspace mesh (gVisor), port forwards, broadcast bridge; later SOCKS5/HTTP CONNECT exit, WebDAV |
+| `lapis-p2p-core` | *(none)* | `core` | identity, profiles/config, control socket + HTTP API, events, transport, LAN/global discovery, NAT, relay, pairing, service exposure + port forwards, broadcast bridge; later transfer |
+| `lapis-p2p` | `mesh,proxy` | `standard` | core + userspace mesh (gVisor netstack + router), loopback SOCKS5/HTTP proxy to the mesh; later WebDAV |
 | `lapis-p2p-full` | `mesh,proxy,webrtc` | `full` | standard + WebRTC DataChannel gateway |
 
 - `wireguard` is a separate optional tag (later) for a standard WireGuard UDP endpoint, so stock WireGuard clients
   can join. It is not part of any default tier. Any other tag combination reports tier `custom`.
-- `proxy`, `webrtc` and `wireguard` are **reserved**: today they only register the tag in `pkg/capabilities`.
-  Never list a feature in capabilities before it works.
+- `webrtc` and `wireguard` are **reserved**: today they only register the tag in `pkg/capabilities`.
+  Never list a feature in capabilities before it works. (`proxy` became real in the services milestone.)
+- Port forwards and the bridge are in **core** (they need no gVisor): pure streams and UDP sockets.
 - Every tagged feature has a `//go:build <tag>` implementation **and** a `//go:build !<tag>` stub with the **same
   exported method set**, returning `ErrNotCompiled`. Library users compile against every tier
   (`pkg/mesh/stack.go` / `stack_stub.go` is the pattern).
@@ -135,13 +136,16 @@ pkg/nat/                STUN on the shared QUIC socket, NAT-PMP, UPnP IGD, defau
 pkg/relay/              strelaysrv protocol (XDR), client (join/invite/session), Service (stay joined, failover)
 pkg/relay/relaytest     mock strelaysrv for tests (importable)
 pkg/pairing/            short codes, lapis://pair invites, PAKE + channel-bound confirmation, session manager
+pkg/services/           exposed services, manifests, service streams, loopback TCP/UDP forwards, on-demand dial
+pkg/bridge/             UDP broadcast/multicast discovery bridge (capture, inject, reply path, rate limits)
+pkg/proxy/              loopback SOCKS5 + HTTP proxy to <peer>.lapis / mesh only (proxy tag; stub otherwise)
 pkg/node/               composition root for one profile: Init, Open, Run, RPC methods, RPCSchema
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
 scripts/build.sh        release builds
 .github/workflows/ci.yml
 ```
-Future packages: `pkg/transfer`, `pkg/proxy`, `pkg/webrtc`.
+Future packages: `pkg/transfer`, `pkg/webrtc`.
 
 ---
 
@@ -218,14 +222,20 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   incremental), bulk `3` (urgency 5, incremental). Over TCP (yamux) there are no priorities; window limits keep
   control responsive (tested with 8 MiB bulk alongside control traffic). Revisit with a separate low-priority
   QUIC connection in Phase 5 if shared congestion control hurts game latency under real transfers.
-- The netstack is **inside our process**. The OS and games **cannot see** mesh addresses. Games reach the mesh
-  through local port forwards (`tunnel`) and the broadcast bridge (per-game port profiles). A privileged **TUN
+- The netstack is **inside our process**. The OS and games **cannot see** mesh addresses. Apps reach peers
+  through service forwards (`connect`), the broadcast bridge and the loopback proxy (§8.8). A privileged **TUN
   mode** (Wintun/`CAP_NET_ADMIN`) is a later opt-in.
+- **Router** (`mesh.Router`, all tiers; runs when `mesh.enabled` and the mesh tag): one netstack per node with
+  its own IPv6 + IPv4-candidate addresses; outbound packets go to the peer owning the destination, inbound
+  packets are accepted only if the source belongs to the link's peer (anti-spoofing). Links attach on every
+  `peers` OnConnected (including upgrades); packets to a peer without a link wake its dialer. Nothing listens on
+  the netstack by default: embedders use `Node.MeshStack()`. The router consumes `Conn.ReceivePacket`, so
+  don't also `mesh.Pump` a connection while the mesh is enabled.
 - **Addressing:** the primary address is IPv6 ULA (`mesh.DeviceIPv6`): `/48` prefix, subnet 0, and a 64-bit IID
   from SHA-256("lapis-p2p mesh iid v1" ‖ DeviceID), so no coordination is needed. The secondary IPv4 address is
   `mesh.IPv4Candidate(cidr, id, attempt)`, a hash into the configured range that skips network/broadcast.
-  Collisions are resolved by moving to the next attempt, negotiated over the mesh session (Phase 6). Until then,
-  `v1.status` reports only the *candidate*.
+  Collisions are resolved by moving to the next attempt, negotiated over the mesh session (still to do). Until
+  then the router uses attempt 0 for everyone, and a colliding pair simply has no IPv4 route (IPv6 works).
 - `wireguard-go` stays optional (later `wireguard` tag), solely for a standard WireGuard UDP endpoint.
 
 ### 8.3 Pairing (implemented in Phase 3, `pkg/pairing`)
@@ -325,6 +335,46 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - The node composes everything in `pkg/node/network.go`: one dialer routes `relay://` through the relay;
   peer lookup = LAN + global.
 
+### 8.8 Services, forwards, bridge and proxy (services milestone)
+- **Service streams:** stream class `4` (`transport.ClassService`, QUIC urgency 2, incremental). After the class
+  byte: `uint16 len + JSON {v:1, service, proto, index}` → `uint16 len + JSON {error?}`; then raw TCP bytes
+  (EOF = half-close via `Stream.CloseWrite`) or `uint16`-framed UDP datagrams. One stream per TCP connection or
+  per UDP client (source address) session; UDP sessions idle out after 2 min. Works over QUIC, TCP and relays.
+- **Authorization** is checked by the *exposing* side on every stream: the peer must be trusted, listed in
+  `allow` (or `allowAllTrusted`), and ask for an offered protocol and port index. Unknown and not-permitted
+  services get the **same** reply (`service not available`) so names don't leak; the attempt publishes
+  `service.denied`. Changing or removing a service closes open streams that are no longer permitted.
+- **Manifests:** control message `services.manifest {services:[{name, protocols, port, count}]}` is sent to each
+  peer on every connection (and on config change) listing only what *that* peer may use. Receivers keep the
+  last one per peer (also while offline) and publish `services.manifest`. Manifests are hints for UIs, default
+  ports and the proxy; they never grant anything.
+- **Forwards** listen on **loopback only**. Port `i` of a local range maps to port `i` of the service's range.
+  Default listen = the service's own ports on 127.0.0.1 (from the manifest). Ephemeral forwards live until
+  disconnect/daemon exit; `--persist` ones live in `config.forwards` (fixed ports required), are re-bound at
+  start and retried every 30s if the port is busy.
+- **On-demand dialing:** a local connection calls `peers.WaitConn`, which wakes the dialer (resets backoff) and,
+  if a dial is already in flight (possibly stuck in a QUIC Initial retransmit), races one urgent dial. The local
+  connection is held up to `connectTimeoutSeconds` (default 30), then closed with `forward.failed`.
+- **Upgrades don't cut tunnels:** a replaced connection stays open while `Conn.ActiveStreams()` > 0 (service and
+  bulk streams), up to `RetireMax` (1h), then closes.
+- **Bridge** (`config.bridges`, per name + port): a capture socket shares the port (`SO_REUSEADDR`, plus
+  `SO_REUSEPORT` on Unix; the game must not bind exclusively), optionally joins an IPv4 multicast `group`, and
+  forwards datagrams **from local addresses only** as `bridge.packet` control messages to allowed connected
+  peers. Receivers re-emit them from one injector socket per (peer, original sender) to `inject` (default
+  255.255.255.255, or the group) on *their* port for the same bridge name; unicast replies to an injector travel
+  back and are delivered from the capture socket, **only to local addresses**. Loop safety: packets from peers
+  are never re-forwarded and packets from our injector ports are never captured. 200 packets/s per direction,
+  8 KiB max, drops reported as `bridge.dropped`. Discovery only: gameplay unicast to the discovered host needs a
+  forward or the mesh. Multicast loopback is enabled on capture and injector sockets (Windows rule, §12).
+- **Proxy** (`config.proxy`, proxy tag, off by default, default `127.0.0.1:19080`, below the transport's random
+  port range): one loopback port; first byte `0x05` = SOCKS5 (no auth, CONNECT only), otherwise HTTP (CONNECT and
+  absolute-form `http://` requests, never chained to another proxy). Destinations: `<service>.<peer>.lapis` →
+  service tunnel; `<peer>.lapis` → a TCP service whose range covers the port, else the mesh; a mesh IP →
+  the mesh, else a covering service. `<peer>` is a peer name as a DNS label (lower case; space `-` `_` `.` `/`
+  `:` → `-`; other characters dropped), a full DeviceID, or its short ID; ambiguous names don't resolve.
+  **Everything else is refused** (SOCKS5 `0x02`, HTTP 403), so it is never an open proxy. Any local process can
+  use it, like the forwards.
+
 ---
 
 ## 9. Control plane contracts (IPC / CLI / config) — implemented in Phase 1
@@ -362,7 +412,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `v1.pair.accept {code, name}` (code = short code or invite URI; returns the new peer's status),
   `v1.pair.list`, `v1.pair.cancel {sessionId}`. `v1.status` includes `listen` (bound URLs with real ports),
   `lanDiscovery`, `peersConnected`, `peersTotal`, and since Phase 3 `externalAddresses`, `natMappings`,
-  `relay`, `globalDiscovery`, `pairingSessions`. Embedders may add methods via `Node.Mux()` in their own
+  `relay`, `globalDiscovery`, `pairingSessions`; services milestone: `v1.services.list|expose|unexpose|connect|
+  disconnect`, `v1.bridges.list`, and status `meshRunning`, `proxyAddress`, `forwards`. Embedders may add methods via `Node.Mux()` in their own
   `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
@@ -378,7 +429,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `events.dropped`, `peer.discovered` (`source`: `lan`/`global`), `peer.lost`, `peer.connected` (`transport`:
   `quic`/`tcp`/`relay`, `upgrade`), `peer.disconnected`, `peer.rejected`; Phase 3: `nat.changed`,
   `relay.joined`, `relay.left`, `pair.started`, `pair.succeeded`, `pair.failed` (`final` = the session or
-  attempt is over; host-side wrong guesses that leave the session open are not final). Types and fields are a
+  attempt is over; host-side wrong guesses that leave the session open are not final); services milestone:
+  `services.manifest`, `service.denied`, `forward.failed`, `bridge.dropped`. Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI
@@ -388,8 +440,12 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `capabilities`, `schema [all|config|events|rpc|capabilities]`, `version`. `pair` waits for the outcome (Ctrl-C
   cancels the session) and exits 5 on failure; with `--json` it prints the session object, then the outcome.
   `accept` is a top-level verb for pairing; a later transfer "accept" must use a different name or a subcommand.
+  Services: `expose --name --target host:port[-last] [--proto tcp,udp] (--allow <id>... | --allow-all-trusted)`,
+  `unexpose <name>`, `services`, `connect <peer> <service> [--listen] [--proto] [--persist] [--timeout]`,
+  `disconnect <id>`. `expose`/`unexpose` follow the same daemon-or-offline rule as `peers`; `connect` and
+  `disconnect` need the daemon.
   `peers add/remove` go through the daemon when it holds the lock, otherwise edit config offline (same rule as
-  `config set`). Later: `send`, `pull`, `tunnel`, `proxy`. Don't add stub commands before they work.
+  `config set`). Later: `send`, `pull`. Don't add stub commands before they work.
 - `--json`: stdout carries **only** machine output, either one JSON object or NDJSON for streams (`daemon --json`
   streams every event, `events --json`). Logs go to stderr (JSON-formatted in `--json` mode). Errors in `--json`
   mode are `{"error":{"kind","exitCode","message"}}` on stdout, even for parse errors.
@@ -407,6 +463,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Writes are atomic (temp + fsync + rename) and always validated. `Validate` returns all problems as
   `*FieldError{Path, Message}` joined.
 - Every endpoint list (`discovery.global`, `relays`, `nat.stunServers`, `rendezvous`) defaults to `[]`.
+- `services`, `forwards` and `bridges` default to `[]`; names are DNS labels; ranges span ≤256 ports. Services,
+  forwards, bridges and the peer list apply live; `proxy` and `mesh` are read at daemon start.
 
 ---
 
@@ -485,8 +543,10 @@ scripts/build.sh                                  # all tiers × targets
 4. ✅ **Pairing** (delivered with Phase 3): LAN short codes, `lapis://pair` invites, PAKE + TLS channel binding,
    `pair`/`accept`, `v1.pair.*`. Internet short codes via rendezvous move to the extras.
 5. **Transfer:** FastCDC + BLAKE3 manifests, `send`/`pull`, resume, multi-source, low-priority bulk connection.
-6. **Mesh (`mesh`):** packet router (datagrams + stream fallback), IPv4 collision negotiation, `tunnel` port
-   forwards, broadcast bridge with game profiles.
-7. **Proxy (`proxy`):** SOCKS5 / HTTP CONNECT exit, WebDAV/Range.
+6. **Mesh (`mesh`):** ✅ packet router (datagrams + stream fallback, anti-spoofing), ✅ port forwards
+   (`expose`/`connect`, in core), ✅ broadcast/multicast bridge (core). Still to do: IPv4 collision negotiation,
+   per-game bridge profiles, exposing services on the netstack.
+7. **Proxy (`proxy`):** ✅ loopback SOCKS5 / HTTP CONNECT into the mesh and services. Still to do: SOCKS5 UDP
+   ASSOCIATE, an opt-in internet *exit* through a peer, WebDAV/Range.
 8. **Extras:** mDNS, WebRTC gateway (`webrtc`), privileged TUN mode, standard WireGuard endpoint (`wireguard`),
    firewall helper, internet rendezvous, tag-triggered release workflow.
