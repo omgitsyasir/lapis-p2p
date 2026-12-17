@@ -13,6 +13,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -304,5 +305,113 @@ func TestPeerStatusFeaturesJSON(t *testing.T) {
 	var u *UnsupportedError
 	if !errors.As(err, &u) || err.Error() != "peer does not support app.messages" {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+// shutdownManager returns a manager, separate from a's own, that trusts b and
+// dials it through a's transport, so a test decides when Run stops.
+func shutdownManager(a, b *tnode, d Dialer, onConnected func(*transport.Conn)) *Manager {
+	m := New(Options{
+		Self: a.id.DeviceID(), Bus: events.NewBus(), OnConnected: onConnected,
+		// Keep retire timers from firing: Run itself must close duplicates.
+		ReplaceGrace: time.Hour,
+		Peers:        []config.PeerConfig{{DeviceID: b.id.DeviceID(), Name: "peer", Addresses: []string{b.addr("quic")}}},
+	})
+	if d != nil {
+		m.SetDialer(d)
+	}
+	return m
+}
+
+func TestAttachAfterStopClosesConn(t *testing.T) {
+	a, b := newTNode(t, "alice"), newTNode(t, "bob")
+	a.trust(b)
+	b.trust(a)
+	c, err := a.tr.Dial(t.Context(), b.addr("quic"), b.id.DeviceID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := shutdownManager(a, b, nil, func(*transport.Conn) { t.Error("OnConnected called after stop") })
+	sub := m.opts.Bus.Subscribe(16)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := m.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	m.Attach(c)
+	if c.Err() == nil {
+		t.Fatal("connection left open")
+	}
+	if m.Conn(b.id.DeviceID()) != nil {
+		t.Fatal("connection adopted after stop")
+	}
+	m.wg.Wait() // returns at once: Attach started nothing
+	select {
+	case ev := <-sub.C():
+		t.Fatalf("unexpected event %s", ev.Type)
+	default:
+	}
+}
+
+func TestAttachDuringShutdown(t *testing.T) {
+	a, b := newTNode(t, "alice"), newTNode(t, "bob")
+	a.trust(b)
+	b.trust(a)
+
+	var mu sync.Mutex
+	var conns []*transport.Conn
+	dial := dialerFunc(func(ctx context.Context, addr string, id identity.DeviceID) (*transport.Conn, error) {
+		c, err := a.tr.Dial(ctx, addr, id)
+		if err == nil {
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+		return c, err
+	})
+	var inbound []*transport.Conn
+	for range 8 {
+		c, err := dial(t.Context(), b.addr("quic"), b.id.DeviceID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		inbound = append(inbound, c)
+	}
+
+	m := shutdownManager(a, b, dial, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- m.Run(ctx) }()
+
+	waitCtx, stopWaiting := context.WithCancel(t.Context())
+	defer stopWaiting()
+	var wg sync.WaitGroup
+	for i, c := range inbound {
+		wg.Go(func() { m.WaitConn(waitCtx, b.id.DeviceID()) })
+		wg.Go(func() { m.Attach(c) })
+		if i == len(inbound)/2 {
+			cancel()
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	stopWaiting()
+	wg.Wait()
+
+	// Run has joined every dialing goroutine, so conns is complete.
+	mu.Lock()
+	defer mu.Unlock()
+	for i, c := range conns {
+		if c.Err() == nil {
+			t.Errorf("connection %d of %d left open", i, len(conns))
+		}
 	}
 }

@@ -164,7 +164,11 @@ type Manager struct {
 	handlers map[string]ControlHandler
 	retiring map[*transport.Conn]*time.Timer
 	connCh   chan struct{} // closed and replaced whenever a connection attaches
-	wg       sync.WaitGroup
+	// stopped is set when Run starts shutting down. Goroutines that wg does
+	// not track must check it and add to wg in one mu critical section, so
+	// that no Add can race Run's Wait.
+	stopped bool
+	wg      sync.WaitGroup
 
 	pingID    atomic.Uint64
 	pingMu    sync.Mutex // guards pending and punchAcks
@@ -313,6 +317,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
+		m.stopped = true
 		var conns []*transport.Conn
 		for _, p := range m.peers {
 			if p.conn != nil {
@@ -528,10 +533,16 @@ func (m *Manager) better(c, old *transport.Conn) bool {
 
 // Attach adopts an authenticated connection (inbound from the transport, or
 // outbound from a dial). Duplicates are resolved deterministically: a better
-// transport wins, then the tie-break.
+// transport wins, then the tie-break. After Run has begun shutting down, c is
+// closed instead.
 func (m *Manager) Attach(c *transport.Conn) {
 	id := c.RemoteID()
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		c.Close("shutting down")
+		return
+	}
 	p, ok := m.peers[id]
 	if !ok {
 		m.mu.Unlock()
@@ -559,6 +570,9 @@ func (m *Manager) Attach(c *transport.Conn) {
 	state := p.state
 	close(m.connCh)
 	m.connCh = make(chan struct{})
+	// Reserve serve's slot now: Run then waits for this whole call, and
+	// serve still starts only after the event and OnConnected.
+	m.wg.Add(1)
 	m.mu.Unlock()
 
 	m.opts.Logger.Info("peer connected", "device", id, "transport", c.Transport(), "remote", c.RemoteAddr(), "outbound", c.Outbound(), "upgrade", upgraded)
@@ -570,7 +584,10 @@ func (m *Manager) Attach(c *transport.Conn) {
 	if m.opts.OnConnected != nil {
 		m.opts.OnConnected(c)
 	}
-	m.wg.Go(func() { m.serve(c) })
+	go func() {
+		defer m.wg.Done()
+		m.serve(c)
+	}()
 	m.signal()
 }
 
@@ -616,17 +633,14 @@ func (m *Manager) WaitConn(ctx context.Context, id identity.DeviceID) (*transpor
 		ch := m.connCh
 		// A dial already in flight may be stuck in a slow retransmit (e.g.
 		// a QUIC Initial sent before the peer was up); race a fresh one.
-		startUrgent := !woken && p.dialing && !p.urgent && m.opts.Dialer != nil
-		if startUrgent {
+		if !woken && p.dialing && !p.urgent && !m.stopped && m.opts.Dialer != nil {
 			p.urgent = true
+			m.wg.Go(func() { m.urgentDial(id) })
 		}
 		m.mu.Unlock()
 		if !woken {
 			m.Wake(id)
 			woken = true
-		}
-		if startUrgent {
-			m.wg.Go(func() { m.urgentDial(id) })
 		}
 		select {
 		case <-ch:
