@@ -146,6 +146,8 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 	tr, err := transport.New(transport.Options{
 		Identity: n.id,
 		Listen:   cfg.Listen.Addresses,
+		Strict:   cfg.Listen.Strict,
+		BindHook: n.testListenHook,
 		Authorize: func(id identity.DeviceID, inbound bool) error {
 			err := nw.peers.Authorize(id, inbound)
 			if errors.Is(err, peers.ErrNotTrusted) && nw.pairing != nil &&
@@ -575,4 +577,13 @@ func (n *Node) listenAddresses() []string {
 		return t.ListenAddrs()
 	}
 	return nil
+}
+
+// ListenErrors lists listeners that could not bind as configured. It is never
+// nil.
+func (n *Node) ListenErrors() []events.ListenError {
+	if t := n.Transport(); t != nil {
+		return t.ListenErrors()
+	}
+	return []events.ListenError{}
 }

@@ -54,6 +54,8 @@ t, err = n.WaitTransfer(ctx, t.ID)
 profile on first use (`WithCreate(false)` to refuse), optionally edits the config before start (`WithConfig`),
 starts networking and returns once the node is running (`daemon.started`). No control socket is opened unless
 `WithControlSocket(true)`. `Close` stops everything; `Done()` closes when the node stops for any reason.
+A listener that cannot bind does not fail `Open`: `Status.Listen` has the bound URLs and `Status.ListenErrors` (also
+`daemon.started` `listenErrors`) the rest, unless the config sets `listen.strict` to `true`.
 
 **Typed methods** (each calls the node's own RPC handler, so behaviour is identical to the socket):
 

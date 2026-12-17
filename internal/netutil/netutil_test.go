@@ -10,9 +10,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"testing"
+
+	"github.com/omgitsyasir/lapis-p2p/internal/netutil/nettest"
 )
 
 func TestIsAddrInUse(t *testing.T) {
@@ -57,6 +60,39 @@ func TestIsAddrInUse(t *testing.T) {
 	for _, e := range []error{nil, derr, context.Canceled, os.ErrPermission, errors.New("x")} {
 		if IsAddrInUse(e) {
 			t.Fatalf("false positive: %v", e)
+		}
+	}
+}
+
+func TestListenErrorPredicates(t *testing.T) {
+	preds := []struct {
+		name string
+		fn   func(error) bool
+		err  func() error
+	}{
+		{"family", IsAddrFamilyUnsupported, nettest.FamilyUnsupported},
+		{"notavail", IsAddrNotAvailable, nettest.AddrNotAvailable},
+		{"perm", IsPermissionDenied, nettest.PermissionDenied},
+		{"inuse", IsAddrInUse, nettest.AddrInUse},
+	}
+	for _, e := range preds {
+		for _, wrapped := range []bool{false, true} {
+			err := e.err()
+			if wrapped {
+				err = fmt.Errorf("wrap: %w", err)
+			}
+			for _, p := range preds {
+				if got := p.fn(err); got != (p.name == e.name) {
+					t.Errorf("%s (wrapped=%v) via %s predicate = %v", e.name, wrapped, p.name, got)
+				}
+			}
+		}
+	}
+	for _, p := range preds {
+		for _, err := range []error{nil, io.EOF, errors.New("x")} {
+			if p.fn(err) {
+				t.Errorf("%s predicate matched %v", p.name, err)
+			}
 		}
 	}
 }

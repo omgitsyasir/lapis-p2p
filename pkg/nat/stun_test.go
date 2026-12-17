@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/internal/netutil/nettest"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
@@ -163,4 +164,58 @@ func TestSTUNOverSharedQUICSocket(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// flakySockets claims an IPv6 QUIC family whose listener is already gone.
+type flakySockets struct{ *transport.Transport }
+
+func (f flakySockets) QUICFamilies() []string { return append(f.Transport.QUICFamilies(), "6") }
+
+func TestSTUNWithSkippedFamilyListener(t *testing.T) {
+	id, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := transport.New(transport.Options{
+		Identity: id, Listen: []string{"quic://127.0.0.1:0", "quic://[::1]:0"},
+		Authorize: func(identity.DeviceID, bool) error { return nil },
+		BindHook: func(network, _ string) error {
+			if strings.HasSuffix(network, "6") {
+				return nettest.FamilyUnsupported()
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tr.Close() })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go tr.Serve(ctx, func(c *transport.Conn) { c.Close("unexpected") })
+
+	bus := events.NewBus()
+	sub := bus.Subscribe(16, string(events.NATChanged))
+	// QUICFamilies lists "6" but PacketConn("6") is nil: must not panic.
+	svc := New(Options{Sockets: flakySockets{tr}, STUNServers: []string{stunServer(t)}, Bus: bus, STUNInterval: time.Hour})
+	done := make(chan struct{})
+	go func() { svc.Run(ctx); close(done) }()
+	select {
+	case <-sub.C():
+	case <-time.After(15 * time.Second):
+		t.Fatal("no nat.changed event")
+	}
+	quicAddr := tr.ListenAddrs()[0]
+	if pa := svc.PunchAddrs(); !slices.Equal(pa, []string{quicAddr}) {
+		t.Fatalf("punch addrs %v, want only %s", pa, quicAddr)
+	}
+	if m := svc.Mappings(); len(m) != 1 || m[0].Method != "stun" {
+		t.Fatalf("mappings %+v", m)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop")
+	}
 }

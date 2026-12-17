@@ -181,6 +181,9 @@ func TestPairAcceptSaveFailureIsPairingFailed(t *testing.T) {
 	long := strings.Repeat("n", 80)
 	err := dave.c.Call(ctx, "v1.pair.accept", PairAcceptParams{Code: info.URI, Name: long}, nil)
 	wantReason(t, "over-long name", err, control.CodeAuthFailed, control.ReasonPairingFailed)
+	if err == nil || !strings.Contains(err.Error(), "longer than 64 characters") {
+		t.Errorf("over-long name: error %v does not carry the config validation text", err)
+	}
 
 	// The mapping helper itself, for the other save errors.
 	for _, e := range []error{config.ErrPeerExists, config.ErrPeerNotFound, errors.Join(&config.FieldError{Path: "peers.0.name", Message: "too long"})} {

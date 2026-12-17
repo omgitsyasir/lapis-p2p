@@ -81,6 +81,9 @@ type Node struct {
 	// testDropFeatures removes these names from the hello this node sends, so
 	// tests can emulate an older peer. Never set outside tests.
 	testDropFeatures []string
+	// testListenHook is passed to transport.Options.BindHook. Never set
+	// outside tests.
+	testListenHook func(network, hostPort string) error
 
 	shutdown     chan string
 	shutdownOnce sync.Once
@@ -246,6 +249,7 @@ func (n *Node) Run(ctx context.Context) error {
 	n.started = time.Now()
 	n.mu.Unlock()
 	listen := n.listenAddresses()
+	listenErrs := n.ListenErrors()
 	n.bus.Publish(events.DaemonStarted, events.DaemonStartedData{
 		DeviceID:        n.DeviceID().String(),
 		Profile:         n.paths.Profile,
@@ -253,8 +257,9 @@ func (n *Node) Run(ctx context.Context) error {
 		ControlAddress:  n.paths.ControlAddress,
 		HTTPAddress:     n.httpAddress(),
 		ListenAddresses: listen,
+		ListenErrors:    listenErrs,
 	})
-	n.logger.Info("daemon started", "device", n.DeviceID().String(), "profile", n.paths.Profile, "control", n.paths.ControlAddress, "listen", listen)
+	n.logger.Info("daemon started", "device", n.DeviceID().String(), "profile", n.paths.Profile, "control", n.paths.ControlAddress, "listen", listen, "listenErrors", len(listenErrs))
 
 	reason := "signal"
 	select {

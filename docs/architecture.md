@@ -84,6 +84,13 @@ Go API.
   (today `transfer`, `transfer.multisource`). A peer that sends none (v0.1.0) has none: callers treat that as
   v0.1.0 behaviour, and the absence of `transfer` is not proof that such a peer lacks transfer support. New
   peer-to-peer RPCs fail at once with `-32003` `peer does not support <feature>` instead of timing out.
+- **Listeners.** IPv4 and IPv6 wildcards (`0.0.0.0` and `[::]`) bind the same port side by side (the IPv6 sockets
+  are IPv6-only). A listener that cannot bind is retried once on an ephemeral port (only when the port is busy or
+  forbidden), then skipped and reported in `v1.status` `listenErrors`; it never stops the daemon unless
+  `listen.strict` is set. With no listener the daemon is outbound-only. Everything that publishes addresses
+  follows the list of bound listeners: the LAN beacon, global announcements, NAT port mapping, STUN (one client
+  per bound QUIC family) and hole punching (only where a QUIC listener and a mapped address exist). Outbound dials
+  use a dial-only socket per family when no listener of that family exists.
 - **Ranking and duplicates.** QUIC (2) > TCP (1) > relay (0). When both sides dial at once, the higher rank wins;
   at equal rank the connection dialed by the smaller DeviceID wins. Both ends compute the same answer, and the
   loser is retired after a 2 s grace period. A replaced connection stays open while it still carries service or
@@ -96,7 +103,7 @@ Go API.
 | **LAN beacon** | nothing | multicast `239.192.152.149:24827` / `[ff12::4c50:3250]:24827`, own magic `LP2P`; skips loopback and point-to-point (VPN) interfaces |
 | **Static addresses** | an address | `quic://host:port`, `tcp://host:port` in the peer entry |
 | **NAT-PMP / UPnP IGD** | a cooperative router | on by default; talks only to the default gateway; 1 h leases renewed at half |
-| **STUN** | `nat.stunServers` | runs on the QUIC listener's own UDP socket, so the mapped address is the one peers reach |
+| **STUN** | `nat.stunServers` | runs on each bound QUIC listener's own UDP socket, so the mapped address is the one peers reach |
 | **Hole punching** | STUN on both sides | connected peers exchange mapped `quic://` addresses and dial each other simultaneously |
 | **Upgrade loop** | a connection below QUIC | retries better candidates and hole punching in the background (2 s → 5 min) |
 | **Global discovery** | `discovery.global` | `stdiscosrv`-compatible, HTTPS + mTLS, server DeviceID pinned in the handshake |

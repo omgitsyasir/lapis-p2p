@@ -50,6 +50,8 @@ type daemonOpts struct {
 	dropFeatures []string
 	// resolver replaces DNS for exit-node destinations.
 	resolver func(ctx context.Context, host string) ([]netip.Addr, error)
+	// listenHook is passed to transport.Options.BindHook.
+	listenHook func(network, hostPort string) error
 }
 
 // initProfile initializes a profile without starting it, so a test can
@@ -100,6 +102,7 @@ func startDaemonWith(t *testing.T, name string, o daemonOpts) *daemon {
 	n.testTransferRate = o.rate
 	n.testDropFeatures = o.dropFeatures
 	n.testResolver = o.resolver
+	n.testListenHook = o.listenHook
 	d := &daemon{n: n, sub: n.Events().Subscribe(1024)}
 	started := n.Events().Subscribe(4, string(events.DaemonStarted))
 	defer started.Close()

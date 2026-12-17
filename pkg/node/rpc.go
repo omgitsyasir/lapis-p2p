@@ -28,20 +28,21 @@ import (
 
 // Status is the result of v1.status.
 type Status struct {
-	DeviceID       string      `json:"deviceId"`
-	DeviceName     string      `json:"deviceName"`
-	Profile        string      `json:"profile"`
-	Version        string      `json:"version"`
-	Tier           string      `json:"tier"`
-	StartedAt      time.Time   `json:"startedAt"`
-	UptimeSeconds  int64       `json:"uptimeSeconds"`
-	ControlAddress string      `json:"controlAddress"`
-	HTTPAddress    string      `json:"httpAddress,omitempty"`
-	Listen         []string    `json:"listen" desc:"Bound transport URLs with actual ports."`
-	LANDiscovery   bool        `json:"lanDiscovery"`
-	PeersConnected int         `json:"peersConnected"`
-	PeersTotal     int         `json:"peersTotal"`
-	Mesh           MeshAddress `json:"mesh"`
+	DeviceID       string               `json:"deviceId"`
+	DeviceName     string               `json:"deviceName"`
+	Profile        string               `json:"profile"`
+	Version        string               `json:"version"`
+	Tier           string               `json:"tier"`
+	StartedAt      time.Time            `json:"startedAt"`
+	UptimeSeconds  int64                `json:"uptimeSeconds"`
+	ControlAddress string               `json:"controlAddress"`
+	HTTPAddress    string               `json:"httpAddress,omitempty"`
+	Listen         []string             `json:"listen" desc:"Bound transport URLs with actual ports."`
+	ListenErrors   []events.ListenError `json:"listenErrors" desc:"Listeners that could not bind as configured (see reason); an entry with fallback is listening on that URL instead, one without is not running. Empty when all listeners are up."`
+	LANDiscovery   bool                 `json:"lanDiscovery"`
+	PeersConnected int                  `json:"peersConnected"`
+	PeersTotal     int                  `json:"peersTotal"`
+	Mesh           MeshAddress          `json:"mesh"`
 
 	ExternalAddresses []string                 `json:"externalAddresses" desc:"Addresses learnt from STUN and port mappings."`
 	NATMappings       []events.NATMapping      `json:"natMappings"`
@@ -336,7 +337,8 @@ func (n *Node) status() Status {
 		StartedAt:      started.UTC(),
 		ControlAddress: n.paths.ControlAddress,
 		HTTPAddress:    n.httpAddress(),
-		Listen:         n.listenAddresses(),
+		Listen:         append([]string{}, n.listenAddresses()...),
+		ListenErrors:   n.ListenErrors(),
 		LANDiscovery:   cfg.Discovery.Local.Enabled,
 		Mesh:           MeshAddress{Enabled: cfg.Mesh.Enabled},
 	}

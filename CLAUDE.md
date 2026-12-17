@@ -12,7 +12,8 @@ same change.
   is the complete source of truth. A new session needs no earlier conversation: read it end to end, run the §10
   checklist to confirm a green tree, then pick up the next milestone in §14.
 - **State as of 2026-12-11:** every milestone below is implemented and tested on Linux + Windows CI.
-  v0.2.0 work is in progress on `dev`; items A1 (peer feature negotiation, §8.6) and A7 (typed error reasons, §9) are implemented.
+  v0.2.0 work is in progress on `dev`; items A1 (peer feature negotiation, §8.6), A7 (typed error reasons, §9) and A8 (listeners that
+  never stop the daemon, §8.6) are implemented.
   1. Foundation: identity, config/profiles, events, JSON-RPC control socket + HTTP API, capabilities, CLI.
   2. Transport (QUIC + TLS/TCP/yamux) and LAN discovery, peer manager.
   3. WAN: STUN / NAT-PMP / UPnP, hole punching, global discovery client, relay fallback.
@@ -187,7 +188,7 @@ pkg/node/               composition root for one profile: Init, Open, Run, RPC m
 pkg/lapis/              in-process embedding API over pkg/node (Open(profileDir, opts...), typed methods, Call)
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
-internal/netutil/       IsAddrInUse (EADDRINUSE / WSAEADDRINUSE; _unix.go and _windows.go)
+internal/netutil/       bind-error predicates (in use, family unsupported, not available, permission) per OS; nettest/ = synthetic errors for tests
 internal/errtag/        Tag(err, sentinel): attach a sentinel without changing the message
 internal/docscheck/     tests: every RPC method, event type and top-level config key is named in docs/
 scripts/build.sh        release builds
@@ -484,6 +485,23 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `peer-unsupported` + `data.feature`, `peer-not-connected`, or `unknown-peer`). Test
   hook: `Node.testDropFeatures` / `daemonOpts.dropFeatures`. Nothing secret may become a feature name (the hello
   also goes to devices that are pairing).
+- **Listener failures (v0.2.0, A8).** `transport.New` never fails because one listener cannot bind (unless
+  `listen.strict`). Per URL: bind; on error classify (`listenReason`, order address-in-use > permission-denied >
+  address-family-unsupported > other; EADDRNOTAVAIL on an IPv6 host counts as family-unsupported, because IPv6
+  disabled on Linux answers that way). Only address-in-use and permission-denied retry once on an ephemeral port
+  (an ephemeral port cannot cure the others, and port 0 never retries). Result is an `events.ListenError {address,
+  reason, message, fallback?}`: `fallback` (the URL really listening) is present iff the listener runs on the
+  ephemeral port; an entry without it is a skipped listener (slog Warn `listener skipped`). `reason`/`message`
+  always describe the first failure. With no listener left: Warn `no listeners bound; running outbound-only`;
+  `ListenAddrs()` is the bound list (non-nil), `ListenErrors()` the rest. `listen.strict` (default false, read at
+  start) restores v0.1.0: a listener that fails even after the fallback ends `New` and the daemon (exit 1); a
+  successful fallback is not fatal. v4 and v6 wildcards on one port coexist (Go sets V6ONLY; pinned by
+  `TestDualStackListenersCoexist`). quic-go does not close a user-supplied UDP conn, so the transport tracks and
+  closes its UDP sockets itself (`TestCloseReleasesSockets`). Dependents already follow the bound list (beacon,
+  global announce, NAT mapping, STUN per bound QUIC family, hole punching); no code change there. Limitation: on an
+  outbound-only host LAN-code pairing has no beacon and invite pairing fails with `no-addresses`. Skipped listeners
+  are not retried until restart. Test hook: `transport.Options.BindHook` (`Node.testListenHook`,
+  `daemonOpts.listenHook`), with `internal/netutil/nettest` errors.
 - **Transport rank** (Phase 3): QUIC 2 > TCP 1 > relay 0. **Duplicate connections** resolve without
   negotiation: the higher rank wins; on equal rank keep the connection *dialed by the smaller DeviceID*. Both
   ends see the same transport, so they agree. When both were dialed by the **same** device (a regular dial
@@ -695,6 +713,9 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   bytes, error?}]` and `autoSources?`. `v1.config.set/unset`, `v1.peers.add/remove` now edit through
   `editConfig` (serialized read-modify-write; no lost updates under concurrent callers).
 
+  v0.2.0 adds (A8): `v1.status` gained `listenErrors` (always an array; `listen` is also always an array, empty when
+  outbound-only), `daemon.started` gained `listenErrors?`, config gained `listen.strict`; see §8.6.
+
   v0.2.0 adds (A1): `peers.Status` gained `features?` (wire features from the peer's hello, absent while
   disconnected or for v0.1.0 peers); `peer.connected` gained `features?`. Additive; no schema version bump.
 
@@ -721,7 +742,7 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   (discovery/relay/exit/admin), reason, target?}`, `admin.request {deviceId, method, allowed, error?}`,
   `circuit.opened`, `circuit.closed {from, to, bytes?}`; milestone 8: `transfer.source {id, deviceId, share?,
   state, reason?}`, `peer.unintroduced` (payload of `peer.introduced`); v0.2.0: `peer.connected` gained
-  `features?`. Types and fields are a
+  `features?`; `daemon.started` gained `listenErrors?` (A8). Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI
@@ -774,6 +795,7 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   | `version` | `1` |
   | `device.name` | hostname (≤64 chars) |
   | `listen.addresses` | `["quic://0.0.0.0:P", "tcp://0.0.0.0:P"]`, P random, persisted at init |
+  | `listen.strict` | `false` (true = exit when a listener cannot bind; read at start) |
   | `discovery.local.{enabled, intervalSeconds, ipv4Group, ipv6Group}` | `true, 30, "239.192.152.149:24827", "[ff12::4c50:3250]:24827"` |
   | `discovery.global` | `[]` (`https://host/?id=<DeviceID>`) |
   | `nat.{stunServers, upnp, natpmp}` | `[], true, true` |
@@ -814,7 +836,7 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   are loopback-only and take seconds). Helpers: `startDaemon` / `startDaemonWith(daemonOpts{mod, paths, …})`,
   `initProfile` (learn a DeviceID before starting), `eventually`, `waitEvent`, `echoTargets`,
   `reserveUDPPorts`, `newLossyUDP` (a loopback UDP relay in front of a QUIC listener that drops a share of
-  packets), `waitTransfer`, `daemonOpts.rate`. Proxy/mesh tests carry `//go:build mesh && proxy`. A `//go:build integration` tag is
+  packets), `waitTransfer`, `daemonOpts.rate`, `daemonOpts.listenHook` (fails binds on purpose). Proxy/mesh tests carry `//go:build mesh && proxy`. A `//go:build integration` tag is
   reserved for future tests that need real networks.
 - Tests needing **fixed or adjacent ports** must use `reserveUDPPorts` (or the same pattern): hold every port
   bound at once, release right before the code under test binds, and pick from [20000, 32000), below the OS

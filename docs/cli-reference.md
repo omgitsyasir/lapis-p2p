@@ -45,7 +45,7 @@ HTTP API runs. `lapis-p2p config path` prints the config location.
 |---|---|
 | `init [--name NAME]` | Create the identity and config (random listen port in [20000, 60000)) |
 | `daemon [--init]` | Run in the foreground; `--json` streams every event as NDJSON |
-| `status` | Device, listeners, NAT, relay, mesh, proxy, peers, forwards, unfinished transfers |
+| `status` | Device, listeners (`Listen:`, plus a `Listen error:` line for each listener that could not bind as configured), NAT, relay, mesh, proxy, peers, forwards, unfinished transfers |
 | `events [-t TYPES]` | Follow events; `-t peer.*,service.denied` filters by type or prefix |
 | `capabilities` | Compiled features, tier, protocol versions |
 | `schema [all\|config\|events\|rpc\|capabilities]` | JSON Schemas for every public contract |
@@ -317,6 +317,9 @@ Envelope `{seq, time, type, data}`; `seq` grows by one per event, and a slow sub
 | services | `services.manifest`, `service.denied`, `forward.failed`, `bridge.dropped` |
 | transfers | `transfer.offered`, `transfer.accepted`, `transfer.progress`, `transfer.source`, `transfer.completed`, `transfer.failed` |
 | host modules | `host.denied`, `admin.request`, `circuit.opened`, `circuit.closed` |
+
+`daemon.started` carries `listenAddresses` (the bound listeners) and, when any listener could not bind as
+configured, `listenErrors` (same shape as in `v1.status`: `{address, reason, message, fallback?}`).
 
 `transfer.source {id, deviceId, share?, state, reason?}` reports each change of a source's state;
 `peer.unintroduced` (same payload as `peer.introduced`) reports a peer removed because its introducer dropped it.

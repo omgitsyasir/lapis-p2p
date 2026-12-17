@@ -43,12 +43,18 @@ func newNode(t *testing.T, name string, listen ...string) *node {
 
 func newNodeFeatures(t *testing.T, name string, features []string, listen ...string) *node {
 	t.Helper()
+	return newNodeMod(t, name, features, nil, listen...)
+}
+
+// newNodeMod is newNodeFeatures with a hook to change the transport Options.
+func newNodeMod(t *testing.T, name string, features []string, mod func(*Options), listen ...string) *node {
+	t.Helper()
 	id, err := identity.Generate()
 	if err != nil {
 		t.Fatal(err)
 	}
 	n := &node{id: id, accepted: make(chan *Conn, 8), trusted: map[identity.DeviceID]bool{}, rejected: make(chan identity.DeviceID, 8)}
-	n.tr, err = New(Options{
+	opts := Options{
 		Identity: id,
 		Listen:   listen,
 		Authorize: func(peer identity.DeviceID, _ bool) error {
@@ -62,7 +68,11 @@ func newNodeFeatures(t *testing.T, name string, features []string, listen ...str
 		OnReject:         func(peer identity.DeviceID, inbound bool, _ string) { n.rejected <- peer },
 		Hello:            func() Hello { return Hello{DeviceName: name, Version: "test", Features: features} },
 		HandshakeTimeout: 5 * time.Second,
-	})
+	}
+	if mod != nil {
+		mod(&opts)
+	}
+	n.tr, err = New(opts)
 	if err != nil {
 		t.Fatal(err)
 	}

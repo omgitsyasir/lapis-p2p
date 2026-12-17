@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/node"
 )
@@ -29,13 +30,28 @@ func (c *StatusCmd) Run(app *App) error {
 	if err := cl.Call(ctx, "v1.status", nil, &st); err != nil {
 		return err
 	}
-	return app.output(st, func(w io.Writer) {
-		fmt.Fprintf(w, "Device:   %s (%s)\n", st.DeviceName, st.DeviceID)
-		fmt.Fprintf(w, "Profile:  %s\nVersion:  %s (%s tier)\nUptime:   %ds\n", st.Profile, st.Version, st.Tier, st.UptimeSeconds)
-		fmt.Fprintf(w, "Control:  %s\n", st.ControlAddress)
-		if st.HTTPAddress != "" {
-			fmt.Fprintf(w, "HTTP API: http://%s\n", st.HTTPAddress)
+	return app.output(st, func(w io.Writer) { printStatus(w, st) })
+}
+
+// printStatus writes the human-readable status.
+func printStatus(w io.Writer, st node.Status) {
+	fmt.Fprintf(w, "Device:   %s (%s)\n", st.DeviceName, st.DeviceID)
+	fmt.Fprintf(w, "Profile:  %s\nVersion:  %s (%s tier)\nUptime:   %ds\n", st.Profile, st.Version, st.Tier, st.UptimeSeconds)
+	fmt.Fprintf(w, "Control:  %s\n", st.ControlAddress)
+	if st.HTTPAddress != "" {
+		fmt.Fprintf(w, "HTTP API: http://%s\n", st.HTTPAddress)
+	}
+	if len(st.Listen) == 0 {
+		fmt.Fprintf(w, "Listen:   none (outbound-only)\n")
+	} else {
+		fmt.Fprintf(w, "Listen:   %s\n", strings.Join(st.Listen, ", "))
+	}
+	for _, e := range st.ListenErrors {
+		fmt.Fprintf(w, "Listen error: %s: %s (%s)", e.Address, e.Reason, e.Message)
+		if e.Fallback != "" {
+			fmt.Fprintf(w, " -> listening on %s", e.Fallback)
 		}
-		fmt.Fprintf(w, "Mesh:     enabled=%v ipv6=%s ipv4=%s\n", st.Mesh.Enabled, st.Mesh.IPv6, st.Mesh.IPv4Candidate)
-	})
+		fmt.Fprintln(w)
+	}
+	fmt.Fprintf(w, "Mesh:     enabled=%v ipv6=%s ipv4=%s\n", st.Mesh.Enabled, st.Mesh.IPv6, st.Mesh.IPv4Candidate)
 }

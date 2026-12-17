@@ -23,10 +23,29 @@ prints the full JSON Schema with descriptions.
 |---|---|---|
 | `device.name` | hostname | shown to peers (≤64 chars) |
 | `listen.addresses` | `["quic://0.0.0.0:P", "tcp://0.0.0.0:P"]` | P random in [20000, 60000), chosen at `init` |
+| `listen.strict` | `false` | `true`: the daemon exits when a listener cannot bind (read at start; see below) |
 | `discovery.local.enabled` | `true` | LAN multicast beacon |
 | `discovery.local.intervalSeconds` | `30` | drops to 2 s while a pairing session is open |
 | `discovery.local.ipv4Group` / `ipv6Group` | `239.192.152.149:24827` / `[ff12::4c50:3250]:24827` | port 21027 is refused |
 | `discovery.global` | `[]` | `https://host/?id=<server DeviceID>` (`stdiscosrv`-compatible) |
+
+#### Dual-stack and failed listeners
+
+`quic://0.0.0.0:P` and `quic://[::]:P` (and the `tcp://` pair) can be listed together: IPv6 wildcard sockets are
+IPv6-only, so both bind the same port. A listener that cannot bind never stops the daemon. If the configured
+non-zero port is busy (`address-in-use`) or forbidden (`permission-denied`), the listener is retried once on an
+ephemeral port. A listener that still cannot bind is skipped, logged and reported in `v1.status` `listenErrors`
+and in `daemon.started` `listenErrors`. With no listener at all the daemon runs outbound-only: it can dial peers
+but announces no addresses (LAN beacon, global announce and NAT mapping simply have nothing to publish).
+
+Each `listenErrors` entry is `{address, reason, message, fallback?}`. `address` is the configured URL, `reason`
+is `address-family-unsupported` (no IPv6 or IPv4 on the host), `address-in-use`, `permission-denied` (privileged
+ports, Windows excluded or exclusive-use ports) or `other`; `message` is the OS text (may be localised, so key on
+`reason`). `fallback` is present only when the listener runs on an ephemeral port instead (the URL actually
+listening, also in `listen`); an entry without it is a listener that is not running. Skipped listeners are not
+retried until the daemon restarts. Set `listen.strict` to `true` to restore the v0.1.0 behaviour: the daemon exits
+when a listener cannot bind even after the ephemeral retry. Invites and LAN pairing codes need at least one bound
+address, so an outbound-only daemon cannot host pairing (`pair.start` in invite mode fails with `no-addresses`).
 
 ### NAT traversal and relays
 
@@ -112,7 +131,7 @@ Pointer: `lapis-p2p config set /extensions/com.example.app '{"theme":"dark"}'`.
 {
   "version": 1,
   "device": { "name": "Home Server" },
-  "listen": { "addresses": ["quic://0.0.0.0:31337", "tcp://0.0.0.0:31337"] },
+  "listen": { "addresses": ["quic://0.0.0.0:31337", "tcp://0.0.0.0:31337", "quic://[::]:31337", "tcp://[::]:31337"], "strict": false },
   "nat": { "stunServers": ["stun.example.net:3478"], "upnp": true, "natpmp": true },
   "relays": ["relay://relay.example.net:22067/?id=<relay DeviceID>"],
   "peers": [

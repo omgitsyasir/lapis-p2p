@@ -88,6 +88,8 @@ type DaemonStartedData struct {
 	HTTPAddress    string `json:"httpAddress,omitempty"`
 	// ListenAddresses are the bound transport URLs (actual ports).
 	ListenAddresses []string `json:"listenAddresses,omitempty"`
+	// ListenErrors lists listeners that could not bind as configured.
+	ListenErrors []ListenError `json:"listenErrors,omitempty" desc:"Listeners that could not bind as configured; omitted when all are up."`
 }
 
 // DaemonStoppingData is the payload of DaemonStopping.
@@ -385,4 +387,20 @@ type CircuitData struct {
 	From  string `json:"from" desc:"Peer that opened the circuit."`
 	To    string `json:"to"`
 	Bytes int64  `json:"bytes,omitempty" desc:"Bytes carried in both directions (circuit.closed)."`
+}
+
+// Reasons a listener could not bind as configured (ListenError.Reason).
+const (
+	ListenReasonFamilyUnsupported = "address-family-unsupported"
+	ListenReasonAddrInUse         = "address-in-use"
+	ListenReasonPermissionDenied  = "permission-denied"
+	ListenReasonOther             = "other"
+)
+
+// ListenError reports a listener that could not bind as configured.
+type ListenError struct {
+	Address  string `json:"address" desc:"The configured listen URL."`
+	Reason   string `json:"reason" enum:"address-family-unsupported,address-in-use,permission-denied,other" desc:"Why the first bind attempt failed. Clients should key on this, not on message."`
+	Message  string `json:"message" desc:"The operating system's error text for the first bind attempt (may be localised)."`
+	Fallback string `json:"fallback,omitempty" desc:"Present only when the configured non-zero port could not be bound and the listener is running on an ephemeral port instead: the URL actually listening. An entry without fallback is a listener that is not running."`
 }

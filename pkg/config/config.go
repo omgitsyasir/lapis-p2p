@@ -53,6 +53,7 @@ type DeviceConfig struct {
 // ListenConfig holds transport listen addresses.
 type ListenConfig struct {
 	Addresses []string `json:"addresses" desc:"quic:// and tcp:// listen URLs. 'lapis-p2p init' replaces port 0 with a persisted random port."`
+	Strict    bool     `json:"strict" desc:"If true, the daemon exits when a listener cannot bind (v0.1.0 behaviour). Default false: the listener is skipped and reported in v1.status listenErrors."`
 }
 
 // DiscoveryConfig configures peer address discovery.

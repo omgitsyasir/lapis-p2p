@@ -279,3 +279,37 @@ func TestServicesValidation(t *testing.T) {
 		t.Fatal(a, b, err)
 	}
 }
+
+func TestListenStrictConfig(t *testing.T) {
+	if Default().Listen.Strict {
+		t.Fatal("strict must default to false")
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := Default()
+	c.Listen.Strict = true
+	if err := Save(path, c); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil || !got.Listen.Strict {
+		t.Fatalf("round trip: strict=%v err=%v", got.Listen.Strict, err)
+	}
+	// A file without the key (written by v0.1.0) loads as false.
+	raw, _ := os.ReadFile(path)
+	raw = bytes.Replace(raw, []byte(`"strict": true`), []byte(`"strict": false`), 1)
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m["listen"].(map[string]any), "strict")
+	raw, _ = json.Marshal(m)
+	os.WriteFile(path, raw, 0o600)
+	if got, err := Load(path); err != nil || got.Listen.Strict {
+		t.Fatalf("old file: strict=%v err=%v", got.Listen.Strict, err)
+	}
+	listen := JSONSchema()["properties"].(map[string]any)["listen"].(map[string]any)
+	s, ok := listen["properties"].(map[string]any)["strict"].(map[string]any)
+	if !ok || s["type"] != "boolean" || s["description"] == "" {
+		t.Fatalf("schema listen.strict = %v", s)
+	}
+}

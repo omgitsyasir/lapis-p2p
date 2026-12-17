@@ -7,6 +7,7 @@
 package node
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -20,6 +21,7 @@ import (
 	"github.com/omgitsyasir/lapis-p2p/pkg/capabilities"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
+	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/pairing"
 	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
 	"github.com/omgitsyasir/lapis-p2p/pkg/services"
@@ -155,6 +157,71 @@ func TestNodeUsesReasonErrors(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+func TestStatusListenErrorsSchema(t *testing.T) {
+	// Round-trip through JSON so the checks see what a client sees.
+	norm := func(v any) map[string]any {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	item := func(schema map[string]any, prop string) map[string]any {
+		props := schema["properties"].(map[string]any)
+		arr, ok := props[prop].(map[string]any)
+		if !ok || arr["type"] != "array" {
+			t.Fatalf("%s is not an array: %v", prop, props[prop])
+		}
+		return arr["items"].(map[string]any)
+	}
+	check := func(it map[string]any) {
+		props := it["properties"].(map[string]any)
+		for _, k := range []string{"address", "reason", "message", "fallback"} {
+			if _, ok := props[k]; !ok {
+				t.Errorf("item missing %q", k)
+			}
+		}
+		enum, _ := props["reason"].(map[string]any)["enum"].([]any)
+		if len(enum) != 4 {
+			t.Errorf("reason enum = %v", enum)
+		}
+		for _, r := range it["required"].([]any) {
+			if r == "fallback" {
+				t.Error("fallback must not be required")
+			}
+		}
+	}
+	m := norm(RPCSchema())["x-methods"].(map[string]any)["v1.status"].(map[string]any)
+	res := m["result"].(map[string]any)
+	if _, ok := res["properties"].(map[string]any)["listen"]; !ok {
+		t.Fatal("status lost listen")
+	}
+	if item(res, "listen")["type"] != "string" {
+		t.Error("listen items are not strings")
+	}
+	check(item(res, "listenErrors"))
+	var data map[string]any
+	for _, v := range norm(events.JSONSchema())["oneOf"].([]any) {
+		p := v.(map[string]any)["properties"].(map[string]any)
+		if p["type"].(map[string]any)["const"] == string(events.DaemonStarted) {
+			data = p["data"].(map[string]any)
+		}
+	}
+	if data == nil {
+		t.Fatal("daemon.started not in the events schema")
+	}
+	check(item(data, "listenErrors"))
+	for _, r := range data["required"].([]any) {
+		if r == "listenErrors" {
+			t.Error("daemon.started listenErrors must be optional")
 		}
 	}
 }

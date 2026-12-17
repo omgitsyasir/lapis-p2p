@@ -267,3 +267,25 @@ func TestUPnPMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestNATNoListenersIsInert(t *testing.T) {
+	port, reqs := pmpGateway(t)
+	svc, cancel, done := runService(t, Options{
+		Sockets: fakeSockets{}, NATPMP: true, UPnP: true,
+		gateway: func() (netip.Addr, error) { return netip.MustParseAddr("127.0.0.1"), nil },
+		pmpPort: port,
+	})
+	time.Sleep(300 * time.Millisecond)
+	if r := reqs(); len(r) != 0 {
+		t.Fatalf("gateway contacted with no listeners: %+v", r)
+	}
+	if len(svc.ExternalAddresses()) != 0 || len(svc.PunchAddrs()) != 0 || len(svc.Mappings()) != 0 {
+		t.Fatalf("not empty: %v %v %v", svc.ExternalAddresses(), svc.PunchAddrs(), svc.Mappings())
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+}

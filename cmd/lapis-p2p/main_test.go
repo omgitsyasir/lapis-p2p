@@ -16,7 +16,9 @@ import (
 	"testing"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
+	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/lapis"
+	"github.com/omgitsyasir/lapis-p2p/pkg/node"
 )
 
 // TestExitCodes pins the CLI's exit-code and JSON-output contract.
@@ -147,5 +149,33 @@ func TestJSONErrorReasonFromDaemon(t *testing.T) {
 	errOut.Reset()
 	if code := run([]string{"transfers", "--json"}, &out, &errOut); code != ExitOK || strings.Contains(out.String(), `"error"`) {
 		t.Fatalf("transfers: exit %d, stdout %q stderr %q", code, out.String(), errOut.String())
+	}
+}
+
+func TestStatusPrintsListenErrors(t *testing.T) {
+	var b bytes.Buffer
+	st := node.Status{Listen: []string{"quic://127.0.0.1:5000"}, ListenErrors: []events.ListenError{
+		{Address: "tcp://[::]:22", Reason: "address-family-unsupported", Message: "no ipv6"},
+		{Address: "quic://0.0.0.0:21", Reason: "address-in-use", Message: "busy", Fallback: "quic://0.0.0.0:5000"},
+	}}
+	printStatus(&b, st)
+	out := b.String()
+	for _, want := range []string{
+		"Listen:   quic://127.0.0.1:5000\n",
+		"Listen error: tcp://[::]:22: address-family-unsupported (no ipv6)\n",
+		"Listen error: quic://0.0.0.0:21: address-in-use (busy) -> listening on quic://0.0.0.0:5000\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	b.Reset()
+	printStatus(&b, node.Status{})
+	if !strings.Contains(b.String(), "Listen:   none (outbound-only)") {
+		t.Errorf("empty listen: %s", b.String())
+	}
+	j, _ := json.Marshal(st)
+	if !strings.Contains(string(j), `"listenErrors":[`) {
+		t.Errorf("json lacks listenErrors: %s", j)
 	}
 }

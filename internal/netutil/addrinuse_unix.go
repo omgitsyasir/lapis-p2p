@@ -17,3 +17,20 @@ import (
 func IsAddrInUse(err error) bool {
 	return errors.Is(err, syscall.EADDRINUSE)
 }
+
+// IsAddrFamilyUnsupported reports whether err says the address family or
+// protocol is not supported (EAFNOSUPPORT, EPROTONOSUPPORT).
+func IsAddrFamilyUnsupported(err error) bool {
+	return errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)
+}
+
+// IsAddrNotAvailable reports whether err is "cannot assign requested address"
+// (EADDRNOTAVAIL).
+func IsAddrNotAvailable(err error) bool {
+	return errors.Is(err, syscall.EADDRNOTAVAIL)
+}
+
+// IsPermissionDenied reports whether err is EACCES or EPERM.
+func IsPermissionDenied(err error) bool {
+	return errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)
+}

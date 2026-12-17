@@ -29,7 +29,8 @@ var errSharedSocket = errors.New("transport: the shared QUIC socket cannot be cl
 // go out from the same port as our QUIC traffic, so NAT mappings match.
 // Non-QUIC packets that arrive before the first ReadFrom call are dropped by
 // quic-go, so start reading before sending requests. It returns nil if there
-// is no such listener.
+// is no such listener (a listener that was skipped, see ListenErrors, is
+// absent from QUICFamilies).
 func (t *Transport) PacketConn(family string) net.PacketConn {
 	t.mu.Lock()
 	defer t.mu.Unlock()

@@ -30,6 +30,7 @@ import (
 	"github.com/hashicorp/yamux"
 	"github.com/quic-go/quic-go"
 
+	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 )
 
@@ -49,19 +50,29 @@ type Options struct {
 	Hello            func() Hello
 	Logger           *slog.Logger
 	HandshakeTimeout time.Duration // default 10s
+	// Strict makes a listener that cannot bind (even on the ephemeral
+	// fallback port) fail New. Default: the listener is skipped and recorded
+	// in ListenErrors.
+	Strict bool
+	// BindHook is called immediately before every real bind attempt with the
+	// Go network name and host:port; a non-nil result counts as that
+	// attempt's error. Tests only.
+	BindHook func(network, hostPort string) error
 }
 
 // Transport listens for and dials peer connections.
 type Transport struct {
 	opts Options
 
-	mu      sync.Mutex
-	quicTr  map[string]*quic.Transport // listener sockets by family: "4", "6", "" (dual stack)
-	dialTr  map[string]*quic.Transport // dial-only sockets, created when no listener fits
-	quicLn  []*quic.Listener
-	tcpLn   []net.Listener
-	addrs   []string
-	closing bool
+	mu         sync.Mutex
+	quicTr     map[string]*quic.Transport // listener sockets by family: "4", "6", "" (dual stack)
+	dialTr     map[string]*quic.Transport // dial-only sockets, created when no listener fits
+	udpConns   []net.PacketConn           // handed to quic.Transport, which does not close them
+	quicLn     []*quic.Listener
+	tcpLn      []net.Listener
+	addrs      []string
+	listenErrs []events.ListenError
+	closing    bool
 }
 
 var quicConfig = &quic.Config{
@@ -102,11 +113,23 @@ func New(opts Options) (*Transport, error) {
 			return nil, err
 		}
 	}
+	if len(t.addrs) == 0 {
+		opts.Logger.Warn("no listeners bound; running outbound-only")
+	}
 	return t, nil
 }
 
+// listen binds one configured address. If the configured non-zero port is busy
+// or forbidden it retries once on an ephemeral port (recording the fallback).
+// A listener that still cannot bind is recorded and skipped, unless Strict is
+// set, in which case the error is returned.
 func (t *Transport) listen(a Addr) error {
 	bind := func(a Addr) error {
+		if t.opts.BindHook != nil {
+			if err := t.opts.BindHook(a.network(), a.HostPort()); err != nil {
+				return err
+			}
+		}
 		switch a.Scheme {
 		case SchemeQUIC:
 			udp, err := net.ListenPacket(a.network(), a.HostPort())
@@ -117,8 +140,10 @@ func (t *Transport) listen(a Addr) error {
 			ln, err := tr.Listen(t.serverTLS(), quicConfig)
 			if err != nil {
 				tr.Close()
+				udp.Close()
 				return err
 			}
+			t.udpConns = append(t.udpConns, udp)
 			fam := a.family()
 			if _, dup := t.quicTr[fam]; !dup {
 				t.quicTr[fam] = tr
@@ -136,16 +161,37 @@ func (t *Transport) listen(a Addr) error {
 		t.addrs = append(t.addrs, a.String())
 		return nil
 	}
+	configured := a
 	err := bind(a)
-	if err != nil && a.Port != 0 {
-		t.opts.Logger.Warn("listen port unavailable, using an ephemeral port", "address", a.String(), "err", err)
+	if err == nil {
+		return nil
+	}
+	le := events.ListenError{Address: configured.String(), Reason: listenReason(err, configured), Message: err.Error()}
+	if a.Port != 0 && retryableOnEphemeral(le.Reason) {
+		t.opts.Logger.Warn("listen port unavailable, using an ephemeral port", "address", configured.String(), "reason", le.Reason, "err", err)
 		a.Port = 0
-		err = bind(a)
+		ferr := bind(a)
+		if ferr == nil {
+			le.Fallback = t.addrs[len(t.addrs)-1]
+			t.listenErrs = append(t.listenErrs, le)
+			return nil
+		}
+		le.Message += "; then ephemeral port also failed: " + ferr.Error()
 	}
-	if err != nil {
-		return fmt.Errorf("transport: listen %s: %w", a, err)
+	if t.opts.Strict {
+		return fmt.Errorf("transport: listen %s: %w", configured, err)
 	}
+	t.listenErrs = append(t.listenErrs, le)
+	t.opts.Logger.Warn("listener skipped", "address", le.Address, "reason", le.Reason, "message", le.Message)
 	return nil
+}
+
+// ListenErrors lists the listeners that could not bind as configured: with
+// Fallback set they run on another port, without they are skipped. Never nil.
+func (t *Transport) ListenErrors() []events.ListenError {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]events.ListenError{}, t.listenErrs...)
 }
 
 func (t *Transport) serverTLS() *tls.Config {
@@ -164,7 +210,7 @@ func (t *Transport) clientTLS(expect identity.DeviceID) *tls.Config {
 func (t *Transport) ListenAddrs() []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return append([]string(nil), t.addrs...)
+	return append([]string{}, t.addrs...)
 }
 
 // Serve accepts connections until ctx is done, calling handle (in its own
@@ -333,6 +379,7 @@ func (t *Transport) transportFor(target *net.UDPAddr) (*quic.Transport, error) {
 		return nil, err
 	}
 	tr := &quic.Transport{Conn: udp}
+	t.udpConns = append(t.udpConns, udp)
 	t.dialTr[fam] = tr
 	return tr, nil
 }
@@ -386,6 +433,9 @@ func (t *Transport) Close() error {
 		for _, tr := range m {
 			tr.Close()
 		}
+	}
+	for _, c := range t.udpConns {
+		c.Close()
 	}
 	return nil
 }

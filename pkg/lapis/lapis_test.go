@@ -233,3 +233,41 @@ func TestReasonOfInProcess(t *testing.T) {
 		t.Fatalf("plain handler error: %v (reason %q)", err, lapis.ReasonOf(err))
 	}
 }
+
+func TestLapisStatusExposesListenErrors(t *testing.T) {
+	healthy := open(t, t.TempDir(), "healthy")
+	st, err := healthy.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ListenErrors == nil || len(st.ListenErrors) != 0 {
+		t.Fatalf("healthy ListenErrors = %#v", st.ListenErrors)
+	}
+
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	cfgAddr := "tcp://" + busy.Addr().String()
+	n, err := lapis.Open(filepath.Join(t.TempDir(), "busy"), lapis.WithDeviceName("busy"), lapis.WithConfig(func(c *lapis.Config) error {
+		loopbackOnly(c)
+		c.Listen.Addresses = []string{cfgAddr}
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("Open with a busy listen port: %v", err)
+	}
+	t.Cleanup(func() { n.Close() })
+	st, err = n.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.ListenErrors) != 1 {
+		t.Fatalf("ListenErrors = %+v", st.ListenErrors)
+	}
+	e := st.ListenErrors[0]
+	if e.Reason != "address-in-use" || e.Address != cfgAddr || e.Fallback == "" || len(st.Listen) != 1 || st.Listen[0] != e.Fallback {
+		t.Fatalf("entry = %+v, listen = %v", e, st.Listen)
+	}
+}
