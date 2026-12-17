@@ -28,17 +28,17 @@ same change.
      per-peer relay rate caps, UDP through the exit node (SOCKS5 UDP ASSOCIATE), a security/concurrency audit
      with regression tests, the `docs/` split, and the tag-triggered release workflow (§11).
 
-  **Ready for release** (the first `vX.Y.Z` tag goes on `release` once the maintainer has reviewed). Milestones 1–7 are
-  committed; milestone 8 was finished on `dev` and may still be uncommitted when you arrive (do not commit or
-  tag unless the maintainer asks). `-race` runs happen in CI only (the Windows dev box has no C compiler).
-- **Next milestone:** §14 (not designed yet).
+  **v0.1.0 is released** (tag on `release`, 654897a). Since 2026-12-16 the repo has its own orchestrator in the
+  Lapis program: it commits through the §10 workflow and pushes to `dev`; tags only on the maintainer's word.
+  `-race` runs happen in CI only (the Windows dev box has no C compiler).
+- **Next milestone:** v0.2.0 (§14); its plan is `lapis-program/contracts/p2p-v0.2.0.md` in the Lapis program folder.
 - **User docs** live in `README.md` (landing page) and `docs/` (architecture, CLI reference, configuration,
   embedding, deployment). Update them in the same change as any user-visible contract.
 - **Where things are:** layout in §5, settled designs in §8, every public contract (RPC, events, CLI, config) in
   §9, conventions + CI in §10, platform gotchas in §12.
 - **Hard rules in one line each:** never touch `_upstream/`; never run `gofmt -w .` (scope to `cmd pkg internal`);
   no hardcoded endpoints; `CGO_ENABLED=0`; go floor 1.26.0; keep the gVisor pin; ask before new dependencies;
-  never rename RPC/event/config fields; don't commit unless asked.
+  never rename RPC/event/config fields; commit only through the §10 workflow.
 
 ---
 
@@ -185,7 +185,11 @@ pkg/node/               composition root for one profile: Init, Open, Run, RPC m
 pkg/lapis/              in-process embedding API over pkg/node (Open(profileDir, opts...), typed methods, Call)
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
+internal/docscheck/     tests: every RPC method, event type and top-level config key is named in docs/
 scripts/build.sh        release builds
+scripts/verify.sh       what CI runs, locally (`just verify`); scripts/check-test-names.sh (new tests ran by name)
+justfile                verify, build, prompt-worker, prompt-auditor, ship-push
+.lapis/                 Planner/Worker/Auditor files (plan.json, change.json, audit.json; git-ignored)
 docs/                   user docs: architecture, cli-reference, configuration, embedding, deployment
 .github/workflows/ci.yml       lint + test matrix + build (also callable: workflow_call)
 .github/workflows/release.yml  on v* tags: ci.yml, then build and publish a GitHub Release
@@ -780,7 +784,21 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Tests needing **fixed or adjacent ports** must use `reserveUDPPorts` (or the same pattern): hold every port
   bound at once, release right before the code under test binds, and pick from [20000, 32000), below the OS
   ephemeral ranges. Never pick `:0` and assume `port+1` is free (§12).
-- Commits follow Conventional Commits. Do not commit unless asked.
+- Commits follow Conventional Commits, with no `Co-Authored-By` trailers. Commit only through the workflow below
+  (or when the maintainer asks).
+
+### Workflow (Planner → Worker → Auditor)
+Every non-trivial change runs on `dev` as three fresh subagents:
+1. **Planner** reads the code and the handover/contract, and writes a file-level plan with the exact tests (by
+   name) to `.lapis/plan.json`. No source edits.
+2. **Worker** implements the plan strictly in scope, updates `docs/` and §9 of this file with any contract
+   change, runs `just verify` until green, and writes `.lapis/change.json` (files, tests added, results). No
+   commit.
+3. **Auditor** reviews `git diff` against plan, change and this file, runs `just verify` itself, checks that every
+   new test appears by name as `--- PASS` in the `go test -v` logs (`scripts/check-test-names.sh`, part of
+   verify), and writes `.lapis/audit.json` `{"verdict": "pass"|"fail", "findings": [...]}`.
+4. On `pass`, `just ship-push "<conventional message>"` re-verifies, clears the `.lapis` files, commits and pushes
+   to `dev`. Flaky tests get a root-cause fix, never a retry.
 
 ### Verification checklist (what CI runs)
 
@@ -791,7 +809,7 @@ ubuntu), **test** matrix `{ubuntu, windows} × {go 1.26.x, stable} × {"", mesh,
 gofmt -l cmd pkg internal              # must print nothing
 go mod tidy -diff
 for t in "" mesh,proxy mesh,proxy,webrtc; do go vet -tags "$t" ./...; GOOS=windows go vet -tags "$t" ./...; done
-go test -count=1 ./... && go test -count=1 -tags mesh,proxy ./...
+go test -count=1 ./... && go test -count=1 -tags mesh,proxy ./...   # just verify runs all of the above
 go test -count=1 -race -tags mesh,proxy ./...     # needs CGO locally
 GOTOOLCHAIN=go1.26.0 go test ./...                # declared minimum
 scripts/build.sh                                  # all tiers × targets
@@ -874,7 +892,15 @@ scripts/build.sh                                  # all tiers × targets
 
 ---
 
-## 14. Next milestone (not designed yet)
+## 14. Next milestone: v0.2.0 / v0.3.0 (planned 2026-12-16, under review)
+
+The plan is `contracts/p2p-v0.2.0.md` in the Lapis program folder; its backlog is the program's
+`handover/p2p-*.md` files. R1a = v0.2.0: peer features in `hello`, app messages, peer lifecycle events, presence
+(`lastSeenAt`), transfer tags + receiver routes, config versions + compare-and-swap + typed shares, typed error
+reasons. R1b = v0.3.0: pairing intent/roles, reusable persistent invites, advertised addresses, scoped roles,
+introducer group join, peer expiry, transfer hygiene, share index. No new dependencies. Each item's settled design
+moves into §8/§9 when it lands. The candidates below predate that plan and remain for later:
+
 
 Milestones 6–8 are done; their decisions are in §8.2, §8.4, §8.8 and §8.9 and their contracts in §9. The tree is
 ready for its first release. Candidates for the next milestone, to settle with the maintainer:

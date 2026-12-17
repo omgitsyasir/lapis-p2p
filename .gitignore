@@ -4,3 +4,7 @@ _upstream/
 /lapis-p2p-*
 /dist/
 .dev-profiles/
+.lapis/plan.json
+.lapis/change.json
+.lapis/audit.json
+.lapis/*.log
