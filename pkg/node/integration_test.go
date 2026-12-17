@@ -246,17 +246,21 @@ func TestLANDiscoveryAndPinning(t *testing.T) {
 		t.Fatal("alice holds a connection to mallory")
 	}
 
-	// Alice lists both LAN devices; only Bob is trusted.
+	// Alice lists both LAN devices; only Bob is trusted. Mallory's rejection
+	// above comes from Mallory dialing Alice, not from Alice hearing Mallory's
+	// beacon, so a lost first beacon delays Mallory's cache entry by up to one
+	// interval (5s): poll instead of reading the cache once.
 	var lan []discovery.Entry
-	if err := alice.c.Call(t.Context(), "v1.discovery.lan", nil, &lan); err != nil {
-		t.Fatal(err)
-	}
 	seen := func(d *daemon) bool {
 		return slices.ContainsFunc(lan, func(e discovery.Entry) bool { return e.DeviceID == d.id() })
 	}
-	if !seen(bob) || !seen(mallory) {
-		t.Fatalf("v1.discovery.lan: %+v", lan)
-	}
+	eventually(t, "alice's LAN cache lists bob and mallory", 15*time.Second, func() bool {
+		lan = nil
+		if err := alice.c.Call(t.Context(), "v1.discovery.lan", nil, &lan); err != nil {
+			t.Fatal(err)
+		}
+		return seen(bob) && seen(mallory)
+	})
 
 	var status Status
 	if err := alice.c.Call(t.Context(), "v1.status", nil, &status); err != nil {
