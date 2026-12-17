@@ -10,9 +10,11 @@
 package peers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"os"
 	"time"
 
@@ -116,6 +118,12 @@ func (m *Manager) saveSeen() {
 		m.mu.Lock()
 		m.seenDirty = true
 		m.mu.Unlock()
-		m.opts.Logger.Warn("saving presence", "path", m.opts.SeenFile, "error", err)
+		// Every wake of Run retries: warn for the first failure only.
+		level := slog.LevelWarn
+		if m.seenFailing {
+			level = slog.LevelDebug
+		}
+		m.opts.Logger.Log(context.Background(), level, "saving presence", "path", m.opts.SeenFile, "error", err)
 	}
+	m.seenFailing = err != nil
 }

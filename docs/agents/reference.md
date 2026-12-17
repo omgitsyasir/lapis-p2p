@@ -296,7 +296,7 @@ go mod tidy -diff
 for t in "" mesh,proxy mesh,proxy,webrtc; do go vet -tags "$t" ./...; GOOS=windows go vet -tags "$t" ./...; done
 go test -count=1 ./... && go test -count=1 -tags mesh,proxy ./...   # just verify runs all of the above
 go test -count=1 -race -tags mesh,proxy ./...     # needs CGO locally
-GOTOOLCHAIN=go1.26.0 go test ./...                # declared minimum
+GOTOOLCHAIN=go1.26.0 go test ./...                # declared minimum (both tag sets)
 scripts/build.sh                                  # all tiers × targets
 ```
 

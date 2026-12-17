@@ -115,7 +115,7 @@ func (v *validator) add(path, format string, args ...any) {
 func (v *validator) listenURL(path, s string) {
 	u, err := url.Parse(s)
 	if err != nil {
-		v.add(path, "invalid URL: %v", err)
+		v.add(path, "invalid URL: %s", urlParseReason(err))
 		return
 	}
 	if u.Scheme != "quic" && u.Scheme != "tcp" {
@@ -123,8 +123,17 @@ func (v *validator) listenURL(path, s string) {
 		return
 	}
 	if _, _, err := splitHostPort(u.Host, true); err != nil {
-		v.add(path, "%v", err)
+		v.add(path, "%s", redactSecrets(err.Error()))
 	}
+}
+
+// urlParseReason is the printable part of a url.Parse error: a *url.Error
+// quotes the whole URL, so only its reason is kept, with tokens redacted.
+func urlParseReason(err error) string {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		err = ue.Err
+	}
+	return redactSecrets(err.Error())
 }
 
 // tokenParam matches a token=<secret> query parameter (relay URLs carry one).
@@ -139,11 +148,7 @@ func redactSecrets(s string) string { return tokenParam.ReplaceAllString(s, "${1
 func (v *validator) urlScheme(path, s string, schemes ...string) {
 	u, err := url.Parse(s)
 	if err != nil {
-		// *url.Error quotes the whole URL; keep only the reason.
-		if ue, ok := errors.AsType[*url.Error](err); ok {
-			err = ue.Err
-		}
-		v.add(path, "invalid URL: %s", redactSecrets(err.Error()))
+		v.add(path, "invalid URL: %s", urlParseReason(err))
 		return
 	}
 	for _, sc := range schemes {

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -414,5 +415,35 @@ func TestSTUNServersLiveRunStopsCleanly(t *testing.T) {
 			t.Fatalf("goroutines %d, was %d before", runtime.NumGoroutine(), before)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// Concurrent changes must never leave the last nat.changed one step stale.
+func TestNATChangedLastEventIsCurrent(t *testing.T) {
+	bus := events.NewBus()
+	sub := bus.Subscribe(64, string(events.NATChanged))
+	defer sub.Close()
+	svc := New(Options{Sockets: fakeSockets{}, Bus: bus})
+	var last []string
+	for round := range 500 {
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Go(func() {
+				ip := netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)})
+				svc.setMappings([]mapping{{method: "upnp", protocol: "udp", external: netip.AddrPortFrom(ip, uint16(round+1))}})
+			})
+		}
+		wg.Wait()
+		for drained := false; !drained; {
+			select {
+			case ev := <-sub.C():
+				last = ev.Data.(events.NATChangedData).ExternalAddresses
+			default:
+				drained = true
+			}
+		}
+		if want := svc.ExternalAddresses(); !slices.Equal(last, want) {
+			t.Fatalf("round %d: last event %v, current %v", round, last, want)
+		}
 	}
 }

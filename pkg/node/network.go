@@ -338,8 +338,16 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 			r.Stack().Close()
 		})
 	}
-	wg.Go(func() { tr.Serve(ctx, handleInbound) })
-	wg.Go(func() { nw.peers.Run(ctx) })
+	// The transport outlives the peer manager: on shutdown peers.Run sends a
+	// close frame on every connection, which needs the sockets. Without it the
+	// other side waits out the idle timeout. Connections that arrive meanwhile
+	// are closed by Attach.
+	trCtx, stopTransport := context.WithCancel(context.WithoutCancel(ctx))
+	wg.Go(func() { tr.Serve(trCtx, handleInbound) })
+	wg.Go(func() {
+		defer stopTransport()
+		nw.peers.Run(ctx)
+	})
 
 	// The control socket already serves: apply what was edited since cfg was
 	// read, which commit could not do while n.net was nil.

@@ -65,11 +65,14 @@ func newTNode(t *testing.T, name string, mods ...func(*tnode, *Options)) *tnode 
 		n.dialer = n.tr
 	}
 	n.m.SetDialer(n.dialer)
+	// As in the node, the transport outlives the manager so that the manager's
+	// close frames are still sent.
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{}, 2)
-	go func() { n.tr.Serve(ctx, n.m.Attach); done <- struct{}{} }()
-	go func() { n.m.Run(ctx); done <- struct{}{} }()
-	n.stop = sync.OnceFunc(func() { cancel(); <-done; <-done })
+	trCtx, trCancel := context.WithCancel(context.Background())
+	served, ran := make(chan struct{}), make(chan struct{})
+	go func() { n.tr.Serve(trCtx, n.m.Attach); close(served) }()
+	go func() { n.m.Run(ctx); close(ran) }()
+	n.stop = sync.OnceFunc(func() { cancel(); <-ran; trCancel(); <-served })
 	t.Cleanup(n.stop)
 	return n
 }

@@ -7,9 +7,12 @@
 package peers
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,10 +84,13 @@ func TestPeerLastSeenConnectRefreshDisconnect(t *testing.T) {
 		t.Fatalf("connected: %+v", s)
 	}
 	first := *s.LastSeenAt
-	f, err := readSeen(t, file)
-	if r := f.Peers[bid.String()]; err != nil || r.LastSeenAt.Before(first) || r.LastAddress != s.LastAddress {
-		t.Fatalf("file %+v, %v", f, err)
-	}
+	// The periodic refresh updates memory before the file, so first may be newer
+	// than what is on disk for a moment.
+	waitFor(t, "file caught up", func() bool {
+		f, err := readSeen(t, file)
+		r := f.Peers[bid.String()]
+		return err == nil && !r.LastSeenAt.Before(first) && r.LastAddress == s.LastAddress
+	})
 	waitFor(t, "refresh", func() bool { return status(t, a.m, bid).LastSeenAt.After(first) })
 
 	// Stopped before it registered the connection, bob would not close it.
@@ -169,5 +175,54 @@ func TestPeerLastSeenCorruptFile(t *testing.T) {
 	f, err := readSeen(t, file)
 	if _, ok := f.Peers[bid.String()]; err != nil || !ok || f.V != seenVersion {
 		t.Fatalf("file %+v, %v", f, err)
+	}
+}
+
+func TestPeerSeenSaveFailureWarnsOnce(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "blocker")
+	var log bytes.Buffer
+	m := New(Options{
+		SeenFile: filepath.Join(blocker, "peers-seen.json"),
+		Logger:   slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	})
+	// save tries one write and returns the level it logged at, if any.
+	save := func() string {
+		t.Helper()
+		log.Reset()
+		m.mu.Lock()
+		m.seenDirty = true
+		m.mu.Unlock()
+		m.saveSeen()
+		_, rest, _ := strings.Cut(log.String(), "level=")
+		level, _, _ := strings.Cut(rest, " ")
+		return level
+	}
+	block := func() {
+		t.Helper()
+		if err := os.RemoveAll(blocker); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	block() // a file where the directory should be
+	for i, want := range []string{"WARN", "DEBUG", "DEBUG"} {
+		if got := save(); got != want {
+			t.Fatalf("failure %d logged %q, want %s", i, got, want)
+		}
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := save(); got != "" {
+		t.Fatalf("successful write logged %q", got)
+	}
+	block()
+	if got := save(); got != "WARN" {
+		t.Fatalf("failure after a success logged %q", got)
 	}
 }

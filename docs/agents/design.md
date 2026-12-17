@@ -164,7 +164,13 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   `{"v":1,"peers":{id:{lastSeenAt,lastAddress}}}`, 0600, atomic; disposable (unreadable or unknown version: warn and
   start empty). Recorded on attach (saved before `peer.connected`), every 5 min per live connection, on detach and at
   shutdown. `SetPeers` only deletes records and marks them dirty (it runs under `node.mu`); `Run` writes. Lock order
-  `seenMu` then `mu`, snapshot taken inside `seenMu`. Status shows the recorded value even while connected.
+  `seenMu` then `mu`, snapshot taken inside `seenMu`. Status shows the recorded value even while connected. While
+  writes fail, only the first failure logs Warn (then Debug until a write succeeds).
+- **Shutdown order.** The transport outlives `peers.Manager.Run`: `Run` sends a close frame on every connection
+  while stopping, so `startNetwork` cancels `Transport.Serve` only after it returns. Otherwise the peer waits out
+  the 45 s idle timeout. Connections arriving in between are closed by `Attach`.
+- **Config at start.** `Node.Run` reloads the config once it holds `daemon.lock`, so an offline edit made after
+  `Open` is kept.
 - **Peer features (v0.2.0, A1).** The hello carries `features`: sorted wire-feature names, the same names as
   `v1.capabilities` features. There is **no separate features control message**: they are known the moment the
   connection attaches. The receiver sanitizes them (`transport.CleanFeatures`: names `[a-z0-9][a-z0-9.-]{0,63}`,
@@ -235,6 +241,7 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   Each QUIC family loop starts its STUN reader lazily (only while the list is non-empty), aborts an in-flight query
   when the list changes, discards results of a stale list generation, re-queries at once, and an empty list drops the
   results and publishes `nat.changed` (also published whenever the list change alters the external address set).
+  Computing, comparing and publishing the address set is serialised, so the last event is never stale.
 - **Port mapping:** NAT-PMP first, then UPnP IGD (SSDP to `239.255.255.250:1900`, a protocol constant, not an
   endpoint), on the default gateway only; 1h leases renewed at half; mappings removed on shutdown. Loopback and
   IPv6-specific listeners are never mapped. UPnP error 725 falls back to a permanent lease. NAT-PMP lifetimes
@@ -438,7 +445,8 @@ format or reason.
 - **Queue** (`pkg/appmsg/queue.go`; sender side only, nothing new on the wire). `<state>/app-queue/<DeviceID>.json`
   (`{v:1, peer, messages[]}`, 0600 in a 0700 dir, `WriteFileAtomic` after **every** change, removed when empty).
   An unreadable file, unknown `v`, another peer's name inside or any invalid message sets the whole file aside as
-  `.corrupt` (the next enqueue would overwrite it). Limits `app.queue` count unexpired messages, bytes = compact
+  `.corrupt` (the next enqueue would overwrite it). A removed peer's file that cannot be deleted is renamed to
+  `.removed`, else emptied, else retried on every sweep and at stop; load never reads `.removed`. Limits `app.queue` count unexpired messages, bytes = compact
   data + topic, read live -> `queue-full`. TTL default 24 h, max 7 d.
   - *When Send queues:* peer not connected (timeout 0: at once and `Peers.Wake`; positive: after `WaitConn`
     gives up), `no receiver`, `rate limited`, `no-ack`, or the same topic already queued for that peer. A refused

@@ -38,6 +38,18 @@ stage vet vet_all
 go test -count=1 -v ./... > "$logs/test.log" 2>&1 && { echo "test: ok"; cat "$logs/test.log" >> "$full"; } || { cat "$logs/test.log" >> "$full"; fail test "$logs/test.log"; }
 go test -count=1 -v -tags mesh,proxy ./... > "$logs/test-mesh.log" 2>&1 && { echo "test (mesh,proxy): ok"; cat "$logs/test-mesh.log" >> "$full"; } || { cat "$logs/test-mesh.log" >> "$full"; fail "test (mesh,proxy)" "$logs/test-mesh.log"; }
 
+# The declared minimum Go (go.mod), as CI's 1.26.x jobs. GOTOOLCHAIN downloads
+# it on first use, so check that first to fail with a clear message.
+min_toolchain() {
+  GOTOOLCHAIN=go1.26.0 go version || {
+    echo "the go1.26.0 toolchain is not available: run 'GOTOOLCHAIN=go1.26.0 go version' once with network access"
+    return 1
+  }
+}
+stage "go1.26.0 toolchain" min_toolchain
+stage "test (go1.26.0)" env GOTOOLCHAIN=go1.26.0 go test -count=1 ./...
+stage "test (go1.26.0, mesh,proxy)" env GOTOOLCHAIN=go1.26.0 go test -count=1 -tags mesh,proxy ./...
+
 if [ "$(go env CGO_ENABLED)" = "1" ] && command -v "$(go env CC)" >/dev/null 2>&1; then
   stage race go test -count=1 -race -tags mesh,proxy ./...
 else
@@ -49,5 +61,7 @@ if scripts/check-test-names.sh "$logs/test.log" "$logs/test-mesh.log" > "$logs/.
 else
   cat "$logs/.names.log" >> "$full"; cat "$logs/.names.log" >&2; exit 1
 fi
+stage build scripts/build.sh
+
 rm -f "$logs/.stage.log" "$logs/.names.log"
 echo "verify: OK"

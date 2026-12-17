@@ -294,6 +294,26 @@ func (n *Node) commit(ctx context.Context, c *config.Config, source string) (str
 	return version, nil
 }
 
+// reloadConfig adopts the config file as it is now, so that an edit made
+// between Open and Run (an offline CLI command) is not overwritten by the next
+// commit. Run calls it once, holding the profile lock and before anything
+// reads the config for a service.
+func (n *Node) reloadConfig() error {
+	if err := n.lockEdit(context.Background()); err != nil {
+		return err
+	}
+	defer n.unlockEdit()
+	cfg, version, err := config.LoadVersioned(n.paths.ConfigFile)
+	if err != nil {
+		return err
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.cfg, n.cfgVersion = cfg, version
+	n.snap.Store(cfg)
+	return nil
+}
+
 // Shutdown asks Run to return. reason is reported in daemon.stopping.
 func (n *Node) Shutdown(reason string) {
 	n.shutdownOnce.Do(func() { n.shutdown <- reason })
@@ -309,6 +329,10 @@ func (n *Node) Run(ctx context.Context) error {
 		return err
 	}
 	defer lock.Release()
+	// Open read the config before this process owned the profile.
+	if err := n.reloadConfig(); err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup

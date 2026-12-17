@@ -341,3 +341,23 @@ func TestValidationDoesNotEchoRelayToken(t *testing.T) {
 		t.Errorf("redactSecrets: %q", got)
 	}
 }
+
+func TestListenURLErrorRedactsToken(t *testing.T) {
+	const secret = "s3cr3t-listen-token"
+	for _, bad := range []string{
+		"quic://0.0.0.0:bad/?token=" + secret,
+		"quic://[::1/?token=" + secret,
+		"quic://%zz/?token=" + secret,
+		"quic://h/?token=" + secret + "\x7f",
+	} {
+		c := Default()
+		c.Listen.Addresses = []string{bad}
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "listen.addresses[0]") {
+			t.Fatalf("%q: %v", bad, err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error echoes the token: %v", err)
+		}
+	}
+}

@@ -66,6 +66,10 @@ type Service struct {
 	stunChanged chan struct{}             // closed and replaced on every effective list change
 	mapped      []mapping                 // UPnP / NAT-PMP
 	lastSent    []string
+
+	// pubMu makes computing, comparing and publishing the addresses one step,
+	// so the last nat.changed is never stale. Taken before mu.
+	pubMu sync.Mutex
 }
 
 // New returns a NAT service; call Run to start it.
@@ -471,6 +475,8 @@ func (s *Service) Mappings() []events.NATMapping {
 
 // publish emits nat.changed when the external address set changed.
 func (s *Service) publish() {
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
 	addrs := s.ExternalAddresses()
 	s.mu.Lock()
 	changed := !slices.Equal(addrs, s.lastSent)

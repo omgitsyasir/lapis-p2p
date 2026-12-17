@@ -129,3 +129,16 @@ func TestPresenceOverRPC(t *testing.T) {
 		t.Fatalf("lastSeenAt description %q (%s)", d, schema)
 	}
 }
+
+// A clean stop closes the connections before the sockets, so the other side
+// learns of it from the close frame and not from the 45s idle timeout.
+func TestCleanStopDisconnectsPeerPromptly(t *testing.T) {
+	alice, bob := startDaemon(t, "alice", false, 0), startDaemon(t, "bob", false, 0)
+	bob.addPeer(t, alice)
+	alice.addPeer(t, bob, bob.addr("quic"))
+	connected(t, alice, bob)
+	bob.stop()
+	eventually(t, "alice sees bob gone", 10*time.Second, func() bool {
+		return !alice.peer(t, bob).State.Connected()
+	})
+}

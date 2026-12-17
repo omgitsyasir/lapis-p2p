@@ -666,3 +666,48 @@ func TestQueueLoadDropsUnconfiguredPeer(t *testing.T) {
 		t.Fatalf("reported twice: %v", got)
 	}
 }
+
+// A removed peer's messages must stay gone when its file cannot be deleted,
+// even if the peer is added again and the daemon restarts.
+func TestQueueDropPeersDeleteFailure(t *testing.T) {
+	fail := errors.New("injected failure")
+	for _, tc := range []struct {
+		name             string
+		rename, truncate bool // whether these work
+	}{
+		{"set aside", true, true},
+		{"emptied", false, true},
+		{"retried", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			peer := identity.DeviceID{1}
+			m := queueManager(t, Options{StateDir: dir})
+			mustQueue(t, m, peer, "a.b", `1`, time.Hour)
+			m.removeFile = func(string) error { return fail }
+			if !tc.rename {
+				m.renameFile = func(string, string) error { return fail }
+			}
+			if !tc.truncate {
+				m.truncateFile = func(string, int64) error { return fail }
+			}
+			m.DropPeers([]identity.DeviceID{peer})()
+			if !tc.truncate {
+				m.sweep() // still failing: the file stays marked
+				if !m.stale[peer] {
+					t.Fatal("failed delete forgotten")
+				}
+				m.removeFile = os.Remove
+				m.sweep()
+			}
+			if len(m.stale) != 0 {
+				t.Fatalf("stale %v", m.stale)
+			}
+			// A restart with the peer configured again.
+			m2 := queueManager(t, Options{StateDir: dir})
+			if got := pendingIDs(m2, peer); len(got) != 0 {
+				t.Fatalf("revived %v", got)
+			}
+		})
+	}
+}

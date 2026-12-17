@@ -304,7 +304,8 @@ without the feature (`peer-unsupported`) are still errors.
 - **Where.** `<state dir>/app-queue/<DeviceID>.json`, one file per destination peer, readable by the owner only.
   Message data is stored **unencrypted**. Every change rewrites that peer's file (up to 4 MiB by default) before
   the call returns, so the queue survives restarts and crashes. A file that cannot be read is renamed to
-  `*.corrupt` and logged, never overwritten.
+  `*.corrupt` and logged, never overwritten. If the file of a removed peer cannot be deleted, it is renamed to
+  `*.removed` (or emptied) so its messages are never sent; delete such a file at will.
 - **Bounds.** Per destination peer, `app.queue.maxMessagesPerPeer` (256) and `app.queue.maxBytesPerPeer` (4 MiB,
   data plus topic); beyond either the send fails with `queue-full`.
 - **Sending.** The queue is flushed when the peer connects, after a new message is queued and every 60 seconds

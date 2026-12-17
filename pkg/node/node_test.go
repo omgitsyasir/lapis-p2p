@@ -220,3 +220,43 @@ func TestA6RPCSchema(t *testing.T) {
 		t.Error("v1.app.send must not take ifVersion")
 	}
 }
+
+func TestRunReloadsConfigEditedAfterOpen(t *testing.T) {
+	p := testPaths(t)
+	initTestProfile(t, p, "alice", false, 0)
+	n, err := Open(Options{Paths: p, NoControlSocket: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(p.ConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Device.Name = "edited-offline"
+	version, err := config.SaveVersioned(p.ConfigFile, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := n.Events().Subscribe(4, string(events.DaemonStarted))
+	defer started.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- n.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-started.C():
+	case err := <-done:
+		done <- err
+		t.Fatalf("Run: %v", err)
+	}
+	if got := n.Config().Device.Name; got != "edited-offline" || n.snap.Load().Device.Name != got || n.ConfigVersion() != version {
+		t.Fatalf("running config %q (version %s, want %s)", got, n.ConfigVersion(), version)
+	}
+	// A later daemon edit keeps the offline one.
+	if _, err := n.EditConfig(ctx, func(c *config.Config) error { c.App.RateLimitPerPeer++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := config.Load(p.ConfigFile); err != nil || saved.Device.Name != "edited-offline" {
+		t.Fatalf("offline edit lost: %v", err)
+	}
+}

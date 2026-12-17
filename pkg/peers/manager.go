@@ -181,6 +181,9 @@ type Manager struct {
 	seen      map[identity.DeviceID]seenRecord
 	seenDirty bool
 	seenMu    sync.Mutex
+	// seenFailing is set while writes fail, to warn only once; guarded by
+	// seenMu.
+	seenFailing bool
 
 	pingID    atomic.Uint64
 	pingMu    sync.Mutex // guards pending and punchAcks

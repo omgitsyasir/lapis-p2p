@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -112,6 +113,12 @@ type Manager struct {
 	// removal must not queue afterwards, even if the peer was added again.
 	removals map[identity.DeviceID]uint64
 	orphans  []orphan // loaded for unconfigured peers; the first sweep reports them
+	// stale are removed peers whose queue file discard could not get rid of.
+	stale map[identity.DeviceID]bool
+	// The file operations of discard; tests make them fail.
+	removeFile   func(path string) error
+	renameFile   func(from, to string) error
+	truncateFile func(path string, size int64) error
 
 	rxMu  sync.Mutex // check + publish + record of a received message is atomic
 	seen  map[identity.DeviceID]*seenSet
@@ -144,13 +151,17 @@ func New(opts Options) *Manager {
 		opts.SendPace = DefaultSendPace
 	}
 	m := &Manager{
-		opts:     opts,
-		pending:  map[string]*pendingAck{},
-		flushing: map[identity.DeviceID]bool{},
-		queue:    map[identity.DeviceID][]queued{},
-		removals: map[identity.DeviceID]uint64{},
-		seen:     map[identity.DeviceID]*seenSet{},
-		limit:    newLimiter(opts.Now),
+		stale:        map[identity.DeviceID]bool{},
+		removeFile:   os.Remove,
+		renameFile:   os.Rename,
+		truncateFile: os.Truncate,
+		opts:         opts,
+		pending:      map[string]*pendingAck{},
+		flushing:     map[identity.DeviceID]bool{},
+		queue:        map[identity.DeviceID][]queued{},
+		removals:     map[identity.DeviceID]uint64{},
+		seen:         map[identity.DeviceID]*seenSet{},
+		limit:        newLimiter(opts.Now),
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.load()
@@ -190,6 +201,7 @@ func (m *Manager) stop() {
 	// Writers check m.ctx under qmu: once qmu was free here, none writes again.
 	m.qmu.Lock()
 	defer m.qmu.Unlock()
+	m.discardStale() // last chance before a restart would load them
 }
 
 // PendingAcks returns the number of sends waiting for an answer (tests).

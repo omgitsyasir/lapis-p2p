@@ -61,6 +61,10 @@ const (
 
 const queueVersion = 1
 
+// removedSuffix marks the queue file of a removed peer that could not be
+// deleted.
+const removedSuffix = ".removed"
+
 // QueueLimits bounds the queue of one destination peer.
 type QueueLimits struct {
 	Messages int
@@ -173,12 +177,8 @@ func (m *Manager) DropPeers(ids []identity.DeviceID) (publish func()) {
 	for _, peer := range ids {
 		m.removals[peer]++
 		msgs := m.queue[peer]
-		if len(msgs) == 0 {
-			continue
-		}
-		if err := m.save(peer, nil); err != nil {
-			m.opts.Logger.Warn("app queue not removed", "peer", peer.Short(), "err", err)
-		}
+		// Even with nothing queued, an earlier failed write may have left a file.
+		m.discard(peer)
 		delete(m.queue, peer)
 		for _, q := range msgs {
 			gone = append(gone, orphan{peer, q.ID, q.Topic})
@@ -190,6 +190,36 @@ func (m *Manager) DropPeers(ids []identity.DeviceID) (publish func()) {
 func (m *Manager) publishDropped(gone []orphan) {
 	for _, g := range gone {
 		m.publishExpired(g.peer, g.id, g.topic, ExpiredPeerRemoved)
+	}
+}
+
+// discard makes sure the queue file of a removed peer is never loaded again:
+// it is deleted or, failing that, set aside or emptied. If all of that fails,
+// sweep and stop try again until a later save replaces the file. qmu is held.
+func (m *Manager) discard(peer identity.DeviceID) {
+	if m.opts.StateDir == "" {
+		return // no queueing, no files
+	}
+	err := m.save(peer, nil)
+	if err == nil {
+		return
+	}
+	path := m.queuePath(peer)
+	if m.renameFile(path, path+removedSuffix) == nil || m.truncateFile(path, 0) == nil {
+		delete(m.stale, peer)
+		m.opts.Logger.Warn("app queue file not deleted, disabled instead", "peer", peer.Short(), "err", err)
+		return
+	}
+	if !m.stale[peer] {
+		m.stale[peer] = true
+		m.opts.Logger.Warn("app queue not removed, will retry", "peer", peer.Short(), "err", err)
+	}
+}
+
+// discardStale retries the files discard could not get rid of. qmu is held.
+func (m *Manager) discardStale() {
+	for peer := range m.stale {
+		m.discard(peer)
 	}
 }
 
@@ -301,6 +331,7 @@ func (m *Manager) sweep() {
 	var expired []orphan
 	now := m.opts.Now()
 	m.qmu.Lock()
+	m.discardStale()
 	dropped := m.orphans
 	m.orphans = nil
 	for _, peer := range m.queuePeers() {
@@ -453,9 +484,10 @@ func (m *Manager) queuePath(peer identity.DeviceID) string {
 func (m *Manager) save(peer identity.DeviceID, msgs []queued) error {
 	path := m.queuePath(peer)
 	if len(msgs) == 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := m.removeFile(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
+		delete(m.stale, peer)
 		return nil
 	}
 	var buf bytes.Buffer
@@ -464,7 +496,11 @@ func (m *Manager) save(peer identity.DeviceID, msgs []queued) error {
 	if err := enc.Encode(queueFile{V: queueVersion, Peer: peer.String(), Messages: msgs}); err != nil {
 		return err
 	}
-	return config.WriteFileAtomic(path, buf.Bytes(), 0o600)
+	if err := config.WriteFileAtomic(path, buf.Bytes(), 0o600); err != nil {
+		return err
+	}
+	delete(m.stale, peer) // the old content is gone
+	return nil
 }
 
 // load reads the queue directory. Expired messages are kept: the first sweep
@@ -483,7 +519,7 @@ func (m *Manager) load() {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".corrupt") {
+		if e.IsDir() || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".corrupt") || strings.HasSuffix(name, removedSuffix) {
 			continue // temporary files and files set aside earlier
 		}
 		stem, ok := strings.CutSuffix(name, ".json")
