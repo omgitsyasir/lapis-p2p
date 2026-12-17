@@ -33,31 +33,45 @@ type ConfigCmd struct {
 	Validate ConfigValidateCmd `cmd:"" help:"Validate a config file (default: the profile's)."`
 }
 
-type ConfigShowCmd struct{}
-
-func (c *ConfigShowCmd) Run(app *App) error { return configGet(app, "") }
-
-type ConfigGetCmd struct {
-	Path string `arg:"" help:"e.g. mesh.enabled or /extensions/com.example.app"`
+type ConfigShowCmd struct {
+	WithVersion bool `name:"with-version" help:"Print {version, value}; the version is what --if-version takes."`
 }
 
-func (c *ConfigGetCmd) Run(app *App) error { return configGet(app, c.Path) }
+func (c *ConfigShowCmd) Run(app *App) error { return configGet(app, "", c.WithVersion) }
 
-func configGet(app *App, path string) error {
+type ConfigGetCmd struct {
+	Path        string `arg:"" help:"e.g. mesh.enabled or /extensions/com.example.app"`
+	WithVersion bool   `name:"with-version" help:"Print {version, value}; the version is what --if-version takes."`
+}
+
+func (c *ConfigGetCmd) Run(app *App) error { return configGet(app, c.Path, c.WithVersion) }
+
+func configGet(app *App, path string, withVersion bool) error {
 	ctx := context.Background()
 	var v any
 	if cl, err := app.dial(ctx); err == nil {
 		defer cl.Close()
-		if err := cl.Call(ctx, "v1.config.get", node.ConfigPathParams{Path: path}, &v); err != nil {
+		var res node.ConfigGetResult
+		out := any(&v)
+		if withVersion {
+			out = &res
+		}
+		if err := cl.Call(ctx, "v1.config.get", node.ConfigGetParams{Path: path, WithVersion: withVersion}, out); err != nil {
 			return err
 		}
+		if withVersion {
+			v = res
+		}
 	} else {
-		cfg, err := loadProfileConfig(app)
+		cfg, version, err := loadProfileVersioned(app)
 		if err != nil {
 			return err
 		}
 		if v, err = cfg.Get(path); err != nil {
 			return &exitErr{code: ExitUsage, kind: "usage", err: err}
+		}
+		if withVersion {
+			v = node.ConfigGetResult{Version: version, Value: v}
 		}
 	}
 	// Values are JSON either way; --json only changes indentation.
@@ -81,6 +95,7 @@ type ConfigSetCmd struct {
 	Value      *string `arg:"" optional:"" help:"JSON, or a plain string. Never trimmed."`
 	ValueStdin bool    `name:"value-stdin" help:"Read the value from stdin (one trailing newline is removed) so it stays out of the process arguments."`
 	ValueFile  string  `name:"value-file" type:"path" help:"Read the value from this file (one trailing newline is removed) so it stays out of the process arguments."`
+	CASFlags
 }
 
 func (c *ConfigSetCmd) Run(app *App) error {
@@ -104,7 +119,7 @@ func (c *ConfigSetCmd) Run(app *App) error {
 		return err
 	}
 	raw := parseConfigValue(value)
-	return configEdit(app, "v1.config.set", node.ConfigSetParams{Path: c.Path, Value: raw},
+	return configEdit(app, "v1.config.set", node.ConfigSetParams{Path: c.Path, Value: raw, ConfigCAS: c.cas()}, c.IfVersion,
 		func(cfg *config.Config) (*config.Config, error) { return cfg.Set(c.Path, raw) })
 }
 
@@ -181,17 +196,43 @@ func trimOneNewline(s string) string {
 
 type ConfigUnsetCmd struct {
 	Path string `arg:""`
+	CASFlags
 }
 
 func (c *ConfigUnsetCmd) Run(app *App) error {
-	return configEdit(app, "v1.config.unset", node.ConfigPathParams{Path: c.Path},
+	return configEdit(app, "v1.config.unset", node.ConfigUnsetParams{Path: c.Path, ConfigCAS: c.cas()}, c.IfVersion,
 		func(cfg *config.Config) (*config.Config, error) { return cfg.Unset(c.Path) })
 }
 
-func configEdit(app *App, method string, params any, edit func(*config.Config) (*config.Config, error)) error {
-	p, err := app.paths()
+// CASFlags is the --if-version flag of the commands that edit the config.
+type CASFlags struct {
+	IfVersion string `name:"if-version" placeholder:"VERSION" help:"Only edit if the config is still at this version (see 'config get --with-version')."`
+}
+
+func (f CASFlags) cas() node.ConfigCAS { return node.ConfigCAS{IfVersion: f.IfVersion} }
+
+func configEdit(app *App, method string, params any, ifVersion string, edit func(*config.Config) (*config.Config, error)) error {
+	res := node.EditOK{OK: true}
+	version, err := editProfile(app, method, params, &res, ifVersion, func(err error) error { return err }, edit)
 	if err != nil {
 		return err
+	}
+	if version != "" {
+		res.ConfigVersion = version
+	}
+	return app.output(res, func(io.Writer) {})
+}
+
+// editProfile makes one config edit: through the daemon when it holds the
+// profile lock (result, if not nil, receives the RPC result), otherwise on
+// config.json under that lock. Offline, ifVersion is checked as the daemon
+// does, edit's error goes through editErr and the saved version is returned;
+// the version is "" when the daemon made the edit.
+func editProfile(app *App, method string, params, result any, ifVersion string, editErr func(error) error,
+	edit func(*config.Config) (*config.Config, error)) (string, error) {
+	p, err := app.paths()
+	if err != nil {
+		return "", err
 	}
 	lock, err := lockfile.Acquire(p.LockFile)
 	switch {
@@ -199,41 +240,46 @@ func configEdit(app *App, method string, params any, edit func(*config.Config) (
 		ctx := context.Background()
 		cl, err := app.dial(ctx)
 		if err != nil {
-			return err
+			return "", err
 		}
 		defer cl.Close()
-		if err := cl.Call(ctx, method, params, nil); err != nil {
-			return err
-		}
+		return "", cl.Call(ctx, method, params, result)
 	case err != nil:
-		return err
-	default:
-		defer lock.Release()
-		cfg, err := loadProfileConfig(app)
-		if err != nil {
-			return err
-		}
-		out, err := edit(cfg)
-		if err != nil {
-			return err
-		}
-		if err := config.Save(p.ConfigFile, out); err != nil {
-			return err
-		}
+		return "", err
 	}
-	return app.output(map[string]bool{"ok": true}, func(io.Writer) {})
+	defer lock.Release()
+	cfg, version, err := loadProfileVersioned(app)
+	if err != nil {
+		return "", err
+	}
+	if err := config.CheckVersion(version, ifVersion); err != nil {
+		return "", node.EditError(err, "")
+	}
+	out, err := edit(cfg)
+	if err != nil {
+		return "", editErr(err)
+	}
+	version, err = config.SaveVersioned(p.ConfigFile, out)
+	return version, node.EditError(err, "")
 }
 
 func loadProfileConfig(app *App) (*config.Config, error) {
+	cfg, _, err := loadProfileVersioned(app)
+	return cfg, err
+}
+
+// loadProfileVersioned is loadProfileConfig that also returns the version of
+// config.json.
+func loadProfileVersioned(app *App) (*config.Config, string, error) {
 	p, err := app.paths()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	cfg, err := config.Load(p.ConfigFile)
+	cfg, version, err := config.LoadVersioned(p.ConfigFile)
 	if isNotExist(err) {
-		return nil, node.ErrNotInitialized
+		return nil, "", node.ErrNotInitialized
 	}
-	return cfg, err
+	return cfg, version, err
 }
 
 type ConfigPathCmd struct{}

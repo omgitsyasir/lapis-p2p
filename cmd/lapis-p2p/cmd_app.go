@@ -181,6 +181,7 @@ type AppTopicsSetCmd struct {
 	Allow      []string `help:"DeviceID allowed to send on the topic; repeatable."`
 	AllTrusted bool     `help:"Allow every trusted peer."`
 	Role       []string `sep:"," enum:"restricted,full,admin" help:"Allow trusted peers whose current role is listed (admin is a role of its own); repeatable."`
+	CASFlags
 }
 
 func (c *AppTopicsSetCmd) Run(app *App) error {
@@ -196,29 +197,38 @@ func (c *AppTopicsSetCmd) Run(app *App) error {
 		return &exitErr{code: ExitUsage, kind: "usage", err: errors.New("give --allow <device-id>, --role <role> or --all-trusted")}
 	}
 	t := config.AppTopicConfig{Topic: c.Topic, Allow: allow, AllowAllTrusted: c.AllTrusted, Roles: c.Role}
-	params := node.AppTopicSetParams{Topic: t.Topic, Allow: t.Allow, AllowAllTrusted: t.AllowAllTrusted, Roles: t.Roles}
-	var out config.AppTopicConfig
-	err := peersEdit(app, "v1.app.topics.set", params, &out, func(cfg *config.Config) (*config.Config, error) {
-		out = t
+	params := node.AppTopicSetParams{Topic: t.Topic, Allow: t.Allow, AllowAllTrusted: t.AllowAllTrusted, Roles: t.Roles, ConfigCAS: c.cas()}
+	var out node.AppTopicEditResult
+	version, err := editProfile(app, "v1.app.topics.set", params, &out, c.IfVersion, rejected, func(cfg *config.Config) (*config.Config, error) {
+		out.AppTopicConfig = t
 		next := cfg.SetAppTopic(t)
 		return next, next.Validate()
 	})
 	if err != nil {
 		return err
 	}
+	if version != "" {
+		out.ConfigVersion = version
+	}
 	return app.output(out, func(w io.Writer) { fmt.Fprintf(w, "Accepting app messages on %s.\n", out.Topic) })
 }
 
 type AppTopicsRemoveCmd struct {
 	Topic string `arg:"" help:"Topic."`
+	CASFlags
 }
 
 func (c *AppTopicsRemoveCmd) Run(app *App) error {
-	err := peersEdit(app, "v1.app.topics.remove", node.AppTopicParams{Topic: c.Topic}, nil, func(cfg *config.Config) (*config.Config, error) {
+	res := node.EditOK{OK: true}
+	params := node.AppTopicRemoveParams{Topic: c.Topic, ConfigCAS: c.cas()}
+	version, err := editProfile(app, "v1.app.topics.remove", params, &res, c.IfVersion, rejected, func(cfg *config.Config) (*config.Config, error) {
 		return cfg.RemoveAppTopic(c.Topic)
 	})
 	if err != nil {
 		return err
 	}
-	return app.output(map[string]bool{"ok": true}, func(w io.Writer) { fmt.Fprintf(w, "No longer accepting app messages on %s.\n", c.Topic) })
+	if version != "" {
+		res.ConfigVersion = version
+	}
+	return app.output(res, func(w io.Writer) { fmt.Fprintf(w, "No longer accepting app messages on %s.\n", c.Topic) })
 }

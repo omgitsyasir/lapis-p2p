@@ -8,6 +8,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -167,5 +168,55 @@ func TestRPCSchema(t *testing.T) {
 		if _, ok := m[name]; !ok {
 			t.Errorf("schema missing %s", name)
 		}
+	}
+}
+
+func TestA6RPCSchema(t *testing.T) {
+	methods := RPCSchema()["x-methods"].(map[string]any)
+	type object struct {
+		Properties map[string]any `json:"properties"`
+	}
+	schema := func(name string) (params, result object) {
+		t.Helper()
+		m, ok := methods[name]
+		if !ok {
+			t.Fatalf("schema lacks %s", name)
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Params object          `json:"params"`
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal(b, &doc); err != nil {
+			t.Fatal(err)
+		}
+		json.Unmarshal(doc.Result, &result) // not an object for list results
+		return doc.Params, result
+	}
+	for _, name := range []string{
+		"v1.config.set", "v1.config.unset", "v1.config.replace", "v1.peers.add", "v1.peers.remove", "v1.peer.role", "v1.peer.set",
+		"v1.services.expose", "v1.services.unexpose", "v1.services.allow", "v1.shares.add", "v1.shares.remove", "v1.shares.allow",
+		"v1.app.topics.set", "v1.app.topics.remove", "v1.exit.use",
+	} {
+		params, result := schema(name)
+		if params.Properties["ifVersion"] == nil {
+			t.Errorf("%s params lack ifVersion", name)
+		}
+		if result.Properties["configVersion"] == nil {
+			t.Errorf("%s result lacks configVersion", name)
+		}
+	}
+	if _, result := schema("v1.status"); result.Properties["configVersion"] == nil {
+		t.Error("v1.status result lacks configVersion")
+	}
+	if params, _ := schema("v1.config.get"); params.Properties["withVersion"] == nil {
+		t.Error("v1.config.get params lack withVersion")
+	}
+	schema("v1.shares.list")
+	if params, _ := schema("v1.app.send"); params.Properties["ifVersion"] != nil {
+		t.Error("v1.app.send must not take ifVersion")
 	}
 }

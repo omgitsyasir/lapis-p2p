@@ -363,3 +363,68 @@ func TestIntroducerHandover(t *testing.T) {
 		return p.IntroducedBy == keeper.id()
 	})
 }
+
+// TestRemoteAdminConfigEdits: typed edits and ifVersion work over an admin
+// session, the admin check still applies, and other roles get nothing.
+func TestRemoteAdminConfigEdits(t *testing.T) {
+	alice := startDaemon(t, "alice", false, 0)
+	bob := startDaemon(t, "bob", false, 0)
+	alice.addPeerNamed(t, bob, "bob")
+	bob.addPeerNamed(t, alice, "alice", alice.addr("quic"))
+	connected(t, alice, bob)
+	dir := t.TempDir()
+	add := ShareAddParams{Name: "a", Path: dir}
+
+	for _, role := range []string{config.RoleRestricted, config.RoleFull} {
+		alice.setRole(t, bob, role)
+		before := alice.n.ConfigVersion()
+		for method, params := range map[string]any{
+			"v1.shares.list":    nil,
+			"v1.shares.add":     add,
+			"v1.shares.allow":   AllowEditParams{Name: "a", Add: []identity.DeviceID{bob.id()}},
+			"v1.shares.remove":  ShareNameParams{Name: "a"},
+			"v1.services.allow": AllowEditParams{Name: "a", Add: []identity.DeviceID{bob.id()}},
+		} {
+			err := bob.remote(t, alice, method, params, nil)
+			if rpcCode(err) != control.CodeForbidden || control.ReasonOf(err) != control.ReasonNotAdmin {
+				t.Fatalf("%s peer, %s: %v", role, method, err)
+			}
+		}
+		if alice.n.ConfigVersion() != before || len(alice.n.Config().Shares) != 0 {
+			t.Fatalf("a %s peer changed the config", role)
+		}
+	}
+
+	alice.setRole(t, bob, config.RoleAdmin)
+	var got versionedConfig
+	if err := bob.remote(t, alice, "v1.config.get", ConfigGetParams{WithVersion: true}, &got); err != nil || got.Version != alice.n.ConfigVersion() {
+		t.Fatalf("remote config.get: %q %v", got.Version, err)
+	}
+	add.IfVersion = got.Version
+	var res ShareEditResult
+	if err := bob.remote(t, alice, "v1.shares.add", add, &res); err != nil || res.ConfigVersion != alice.n.ConfigVersion() {
+		t.Fatalf("remote shares.add: %+v %v", res, err)
+	}
+	source := events.ConfigSourceRemotePrefix + bob.id().String()
+	alice.waitEvent(t, events.ConfigChanged, func(ev events.Event) bool {
+		d := ev.Data.(events.ConfigChangedData)
+		return d.Source == source && d.Version == res.ConfigVersion
+	})
+
+	err := bob.remote(t, alice, "v1.shares.remove", ShareNameParams{Name: "a", ConfigCAS: ConfigCAS{IfVersion: got.Version}}, nil)
+	if rpcCode(err) != control.CodeConflict || control.ReasonOf(err) != control.ReasonVersionMismatch {
+		t.Fatalf("stale remote edit: %v", err)
+	}
+
+	demoted := alice.n.Config()
+	for i := range demoted.Peers {
+		demoted.Peers[i].Role = config.RoleFull
+	}
+	err = bob.remote(t, alice, "v1.config.replace", ConfigReplaceParams{Config: demoted, ConfigCAS: ConfigCAS{IfVersion: res.ConfigVersion}}, nil)
+	if rpcCode(err) != control.CodeForbidden || control.ReasonOf(err) != control.ReasonAdminChangeForbidden {
+		t.Fatalf("remote demotion: %v", err)
+	}
+	if alice.n.ConfigVersion() != res.ConfigVersion || len(alice.n.Config().Admins()) != 1 || len(alice.n.Config().Shares) != 1 {
+		t.Fatal("a rejected remote edit changed the config")
+	}
+}

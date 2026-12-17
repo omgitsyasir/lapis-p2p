@@ -588,7 +588,7 @@ func (h *host) applyIntroductions(c *transport.Conn, m introduceMsg) {
 	lists := maps.Clone(h.introLists)
 	h.mu.Unlock()
 	var added, removed []config.PeerConfig
-	err := h.n.editConfig(context.Background(), "introducer", func(cfg *config.Config) (*config.Config, error) {
+	err := h.n.editConfig(context.Background(), events.ConfigSourceIntroducer, func(cfg *config.Config) (*config.Config, error) {
 		added, removed = nil, nil
 		if p, ok := cfg.Peer(introducer); !ok || !p.Introducer {
 			return nil, errNoChange

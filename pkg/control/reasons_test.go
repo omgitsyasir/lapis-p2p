@@ -248,3 +248,15 @@ func TestReasonConstantsAreCatalogued(t *testing.T) {
 		}
 	}
 }
+
+func TestA6ReasonCodes(t *testing.T) {
+	for reason, data := range map[string][]string{ReasonVersionMismatch: {"currentVersion"}, ReasonExists: nil} {
+		if code, ok := ReasonCode(reason); !ok || code != CodeConflict {
+			t.Errorf("ReasonCode(%s) = %d, %v, want %d", reason, code, ok, CodeConflict)
+		}
+		i := slices.IndexFunc(Reasons(), func(r ReasonInfo) bool { return r.Reason == reason })
+		if i < 0 || !slices.Equal(Reasons()[i].Data, data) {
+			t.Errorf("%s: not catalogued with data %v", reason, data)
+		}
+	}
+}

@@ -303,3 +303,81 @@ func (c *Config) RemoveService(name string) (*Config, error) {
 	out.Services = slices.Delete(out.Services, i, i+1)
 	return out, nil
 }
+
+// Share errors returned by the typed share edits.
+var (
+	ErrShareExists   = errors.New("share already exists")
+	ErrShareNotFound = errors.New("no such share")
+)
+
+func (c *Config) shareIndex(name string) int {
+	return slices.IndexFunc(c.Shares, func(s ShareConfig) bool { return s.Name == name })
+}
+
+// AddShare adds s and returns a copy. A share of the same name is an
+// ErrShareExists unless replace is set, which overwrites it in place.
+func (c *Config) AddShare(s ShareConfig, replace bool) (*Config, error) {
+	s.Allow = append([]identity.DeviceID{}, s.Allow...)
+	out := c.Clone()
+	switch i := out.shareIndex(s.Name); {
+	case i < 0:
+		out.Shares = append(out.Shares, s)
+	case replace:
+		out.Shares[i] = s
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrShareExists, s.Name)
+	}
+	return out, nil
+}
+
+// RemoveShare removes a share by name; it returns a copy.
+func (c *Config) RemoveShare(name string) (*Config, error) {
+	out := c.Clone()
+	i := out.shareIndex(name)
+	if i < 0 {
+		return nil, fmt.Errorf("%w: %q", ErrShareNotFound, name)
+	}
+	out.Shares = slices.Delete(out.Shares, i, i+1)
+	return out, nil
+}
+
+// EditShareAllow adds peers to and removes peers from a share's allow list.
+// Adding a listed peer and removing an unlisted one do nothing. It returns a
+// copy of the config and the edited share.
+func (c *Config) EditShareAllow(name string, add, remove []identity.DeviceID) (*Config, ShareConfig, error) {
+	out := c.Clone()
+	i := out.shareIndex(name)
+	if i < 0 {
+		return nil, ShareConfig{}, fmt.Errorf("%w: %q", ErrShareNotFound, name)
+	}
+	out.Shares[i].Allow = editAllow(out.Shares[i].Allow, add, remove)
+	return out, out.Shares[i], nil
+}
+
+// EditServiceAllow is EditShareAllow for an exposed service.
+func (c *Config) EditServiceAllow(name string, add, remove []identity.DeviceID) (*Config, ServiceConfig, error) {
+	out := c.Clone()
+	i := slices.IndexFunc(out.Services, func(s ServiceConfig) bool { return s.Name == name })
+	if i < 0 {
+		return nil, ServiceConfig{}, fmt.Errorf("%w: %q", ErrServiceNotFound, name)
+	}
+	out.Services[i].Allow = editAllow(out.Services[i].Allow, add, remove)
+	return out, out.Services[i], nil
+}
+
+// editAllow returns a new, non-nil list: list without remove, then the
+// entries of add it does not hold yet.
+func editAllow(list, add, remove []identity.DeviceID) []identity.DeviceID {
+	out := []identity.DeviceID{}
+	for _, id := range list {
+		if !slices.Contains(remove, id) {
+			out = append(out, id)
+		}
+	}
+	for _, id := range add {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}

@@ -61,17 +61,18 @@ A listener that cannot bind does not fail `Open`: `Status.Listen` has the bound 
 
 | Area | Methods |
 |---|---|
-| node | `ID`, `Status`, `Config`, `UpdateConfig`, `Events`, `Call`, `Node` (the underlying `*node.Node`) |
+| node | `ID`, `Status`, `Config`, `ConfigVersion`, `EditConfig`, `UpdateConfig`, `Events`, `Call`, `Node` (the underlying `*node.Node`) |
 | peers | `AddPeer`, `RemovePeer`, `Peers`, `SetRole`, `SetPeer`, `Permissions`, `WaitConnected`, `Remote` (admin client on a peer) |
 | pairing | `StartPairing`, `AcceptPairing` |
-| services | `Expose`, `Unexpose`, `Connect`, `Disconnect`, `DialService` |
+| services | `Expose`, `Unexpose`, `AllowService`, `Connect`, `Disconnect`, `DialService` |
+| shares | `Shares`, `AddShare`, `RemoveShare`, `AllowShare` |
 | transfers | `Send`, `Pull`, `PullFrom`, `AddSources`, `Transfers`, `ApproveTransfer`, `CancelTransfer`, `WaitTransfer` |
 | exit | `UseExit`, `DialExit` |
 
 Everything else is available through `n.Call(ctx, "v1.…", params, &result)`.
 
 **Errors.** Methods that map to an RPC call (`Call` and the typed wrappers around it, such as `Status`, `AddPeer`,
-`Connect`, `Send`, `CancelTransfer`) return `*lapis.RPCError` (use `errors.As`); `UpdateConfig`, `WaitConnected`,
+`Connect`, `Send`, `CancelTransfer`) return `*lapis.RPCError` (use `errors.As`); `EditConfig`, `UpdateConfig`, `WaitConnected`,
 `DialService`, `DialExit` and `WaitTransfer` return plain errors. For an `RPCError`: `Code` is a
 `control.Code*` value and `lapis.ReasonOf(err)` returns the machine-readable `data.reason` (catalogue in the
 [CLI reference](cli-reference.md#error-reasons); `control.DetailOf(err, "feature")` reads extras). In-process calls
@@ -83,6 +84,14 @@ if _, err := n.Connect(ctx, lapis.ConnectOptions{Peer: peer, Service: "web", Lis
 	// pick another port and retry
 }
 ```
+
+**Editing the config.** `n.EditConfig(ctx, func(c *lapis.Config) error { ... })` changes a copy of the config,
+then validates, saves and applies it as one atomic step, so no concurrent edit (RPC, pairing, introducer) is lost.
+An error from the function is returned unchanged and nothing is saved; an invalid result has reason `invalid`.
+The function runs under the config edit lock: keep it quick and do not edit the config through the node from
+inside it (such a call waits until its `ctx` ends, forever without a deadline). `UpdateConfig` is the same method
+under its older name. `n.ConfigVersion()` is the current config version, also carried by `config.changed` and
+accepted as `ifVersion` by the `v1.config.*` and typed edit methods (see the [CLI reference](cli-reference.md)).
 
 **App messages.** Small JSON messages to a paired peer, on topics the peer has allowed:
 

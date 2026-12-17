@@ -38,6 +38,7 @@ func printStatus(w io.Writer, st node.Status) {
 	fmt.Fprintf(w, "Device:   %s (%s)\n", st.DeviceName, st.DeviceID)
 	fmt.Fprintf(w, "Profile:  %s\nVersion:  %s (%s tier)\nUptime:   %ds\n", st.Profile, st.Version, st.Tier, st.UptimeSeconds)
 	fmt.Fprintf(w, "Control:  %s\n", st.ControlAddress)
+	fmt.Fprintf(w, "Config version: %s\n", st.ConfigVersion)
 	if st.HTTPAddress != "" {
 		fmt.Fprintf(w, "HTTP API: http://%s\n", st.HTTPAddress)
 	}

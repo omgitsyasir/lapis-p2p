@@ -16,8 +16,8 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   `\\.\pipe\lapis-p2p-<sha256(configDir)[:16 hex]>-<profile>`.
 - Files: `config.json` (0600), `cert.pem`, `key.pem` (0600), `api-token` (0600), `daemon.lock`, and
   `state/http-address` (written while the HTTP API runs, removed on stop).
-- **One daemon per profile**, enforced by `daemon.lock` (flock/LockFileEx). The CLI's offline `config set/unset`
-  takes the same lock. If the daemon holds it, the edit goes through RPC instead so the daemon applies and
+- **One daemon per profile**, enforced by `daemon.lock` (flock/LockFileEx). The CLI's offline config edits
+  take the same lock. If the daemon holds it, the edit goes through RPC instead so the daemon applies and
   announces it.
 
 ### Control socket
@@ -53,17 +53,22 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   | `v1.methods` | – | method names |
   | `v1.status` | – | `deviceId, deviceName, profile, version, tier, startedAt, uptimeSeconds, controlAddress, httpAddress?, listen` (bound URLs, real ports)`, lanDiscovery, peersConnected, peersTotal, mesh, externalAddresses, natMappings, relay?, globalDiscovery, pairingSessions, meshRunning, proxyAddress?, forwards` |
   | `v1.capabilities` | – | compiled features + tier |
-  | `v1.config.get` / `set` / `unset` / `replace` | `{path}` / `{path, value}` / `{path}` / `{config}` | dotted path or JSON Pointer |
+  | `v1.config.get` / `set` / `unset` / `replace` | `{path?, withVersion?}` / `{path, value, ifVersion?}` / `{path, ifVersion?}` / `{config, ifVersion?}` | dotted path or JSON Pointer; `get` returns the value, or `{version, value}`; edits return `{ok, configVersion}` |
   | `v1.daemon.shutdown` | – | |
   | `v1.events.subscribe` / `unsubscribe` | `{types?, buffer?}` | then `v1.event` notifications |
-  | `v1.peers.list` / `add` / `remove` / `ping` | `add {deviceId, name?, addresses?, autoAccept?}`; others `{deviceId}` | `peers.Status` |
+  | `v1.peers.list` / `add` / `remove` / `ping` | `add {deviceId, name?, addresses?, autoAccept?, ifVersion?}`; `remove {deviceId, ifVersion?}`; `ping {deviceId}` | `peers.Status` (`add` + `configVersion`); `remove` `{ok, configVersion}` |
   | `v1.discovery.lan` / `v1.discovery.global` | – | cache / server state |
   | `v1.pair.start` | `{mode: "code"\|"invite", ttlSeconds?}` | session (code or invite) |
   | `v1.pair.accept` | `{code, name?}` (short code or invite URI) | the new peer's status; `-32004` on wrong code |
   | `v1.pair.list` / `v1.pair.cancel` | – / `{sessionId}` | |
   | `v1.services.list` | – | `{exposed: [ServiceConfig], available: [{deviceId, name?, services: [{name, protocols, port, count}]}], forwards: [ForwardStatus]}` |
-  | `v1.services.expose` | `{name, target, protocols?, allow?, allowAllTrusted?}` | replaces a service of the same name |
-  | `v1.services.unexpose` | `{name}` | |
+  | `v1.services.expose` | `{name, target, protocols?, allow?, allowAllTrusted?, mode?, ifVersion?}` | `ServiceConfig` + `configVersion`; replaces a service of the same name |
+  | `v1.services.unexpose` | `{name, ifVersion?}` | `{ok, configVersion}` |
+  | `v1.services.allow` | `{name, add?, remove?, ifVersion?}` | `ServiceConfig` + `configVersion` |
+  | `v1.shares.list` | – | `[ShareConfig {name, path, allow, allowAllTrusted?}]` |
+  | `v1.shares.add` | `{name, path (absolute), allow?, allowAllTrusted?, replace?, ifVersion?}` | `ShareConfig` + `configVersion`; `exists` unless `replace` (upsert, keeps the position) |
+  | `v1.shares.remove` | `{name, ifVersion?}` | `{ok, configVersion}`; `not-found` |
+  | `v1.shares.allow` | `{name, add?, remove?, ifVersion?}` | `ShareConfig` + `configVersion`; `not-found` |
   | `v1.services.connect` | `{peer, service, protocols?, listen?, persist?, connectTimeoutSeconds?}` | `ForwardStatus {id, peer, service, protocols, listen, persisted, activeConnections, error?}`; `-32002` if the port is busy |
   | `v1.services.disconnect` | `{id}` (= the forward's listen address) | also removes a persisted forward from config |
   | `v1.bridges.list` | – | `[{name, port, active, error?, sent, received}]` |
@@ -113,6 +118,26 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   `[{id, peer, topic, bytes, createdAt, expiresAt}]` (oldest first); `v1.app.cancel {id}` -> `{ok}` (`not-found`
   for an unknown, expired or delivered id). State file `<state>/app-queue/<DeviceID>.json`. Additive.
 
+  v0.2.0 adds (A6, §8.11): config versions (16 lowercase hex: BLAKE3 of `config.json`'s bytes) and
+  compare-and-swap. `v1.status` gained `configVersion`; `v1.config.get` gained `withVersion?` -> `{version, value}`;
+  `v1.config.set/unset/replace` gained `ifVersion?` and `configVersion` in the result. A stale `ifVersion` is
+  `-32002` `version-mismatch` with `data.currentVersion`; a malformed one is `invalid`; absent or `""` skips the
+  check. `config.changed` gained `version`, and its `source` is an open string (no enum): `rpc`, `init`, `pairing`,
+  `introducer`, `remote:<DeviceID>`, `expiry` (later). Go: `node.ConfigCAS`, `node.ConfigVersioned`,
+  `Node.EditConfig`, `Node.ConfigVersion`, `lapis.Node.EditConfig/ConfigVersion`, `events.ConfigSource*`,
+  `events.KnownConfigSource`, `config.VersionOf/LoadVersioned/SaveVersioned/CheckVersion`. Additive.
+  Also exported, so the offline CLI checks edits like the daemon does: `node.CheckName`, `node.AllowEditParams.Check`,
+  `node.EditError`.
+
+  Typed edits (A6): new `v1.shares.list/add/remove/allow` and `v1.services.allow`; `ifVersion?` and a
+  `configVersion` result field on `v1.peers.add/remove`, `v1.peer.role/set`, `v1.services.expose/unexpose/allow`,
+  `v1.shares.add/remove/allow`, `v1.app.topics.set/remove` and `v1.exit.use` (not on `v1.services.connect` /
+  `disconnect`, whose persisted writes still change the version). `allow`'s `add`/`remove` take full DeviceIDs
+  (paired or not), adding a listed or removing an unlisted one changes nothing, both empty or an ID in both is
+  `invalid`. New reason `exists` (-32002). A remote admin has the same access as to `v1.config.set`. Go:
+  `lapis.Node.Shares/AddShare/RemoveShare/AllowShare/AllowService`, `config.AddShare/RemoveShare/EditShareAllow/
+  EditServiceAllow`, `ErrShareExists`, `ErrShareNotFound`. Additive.
+
   Embedders may add methods via `Node.Mux()` in their own `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
@@ -124,7 +149,8 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
 ### Events (`pkg/events`)
 - Envelope `{seq, time, type, data}`. `seq` increases by one per published event; a gap means the subscriber was
   slow. A slow subscriber then gets `events.dropped {count}` (seq 0) before its next event. Publish never blocks.
-- Current types: `daemon.started` (now with `listenAddresses`), `daemon.stopping`, `config.changed`,
+- Current types: `daemon.started` (now with `listenAddresses`), `daemon.stopping`, `config.changed {source,
+  version}` (`source` is open, see the A6 paragraph above),
   `events.dropped`, `peer.discovered` (`source`: `lan`/`global`), `peer.lost`, `peer.connected` (`transport`:
   `quic`/`tcp`/`relay`, `upgrade`), `peer.disconnected`, `peer.rejected`; Phase 3: `nat.changed`,
   `relay.joined`, `relay.left`, `pair.started`, `pair.succeeded`, `pair.failed` (`final` = the session or
@@ -144,7 +170,13 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
 - Commands: `init [--name]`, `daemon [--init]`, `status`, `config show|get <path>|set <path> [<value>] [--value-stdin|--value-file <path>]|unset
   <path>|path|validate [<file>]`, `peers [list] | add <device-id> [--name] [--addr ...] [--no-discovery]
   [--auto-accept] | remove <device-id>`, `events [-t types,prefix.*]`, `pair [--invite] [--ttl 10m] [--no-wait]`,
-  `accept <code-or-invite> [--name]`, `capabilities`, `schema [all|config|events|rpc|capabilities]`, `version`. `pair` waits for the outcome (Ctrl-C
+  `accept <code-or-invite> [--name]`, `capabilities`, `schema [all|config|events|rpc|capabilities]`, `version`. A6: `config show|get --with-version` prints
+  `{version, value}`; `config set|unset`, `app topics set|remove`, `shares add|remove|allow` and `services allow` take
+  `--if-version V` and return `configVersion` (`config set|unset`: `{ok, configVersion}`), with the same checks, reasons
+  and exit codes through the daemon or offline (version-mismatch and exists exit 1; invalid and not-found exit 8).
+  `shares [list] | add <name> <path> [--allow id ...] [--all-trusted] [--replace] | remove <name> | allow <name>
+  [--add id ...] [--remove id ...]` and `services [list] | allow <name> [--add id ...] [--remove id ...]` are
+  daemon-or-offline. `status` prints `Config version:`. `pair` waits for the outcome (Ctrl-C
   cancels the session) and exits 5 on failure; with `--json` it prints the session object, then the outcome.
   `accept` is a top-level verb for pairing; a later transfer "accept" must use a different name or a subcommand.
   Services: `expose --name --target host:port[-last] [--proto tcp,udp] (--allow <id>... | --allow-all-trusted)`,

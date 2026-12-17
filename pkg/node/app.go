@@ -65,6 +65,19 @@ type AppTopicSetParams struct {
 	Allow           []identity.DeviceID `json:"allow,omitempty" desc:"Peers allowed to send on the topic."`
 	AllowAllTrusted bool                `json:"allowAllTrusted,omitempty" desc:"Allow every trusted peer."`
 	Roles           []string            `json:"roles,omitempty" desc:"Allow every trusted peer with one of these current roles (restricted, full, admin)."`
+	ConfigCAS
+}
+
+// AppTopicRemoveParams are the parameters of v1.app.topics.remove.
+type AppTopicRemoveParams struct {
+	Topic string `json:"topic"`
+	ConfigCAS
+}
+
+// AppTopicEditResult is the result of v1.app.topics.set.
+type AppTopicEditResult struct {
+	config.AppTopicConfig
+	ConfigVersioned
 }
 
 // AppTopicParams names a topic.
@@ -149,19 +162,22 @@ func (n *Node) appCancel(_ context.Context, p AppCancelParams) (OK, error) {
 	return OK{true}, nil
 }
 
-func (n *Node) appTopicSet(ctx context.Context, p AppTopicSetParams) (config.AppTopicConfig, error) {
+func (n *Node) appTopicSet(ctx context.Context, p AppTopicSetParams) (AppTopicEditResult, error) {
 	if !apptopic.Valid(p.Topic) {
-		return config.AppTopicConfig{}, errInvalid("topic must match ^[a-z0-9][a-z0-9.-]{0,63}$")
+		return AppTopicEditResult{}, errInvalid("topic must match ^[a-z0-9][a-z0-9.-]{0,63}$")
 	}
 	if len(p.Allow) == 0 && !p.AllowAllTrusted && len(p.Roles) == 0 {
-		return config.AppTopicConfig{}, errInvalid("a topic must allow someone (allow, allowAllTrusted or roles); use v1.app.topics.remove to revoke it")
+		return AppTopicEditResult{}, errInvalid("a topic must allow someone (allow, allowAllTrusted or roles); use v1.app.topics.remove to revoke it")
 	}
 	t := config.AppTopicConfig{Topic: p.Topic, Allow: slices.Clone(p.Allow), AllowAllTrusted: p.AllowAllTrusted, Roles: slices.Clone(p.Roles)}
 	if t.Allow == nil {
 		t.Allow = []identity.DeviceID{}
 	}
-	err := n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.SetAppTopic(t), nil })
-	return t, err
+	version, err := n.editTyped(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) { return c.SetAppTopic(t), nil })
+	if err != nil {
+		return AppTopicEditResult{}, err
+	}
+	return AppTopicEditResult{AppTopicConfig: t, ConfigVersioned: ConfigVersioned{ConfigVersion: version}}, nil
 }
 
 func appMethods(n *Node) []control.Method {
@@ -170,9 +186,8 @@ func appMethods(n *Node) []control.Method {
 		control.Typed("v1.app.pending", "Queued app messages, oldest first.", n.appPending),
 		control.Typed("v1.app.cancel", "Remove a queued app message (one being sent right now may still arrive).", n.appCancel),
 		control.Typed("v1.app.topics.set", "Accept app messages on a topic from the listed peers and roles; replaces the topic's entry.", n.appTopicSet),
-		control.Typed("v1.app.topics.remove", "Stop accepting app messages on a topic.", func(ctx context.Context, p AppTopicParams) (OK, error) {
-			err := n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.RemoveAppTopic(p.Topic) })
-			return OK{err == nil}, err
+		control.Typed("v1.app.topics.remove", "Stop accepting app messages on a topic.", func(ctx context.Context, p AppTopicRemoveParams) (EditOK, error) {
+			return n.editOK(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) { return c.RemoveAppTopic(p.Topic) })
 		}),
 		control.Typed("v1.app.topics.list", "Topics this device accepts app messages on.", func(context.Context, struct{}) ([]config.AppTopicConfig, error) {
 			return slices.Clone(n.Config().App.Topics), nil

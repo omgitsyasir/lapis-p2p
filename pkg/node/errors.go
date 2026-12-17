@@ -30,6 +30,7 @@ func mapError(err error) *control.Error {
 	}
 	var unsupported *peers.UnsupportedError
 	var field *config.FieldError
+	var stale *config.VersionMismatchError
 	reason := ""
 	switch {
 	case errors.Is(err, capabilities.ErrNotCompiled):
@@ -84,10 +85,16 @@ func mapError(err error) *control.Error {
 		reason = control.ReasonHostUnreachable
 	case errors.Is(err, services.ErrForwardNotFound):
 		reason = control.ReasonNotFound
+	case errors.Is(err, config.ErrShareExists):
+		reason = control.ReasonExists
+	case errors.Is(err, config.ErrShareNotFound):
+		reason = control.ReasonNotFound
 	case errors.Is(err, config.ErrPeerExists):
 		reason = control.ReasonPeerExists
 	case errors.Is(err, config.ErrPeerNotFound), errors.Is(err, config.ErrServiceNotFound), errors.Is(err, config.ErrPathNotFound):
 		reason = control.ReasonNotFound
+	case errors.As(err, &stale):
+		return control.ReasonError(control.ReasonVersionMismatch, "%v", err).WithData("currentVersion", stale.Current).WithCause(err)
 	case errors.As(err, &field):
 		reason = control.ReasonInvalid
 	case netutil.IsAddrInUse(err):
@@ -114,6 +121,12 @@ func fail(err error, fallback string) error {
 	}
 	return err
 }
+
+// EditError maps the error of a config edit made outside the daemon (the CLI's
+// offline path) to the RPC error the daemon would return. fallback is the
+// reason for an unrecognised error: control.ReasonInvalid for a rejected edit,
+// "" (returned unchanged) for version and save errors.
+func EditError(err error, fallback string) error { return fail(err, fallback) }
 
 func errNotRunning() error {
 	return control.ReasonError(control.ReasonNotRunning, "networking is not running")

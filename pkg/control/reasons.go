@@ -34,6 +34,10 @@ const (
 	ReasonUnsupportedTransport = "unsupported-transport"
 	ReasonAlreadySubscribed    = "already-subscribed"
 
+	// Config.
+	ReasonVersionMismatch = "version-mismatch"
+	ReasonExists          = "exists"
+
 	// Peers.
 	ReasonPeerNotConnected = "peer-not-connected"
 	ReasonPeerUnsupported  = "peer-unsupported"
@@ -89,6 +93,8 @@ var reasonCatalogue = []ReasonInfo{
 	{Reason: ReasonWrongState, Code: CodeConflict, Description: "The object exists but its current state does not allow the operation."},
 	{Reason: ReasonAlreadyPaired, Code: CodeConflict, Description: "This device already trusts the device that issued the invite."},
 	{Reason: ReasonAlreadySubscribed, Code: CodeConflict, Description: "The connection already has an event subscription."},
+	{Reason: ReasonVersionMismatch, Code: CodeConflict, Description: "The config changed since the version given in ifVersion; data.currentVersion is the current one.", Data: []string{"currentVersion"}},
+	{Reason: ReasonExists, Code: CodeConflict, Description: "An object with this name already exists (use replace to overwrite)."},
 	{Reason: ReasonWrongCode, Code: CodeAuthFailed, Description: "The pairing code or invite secret is wrong."},
 	{Reason: ReasonHostNotFound, Code: CodeAuthFailed, Description: "No device on the LAN advertises this pairing code."},
 	{Reason: ReasonHostUnreachable, Code: CodeAuthFailed, Description: "No address of the pairing host could be reached."},

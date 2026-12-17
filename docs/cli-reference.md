@@ -46,7 +46,7 @@ HTTP API runs. `lapis-p2p config path` prints the config location.
 |---|---|
 | `init [--name NAME]` | Create the identity and config (random listen port in [20000, 60000)) |
 | `daemon [--init]` | Run in the foreground; `--json` streams every event as NDJSON |
-| `status` | Device, listeners (`Listen:`, plus a `Listen error:` line for each listener that could not bind as configured), NAT, relay, mesh, proxy, peers, forwards, unfinished transfers |
+| `status` | Device, config version, listeners (`Listen:`, plus a `Listen error:` line for each listener that could not bind as configured), NAT, relay, mesh, proxy, peers, forwards, unfinished transfers |
 | `events [-t TYPES]` | Follow events; `-t peer.*,service.denied` filters by type or prefix |
 | `capabilities` | Compiled features, tier, protocol versions |
 | `schema [all\|config\|events\|rpc\|capabilities]` | JSON Schemas for every public contract |
@@ -56,10 +56,10 @@ HTTP API runs. `lapis-p2p config path` prints the config location.
 
 | Command | Purpose |
 |---|---|
-| `config show` | The whole config |
-| `config get <path>` | One value |
-| `config set <path> [<value>] [--value-stdin \| --value-file <path>]` | Set a value; `<value>` is JSON, anything else is stored as a string |
-| `config unset <path>` | Remove a value (back to its default) |
+| `config show [--with-version]` | The whole config |
+| `config get <path> [--with-version]` | One value |
+| `config set <path> [<value>] [--value-stdin \| --value-file <path>] [--if-version V]` | Set a value; `<value>` is JSON, anything else is stored as a string |
+| `config unset <path> [--if-version V]` | Remove a value (back to its default) |
 | `config path` | Where the config file is |
 | `config validate [<file>]` | Validate the profile's config or another file |
 
@@ -78,6 +78,18 @@ printf '%s' 'relay://relay.example.net:22067/?id=<DeviceID>&token=<token>' | lap
 
 Paths are dotted (`mesh.enabled`, `peers.0.name`, `bridges.-` appends) or JSON Pointers
 (`/extensions/com.example.app`, for keys containing dots).
+
+**Config versions.** `--with-version` prints `{"version", "value"}`, where `version` is that of the whole config.
+`--if-version V` makes the edit only if the config is still at that version: otherwise nothing is saved and the command
+exits 1 with reason `version-mismatch` (a malformed version exits 8, reason `invalid`). It works the same with the
+daemon running or stopped. `config set` and `config unset` print `{"ok": true, "configVersion"}` with `--json`; the
+`shares`, `services allow` and `app topics` edits return `configVersion` too. `peers`, `peer role/set`,
+`expose`/`unexpose` and `exit` have no `--if-version` (their RPC methods take `ifVersion`).
+
+```sh
+lapis-p2p config get device.name --with-version --json   # {"version":"<V>","value":"Home Server"}
+lapis-p2p config set device.name Server --if-version <V> --json
+```
 
 ### Peers and pairing
 
@@ -102,7 +114,8 @@ and exits 5 if pairing fails.
 |---|---|
 | `expose --name N --target HOST:PORT[-LAST] [--proto tcp,udp] [--mode stream\|datagram] (--allow ID … \| --allow-all-trusted)` | Expose a local service (≤256 ports) |
 | `unexpose <name>` | Stop exposing; open connections that lose access close |
-| `services` | Your exposed services, what peers offer you, and your forwards |
+| `services [list]` | Your exposed services, what peers offer you, and your forwards |
+| `services allow <name> [--add ID …] [--remove ID …] [--if-version V]` | Edit an exposed service's allow list; connections no longer permitted close |
 | `connect <peer> <service> [--listen ADDR] [--proto tcp,udp] [--persist] [--timeout 30s] [--mode stream\|datagram]` | Forward a loopback port to a peer's service |
 | `disconnect <id>` | Close a forward (the ID is its listen address); also removes a persisted one |
 | `exit use <peer\|off>` | Send proxy traffic outside the mesh through this peer |
@@ -115,6 +128,10 @@ A `--persist` forward whose port cannot be bound is saved and retried every 30 s
 
 | Command | Purpose |
 |---|---|
+| `shares [list]` | Files and directories peers may pull |
+| `shares add <name> <path> [--allow ID …] [--all-trusted] [--replace] [--if-version V]` | Share an absolute path; an existing name fails (exit 1, reason `exists`) without `--replace` |
+| `shares remove <name> [--if-version V]` | Stop sharing (an unknown name exits 8, reason `not-found`) |
+| `shares allow <name> [--add ID …] [--remove ID …] [--if-version V]` | Edit a share's allow list |
 | `send <peer> <path> [--wait]` | Offer a file or directory |
 | `pull <peer> <share>[/<path>] [--dir DIR] [--sources SPEC,…] [--auto-sources] [--wait]` | Fetch from a peer's share, optionally from several sources at once |
 | `sources <id> [SPEC …] [--auto]` | Add sources to an incoming transfer (pushed or pulled) |
@@ -135,8 +152,8 @@ identical content, or that refuse, are reported per source and never used.
 | `app pending [peer]` | List queued messages, oldest first (`--json`: the `v1.app.pending` array) |
 | `app cancel <id>` | Remove a queued message |
 | `app topics [list]` | List the topics this device accepts app messages on |
-| `app topics set <topic> [--allow ID …] [--role R,…] [--all-trusted]` | Accept a topic from the listed peers and roles (replaces the topic's entry) |
-| `app topics remove <topic>` | Stop accepting a topic |
+| `app topics set <topic> [--allow ID …] [--role R,…] [--all-trusted] [--if-version V]` | Accept a topic from the listed peers and roles (replaces the topic's entry) |
+| `app topics remove <topic> [--if-version V]` | Stop accepting a topic |
 | `events [-t types] [--topic topics]` | `--topic a,p.*` limits `app.*` events to those topics (other events are unaffected) |
 
 `app send` prints `Delivered <id>.` or, with `--queue`, `Queued <id>.` (`--json`: `{"id", "state"}`). Delivered means a live subscription on
@@ -148,7 +165,8 @@ the peer received it, so a peer that allows the topic but is not listening answe
 
 - **Daemon only:** `connect`, `disconnect`, `exit`, `peer call`, `pair`, `accept`, every transfer command, `app send`,
   `app pending`, `app cancel`, `events`, `status`.
-- **Either:** `config set/unset`, `peers add/remove`, `peer role/set`, `expose/unexpose`, `app topics` (list, set, remove) edit `config.json`
+- **Either:** `config set/unset`, `peers add/remove`, `peer role/set`, `expose/unexpose`, `services allow`, `shares` (list, add, remove, allow),
+  `app topics` (list, set, remove) edit `config.json`
   directly when the daemon is stopped, and go through the daemon when it is running so the change applies (and
   is announced) at once.
 - **Offline:** `init`, `capabilities`, `schema`, `version`, `config show/get/path/validate`.
@@ -267,7 +285,8 @@ authoritative list with schemas.
 | per peer | `v1.peer.role`, `v1.peer.set`, `v1.peer.permissions`, `v1.peer.call` |
 | discovery | `v1.discovery.lan`, `v1.discovery.global` |
 | pairing | `v1.pair.start`, `v1.pair.accept`, `v1.pair.list`, `v1.pair.cancel` |
-| services | `v1.services.list`, `v1.services.expose`, `v1.services.unexpose`, `v1.services.connect`, `v1.services.disconnect`, `v1.bridges.list` |
+| services | `v1.services.list`, `v1.services.expose`, `v1.services.unexpose`, `v1.services.allow`, `v1.services.connect`, `v1.services.disconnect`, `v1.bridges.list` |
+| shares | `v1.shares.list`, `v1.shares.add`, `v1.shares.remove`, `v1.shares.allow` |
 | exit | `v1.exit.use`, `v1.exit.status` |
 | transfers | `v1.transfer.send`, `v1.transfer.pull`, `v1.transfer.sources`, `v1.transfer.list`, `v1.transfer.approve`, `v1.transfer.reject`, `v1.transfer.cancel` |
 | app messages | `v1.app.send`, `v1.app.pending`, `v1.app.cancel`, `v1.app.topics.set`, `v1.app.topics.remove`, `v1.app.topics.list` |
@@ -289,8 +308,29 @@ revoke; `-32602` `not-found` for an unknown topic) and returns the stored entry;
 the entries. Edits go through the serialized config editor, so concurrent callers never lose each other's
 changes. A remote admin can call them through `v1.peer.call`. `v1.events.subscribe` accepts `topics`: exact
 topics or `prefix.*` that filter `app.*` events (invalid entries, or more than 64, are `-32602` `invalid`); an
-unfiltered subscription is also a receiver. Compare-and-swap (`ifVersion`) for these edits arrives with config
-versions; until then an unknown `ifVersion` field is rejected as `invalid`.
+unfiltered subscription is also a receiver. Both topic edits accept `ifVersion` and return `configVersion`.
+
+**Shares and allow lists.** `v1.shares.list` returns `[{name, path, allow, allowAllTrusted?}]`.
+`v1.shares.add {name, path, allow?, allowAllTrusted?, replace?, ifVersion?}` shares an absolute path; an existing
+name fails with `-32002` `exists` unless `replace` is true. `v1.shares.remove {name, ifVersion?}` stops sharing.
+`v1.shares.allow {name, add?, remove?, ifVersion?}` and `v1.services.allow {name, add?, remove?, ifVersion?}` edit
+the allow list with full DeviceIDs (paired or not): adding a listed one or removing an unlisted one changes
+nothing, both lists empty or an ID in both is `invalid`, an unknown name is `not-found`. All of these edits return
+`configVersion`; `add` and `allow` return it with the stored share or service. A remote admin can call them through
+`v1.peer.call`. Removing an ID from an allow list does not revoke access the peer has another way:
+`allowAllTrusted`, or a role that reaches every service and share (`full`, `admin`).
+
+**Config versions.** The config version is 16 lowercase hex characters derived from the bytes of `config.json`
+(BLAKE3), so it survives restarts and changes exactly when the file does: changing a value and changing it back
+gives the old version again, and an edit that changes nothing keeps it. `v1.status.configVersion` reports it, and
+`v1.config.get {path?, withVersion?}` returns `{version, value}` when `withVersion` is true (the version is always
+that of the whole config). `v1.config.set {path, value, ifVersion?}`, `v1.config.unset {path, ifVersion?}` and
+`v1.config.replace {config, ifVersion?}` return `{ok, configVersion}`; with `ifVersion` they fail with `-32002`
+`version-mismatch` (`data.currentVersion`) unless the config is still at that version. A malformed `ifVersion` is
+`-32602` `invalid`; an absent or empty one is not checked. `v1.peers.add`, `v1.peers.remove`, `v1.peer.role`,
+`v1.peer.set`, `v1.services.expose`, `v1.services.unexpose`, `v1.services.allow`, the `v1.shares.*` edits, the
+topic edits and `v1.exit.use` take the same `ifVersion` and add `configVersion` to their result. All config edits
+(RPC, pairing, introducers, embedders) are serialised, so none overwrites another. The version is neither a secret nor an authenticator.
 
 **Peer features.** `peers.Status.features` (results of `v1.peers.list`, `v1.peers.add`, `v1.pair.accept`) lists the
 names announced in the peer's hello; it is absent while the peer is disconnected or for v0.1.0 peers. Gate new
@@ -327,6 +367,8 @@ to the code. Parse, invalid-request and method-not-found errors happen before a 
 | `wrong-state` | -32002 | The object exists but its current state does not allow the operation (for example approving a finished transfer). |
 | `already-paired` | -32002 | This device already trusts the device that issued the invite. |
 | `already-subscribed` | -32002 | The connection already has an event subscription. |
+| `exists` | -32002 | An object with this name already exists, e.g. `v1.shares.add` without `replace`. |
+| `version-mismatch` | -32002 | The config changed since the version given in `ifVersion`; `data.currentVersion` is the current one. |
 | `wrong-code` | -32004 | The pairing code or invite secret is wrong. |
 | `host-not-found` | -32004 | No device on the LAN advertises this pairing code. |
 | `host-unreachable` | -32004 | No address of the pairing host could be reached (offline, or the invite was already used). |
@@ -376,6 +418,10 @@ configured, `listenErrors` (same shape as in `v1.status`: `{address, reason, mes
 
 `transfer.source {id, deviceId, share?, state, reason?}` reports each change of a source's state;
 `peer.unintroduced` (same payload as `peer.introduced`) reports a peer removed because its introducer dropped it.
+
+`config.changed {source, version}` reports each saved config change: `version` is the new config version, and
+`source` says who made it. `source` is an open string (accept unknown values); known ones are `rpc`, `pairing`,
+`introducer`, `remote:<DeviceID>` (a remote admin), and, reserved for later, `init` and `expiry`.
 
 `peer.connected {deviceId, name?, state, transport, remoteAddress, outbound, upgrade?, features?}`: `features` is the
 list of wire features the peer announced (absent for v0.1.0 peers). Additive; the events schema version is unchanged.

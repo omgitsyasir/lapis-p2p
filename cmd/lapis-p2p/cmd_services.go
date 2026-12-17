@@ -78,10 +78,44 @@ func (c *UnexposeCmd) Run(app *App) error {
 	return app.output(map[string]bool{"ok": true}, func(w io.Writer) { fmt.Fprintf(w, "Stopped exposing %s.\n", c.Name) })
 }
 
-// ServicesCmd lists exposed services, peers' services and forwards.
-type ServicesCmd struct{}
+// ServicesCmd lists services and forwards and edits allow lists.
+type ServicesCmd struct {
+	List  ServicesListCmd  `cmd:"" default:"withargs" help:"List exposed services, peers' services and local forwards."`
+	Allow ServicesAllowCmd `cmd:"" help:"Add peers to and remove peers from an exposed service's allow list."`
+}
 
-func (c *ServicesCmd) Run(app *App) error {
+// ServicesAllowCmd edits the allow list of an exposed service.
+type ServicesAllowCmd struct {
+	AllowEditFlags
+}
+
+// Run executes the command.
+func (c *ServicesAllowCmd) Run(app *App) error {
+	params, err := c.params()
+	if err != nil {
+		return err
+	}
+	var out node.ServiceEditResult
+	version, err := editProfile(app, "v1.services.allow", params, &out, c.IfVersion, rejected, func(cfg *config.Config) (next *config.Config, err error) {
+		next, out.ServiceConfig, err = cfg.EditServiceAllow(params.Name, params.Add, params.Remove)
+		return next, err
+	})
+	if err != nil {
+		return err
+	}
+	if version != "" {
+		out.ConfigVersion = version
+	}
+	return app.output(out, func(w io.Writer) {
+		fmt.Fprintf(w, "Service %s now allows %s.\n", out.Name, allowedBy(out.Allow, out.AllowAllTrusted))
+	})
+}
+
+// ServicesListCmd lists exposed services, peers' services and forwards.
+type ServicesListCmd struct{}
+
+// Run executes the command.
+func (c *ServicesListCmd) Run(app *App) error {
 	ctx := context.Background()
 	var l node.ServicesList
 	if cl, err := app.dial(ctx); err == nil {
@@ -100,11 +134,7 @@ func (c *ServicesCmd) Run(app *App) error {
 		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(tw, "EXPOSED\tPROTO\tTARGET\tALLOWED")
 		for _, s := range l.Exposed {
-			who := fmt.Sprintf("%d peer(s)", len(s.Allow))
-			if s.AllowAllTrusted {
-				who = "all trusted"
-			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", s.Name, strings.Join(s.Protocols, "+"), s.Target, who)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", s.Name, strings.Join(s.Protocols, "+"), s.Target, allowedBy(s.Allow, s.AllowAllTrusted))
 		}
 		fmt.Fprintln(tw, "\nAVAILABLE\tPROTO\tPEER\tPORTS")
 		for _, r := range l.Available {

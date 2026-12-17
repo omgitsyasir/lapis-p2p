@@ -13,8 +13,8 @@ import (
 	"io"
 	"text/tabwriter"
 
-	"github.com/omgitsyasir/lapis-p2p/internal/lockfile"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
+	"github.com/omgitsyasir/lapis-p2p/pkg/control"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/node"
 	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
@@ -153,34 +153,14 @@ func selfID(app *App) identity.DeviceID {
 	return id.DeviceID()
 }
 
-// peersEdit is configEdit with a typed RPC result and invalid-input errors
-// mapped to exit code 8 in both the online and offline paths.
+// peersEdit is editProfile with a typed RPC result and every rejected offline
+// edit reported as invalid input (exit code 8).
 func peersEdit(app *App, method string, params, result any, edit func(*config.Config) (*config.Config, error)) error {
-	p, err := app.paths()
-	if err != nil {
-		return err
-	}
-	lock, err := lockfile.Acquire(p.LockFile)
-	switch {
-	case errors.Is(err, lockfile.ErrLocked):
-		ctx := context.Background()
-		cl, err := app.dial(ctx)
-		if err != nil {
-			return err
-		}
-		defer cl.Close()
-		return cl.Call(ctx, method, params, result)
-	case err != nil:
-		return err
-	}
-	defer lock.Release()
-	cfg, err := loadProfileConfig(app)
-	if err != nil {
-		return err
-	}
-	out, err := edit(cfg)
-	if err != nil {
+	_, err := editProfile(app, method, params, result, "", func(err error) error {
 		return &exitErr{code: ExitInvalidConfig, kind: "invalid", err: err}
-	}
-	return config.Save(p.ConfigFile, out)
+	}, edit)
+	return err
 }
+
+// rejected reports a rejected offline edit as the daemon would.
+func rejected(err error) error { return node.EditError(err, control.ReasonInvalid) }

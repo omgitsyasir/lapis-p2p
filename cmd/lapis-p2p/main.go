@@ -30,7 +30,8 @@ type CLI struct {
 	Peer         PeerCmd         `cmd:"" help:"Set a peer's role and capabilities, or manage it remotely."`
 	Expose       ExposeCmd       `cmd:"" help:"Expose a local TCP/UDP service to peers."`
 	Unexpose     UnexposeCmd     `cmd:"" help:"Stop exposing a service."`
-	Services     ServicesCmd     `cmd:"" help:"List exposed services, peers' services and local forwards."`
+	Services     ServicesCmd     `cmd:"" help:"List services and forwards; edit a service's allow list."`
+	Shares       SharesCmd       `cmd:"" help:"List, add and remove the files and directories peers may pull."`
 	Connect      ConnectCmd      `cmd:"" help:"Forward a local loopback port to a peer's service."`
 	Disconnect   DisconnectCmd   `cmd:"" help:"Close a local forward."`
 	Pair         PairCmd         `cmd:"" help:"Show a pairing code (or invite) for another device to accept."`

@@ -18,33 +18,27 @@ import (
 	"github.com/omgitsyasir/lapis-p2p/pkg/services"
 )
 
-// editConfig applies f to a copy of the config and saves it, serialised
-// with other node-initiated edits.
+// editConfig applies f to a copy of the config and saves it, serialised with
+// every other config edit (see edit).
 func (n *Node) editConfig(ctx context.Context, source string, f func(*config.Config) (*config.Config, error)) error {
-	n.pairMu.Lock()
-	defer n.pairMu.Unlock()
-	c, err := f(n.Config())
-	if err != nil {
-		return err
-	}
-	return n.setConfig(ctx, c, source)
+	_, err := n.edit(ctx, editReq{source: source}, f)
+	return err
 }
 
-// editRPC is editConfig for RPC handlers: an error from f (the edit itself
-// is invalid) is an invalid-params error. Every read-modify-write of the
-// config goes through editConfig, so concurrent edits (RPC, pairing,
-// introducers) never overwrite each other.
-func (n *Node) editRPC(ctx context.Context, f func(*config.Config) (*config.Config, error)) error {
+// editTyped is edit for RPC handlers: it checks ifVersion (empty: no check),
+// returns the new version and maps errors to RPC reasons. An error from f (the
+// edit itself is invalid) is an invalid-params error.
+func (n *Node) editTyped(ctx context.Context, ifVersion string, f func(*config.Config) (*config.Config, error)) (string, error) {
 	var editErr error
-	err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
+	version, err := n.edit(ctx, editReq{source: events.ConfigSourceRPC, ifVersion: ifVersion}, func(c *config.Config) (*config.Config, error) {
 		next, err := f(c)
 		editErr = err
 		return next, err
 	})
 	if editErr != nil {
-		return fail(editErr, control.ReasonInvalid)
+		return "", fail(editErr, control.ReasonInvalid)
 	}
-	return fail(err, "")
+	return version, fail(err, "")
 }
 
 func (n *Node) servicesList() ServicesList {

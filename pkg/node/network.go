@@ -387,33 +387,24 @@ func (nw *network) inviteAddresses() []string {
 // addPairedPeer persists a peer learnt through pairing, merging it with an
 // existing entry if there is one.
 func (n *Node) addPairedPeer(p config.PeerConfig) error {
-	n.pairMu.Lock()
-	defer n.pairMu.Unlock()
-	c := n.Config()
-	if _, ok := c.Peer(p.DeviceID); ok {
-		// Pairing again refreshes the name and addresses but never changes
-		// what the peer may do here (role, overrides, introducer, autoAccept).
-		next, err := c.UpdatePeer(p.DeviceID, func(old *config.PeerConfig) error {
-			old.Name = cmp.Or(old.Name, p.Name)
-			old.IntroducedBy = identity.DeviceID{} // paired here: pinned
-			for _, a := range p.Addresses {
-				if !slices.Contains(old.Addresses, a) {
-					old.Addresses = append(old.Addresses, a)
+	return n.editConfig(context.Background(), events.ConfigSourcePairing, func(c *config.Config) (*config.Config, error) {
+		if _, ok := c.Peer(p.DeviceID); ok {
+			// Pairing again refreshes the name and addresses but never changes
+			// what the peer may do here (role, overrides, introducer, autoAccept).
+			return c.UpdatePeer(p.DeviceID, func(old *config.PeerConfig) error {
+				old.Name = cmp.Or(old.Name, p.Name)
+				old.IntroducedBy = identity.DeviceID{} // paired here: pinned
+				for _, a := range p.Addresses {
+					if !slices.Contains(old.Addresses, a) {
+						old.Addresses = append(old.Addresses, a)
+					}
 				}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
+				return nil
+			})
 		}
-		return n.SetConfig(next, "pairing")
-	}
-	p.Role, p.Overrides, p.Introducer = "", nil, false // newly paired peers are always restricted
-	c, err := c.AddPeer(p)
-	if err != nil {
-		return err
-	}
-	return n.SetConfig(c, "pairing")
+		p.Role, p.Overrides, p.Introducer = "", nil, false // newly paired peers are always restricted
+		return c.AddPeer(p)
+	})
 }
 
 // startMesh creates the netstack and router when mesh.enabled is set and

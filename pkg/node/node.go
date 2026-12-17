@@ -56,13 +56,18 @@ type Node struct {
 	id     *identity.Identity
 	mux    *control.Mux
 
-	mu       sync.RWMutex
-	cfg      *config.Config
-	started  time.Time
-	httpAddr string
-	net      *network
-	pairMu   sync.Mutex // serialises config edits from pairing
-	ctlSrv   *control.Server
+	mu  sync.RWMutex
+	cfg *config.Config
+	// cfgVersion is the version of the config file that holds cfg.
+	cfgVersion string
+	started    time.Time
+	httpAddr   string
+	net        *network
+	// editSem is the config edit lock (capacity 1; a channel so that waiting
+	// for it honours a context). Every config write holds it, see edit. Lock
+	// order: editSem before mu, never the reverse.
+	editSem chan struct{}
+	ctlSrv  *control.Server
 	// snap is the running config for lock-free permission checks (it is
 	// replaced, never modified).
 	snap atomic.Pointer[config.Config]
@@ -107,7 +112,7 @@ func Open(opts Options) (*Node, error) {
 	if opts.Bus == nil {
 		opts.Bus = events.NewBus()
 	}
-	cfg, err := config.Load(opts.Paths.ConfigFile)
+	cfg, cfgVersion, err := config.LoadVersioned(opts.Paths.ConfigFile)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotInitialized
 	} else if err != nil {
@@ -126,6 +131,9 @@ func Open(opts Options) (*Node, error) {
 		id:       id,
 		cfg:      cfg,
 		shutdown: make(chan string, 1),
+
+		cfgVersion: cfgVersion,
+		editSem:    make(chan struct{}, 1),
 	}
 	n.noControl = opts.NoControlSocket
 	n.snap.Store(cfg)
@@ -156,35 +164,120 @@ func (n *Node) Config() *config.Config {
 	return n.cfg.Clone()
 }
 
-// SetConfig validates, saves and applies c, then publishes config.changed.
-func (n *Node) SetConfig(c *config.Config, source string) error {
-	return n.setConfig(context.Background(), c, source)
+// ConfigVersion returns the version of the running configuration (see
+// config.VersionOf).
+func (n *Node) ConfigVersion() string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.cfgVersion
 }
 
-// setConfig is SetConfig for RPC handlers: a remote admin (ctx carries the
-// caller) may change anything except who is an admin.
-func (n *Node) setConfig(ctx context.Context, c *config.Config, source string) error {
+// configVersioned returns a copy of the running config and its version, read
+// together.
+func (n *Node) configVersioned() (*config.Config, string) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.cfg.Clone(), n.cfgVersion
+}
+
+// SetConfig validates, saves and applies c, then publishes config.changed. It
+// replaces the whole config: use EditConfig to change part of it without
+// overwriting concurrent edits.
+func (n *Node) SetConfig(c *config.Config, source string) error {
+	_, err := n.edit(context.Background(), editReq{source: source}, func(*config.Config) (*config.Config, error) { return c, nil })
+	return err
+}
+
+// EditConfig applies f to a copy of the running config, then validates, saves
+// and applies the result as one atomic edit, and returns the new config
+// version. f runs under the config edit lock: it must be quick and must not
+// edit the config through the node (such a call waits for the lock until its
+// context ends, forever without a deadline). An error from f is returned
+// unchanged and nothing is saved. ctx bounds the wait for the lock.
+func (n *Node) EditConfig(ctx context.Context, f func(*config.Config) error) (string, error) {
+	committing := false
+	ver, err := n.edit(ctx, editReq{source: events.ConfigSourceRPC}, func(c *config.Config) (*config.Config, error) {
+		if err := f(c); err != nil {
+			return nil, err
+		}
+		committing = true
+		return c, nil
+	})
+	if committing {
+		err = fail(err, control.ReasonInternal)
+	}
+	return ver, err
+}
+
+// editReq says who makes a config edit and on which version it is based.
+type editReq struct {
+	source    string // config.changed source
+	ifVersion string // fail unless the config still has this version
+}
+
+// lockEdit takes the config edit lock, giving up when ctx ends.
+func (n *Node) lockEdit(ctx context.Context) error {
+	select {
+	case n.editSem <- struct{}{}:
+		if ctx.Err() == nil {
+			return nil
+		}
+		n.unlockEdit()
+	case <-ctx.Done():
+	}
+	return control.ReasonError(control.ReasonInternal, "waiting to edit the config: %v", ctx.Err()).WithCause(ctx.Err())
+}
+
+func (n *Node) unlockEdit() { <-n.editSem }
+
+// edit is the only way the node changes its config: under the edit lock it
+// checks req.ifVersion, lets f derive the next config from a copy of the
+// current one and commits that. It returns the new version. An error from f
+// is returned unchanged.
+func (n *Node) edit(ctx context.Context, req editReq, f func(*config.Config) (*config.Config, error)) (string, error) {
+	if err := n.lockEdit(ctx); err != nil {
+		return "", err
+	}
+	defer n.unlockEdit()
+	cur, ver := n.configVersioned()
+	if err := config.CheckVersion(ver, req.ifVersion); err != nil {
+		return "", err
+	}
+	next, err := f(cur)
+	if err != nil {
+		return "", err
+	}
+	return n.commit(ctx, next, req.source)
+}
+
+// commit validates, saves and applies c and publishes config.changed; only
+// edit calls it, holding the edit lock. A remote admin (ctx carries the
+// caller) may change anything except who is an admin. Appliers and the event
+// run under mu so that they see configs in commit order; neither may block or
+// edit the config.
+func (n *Node) commit(ctx context.Context, c *config.Config, source string) (string, error) {
 	if err := c.Validate(); err != nil {
-		return err
+		return "", err
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if caller, remote := remoteCaller(ctx); remote {
 		if !config.SameAdmins(n.cfg, c) {
-			return errAdminLocalOnly(caller)
+			return "", errAdminLocalOnly(caller)
 		}
-		source = "remote:" + caller.String()
+		source = events.ConfigSourceRemotePrefix + caller.String()
 	}
-	if err := config.Save(n.paths.ConfigFile, c); err != nil {
-		return err
+	version, err := config.SaveVersioned(n.paths.ConfigFile, c)
+	if err != nil {
+		return "", err
 	}
-	n.cfg = c.Clone()
+	n.cfg, n.cfgVersion = c.Clone(), version
 	n.snap.Store(n.cfg)
 	if n.net != nil {
 		n.net.apply(n.cfg)
 	}
-	n.bus.Publish(events.ConfigChanged, events.ConfigChangedData{Source: source})
-	return nil
+	n.bus.Publish(events.ConfigChanged, events.ConfigChangedData{Source: source, Version: version})
+	return version, nil
 }
 
 // Shutdown asks Run to return. reason is reported in daemon.stopping.

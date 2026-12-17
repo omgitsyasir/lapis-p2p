@@ -392,9 +392,9 @@ format or reason.
   matches `prefix.<anything>` but **never the bare `prefix`** (consumers follow two topics with
   `["t","t.*"]`). `config.App.Topics[]` = `{topic, allow, allowAllTrusted?, roles?}`; `Config.AppTopicAllows(topic,
   id)` requires a *trusted* peer and reads its **current** effective role (`admin` is a role of its own); it is read
-  from `n.snap` per message. `v1.app.topics.set` replaces the entry through `editRPC` (serialized) and requires at
+  from `n.snap` per message. `v1.app.topics.set` replaces the entry through `editTyped` (serialized) and requires at
   least one of allow/allowAllTrusted/roles (`invalid`; config validation itself accepts an entry that allows nobody);
-  `remove` of an unknown topic is `not-found`. `ifVersion` is **not** accepted until A6 (strict decoding rejects it).
+  `remove` of an unknown topic is `not-found`. Both topic edits accept `ifVersion` (§8.11).
 - **Receiver order** (`handleMessage`, runs on the connection's control read loop, never blocks): (1) token
   bucket per peer (`app.rateLimitPerPeer`, default 50/s, burst = rate, read live; needs only the connection's
   peer) runs **first** -> nack `rate limited` and *nothing else*, and only when the message's id passes `ValidID`
@@ -448,3 +448,33 @@ format or reason.
   lives; an invalid filter returns an error with reason `invalid`, no channel).
 - Data is opaque: never interpreted and never logged (only id, topic, peer short ID and size at debug). No
   encryption at rest: queue files hold message bodies in the state dir, protected by file mode only.
+
+### 8.11 Config versions and edits (A6)
+- **Version** = first 16 lowercase hex of BLAKE3-256 over the exact bytes of `config.json`: what `Save` writes, or
+  the raw bytes read at `Open` (a hand-edited or migrated file is not canonical, and `Load` never rewrites it). So it
+  is restart-stable with no extra state and changes iff the file changes. Content-addressed on purpose: A -> B -> A
+  returns the old version and a no-op edit keeps it (`ifVersion` means "the config is exactly what I read"); no-op
+  edits still save and publish `config.changed`. It is neither a secret nor an authenticator.
+- **`ifVersion`**: absent or `""` = no check; not 16 lowercase hex = `invalid` (never a mismatch); well-formed but
+  different = `-32002` `version-mismatch` with `data.currentVersion`. Checked under the edit lock, before the edit.
+- **One edit lock** (`Node.editSem`, a 1-slot channel so that waiting honours ctx). `Node.edit` is the only writer
+  path (`config.set/unset/replace`, typed RPCs, `SetConfig`, `EditConfig`, pairing, introducers, forwards, exit) and
+  `commit` the only saver. Lock order: `editSem` -> `n.mu`, never reverse; no lock is taken twice. Appliers
+  (`net.apply`) and `config.changed` run under `n.mu`, so both see configs in commit order; they must never block or
+  edit the config (`Bus.Publish` never blocks). Callbacks given to `edit` run under the lock: a `pkg/lapis`
+  `EditConfig` function that edits the config again waits until its ctx ends instead of succeeding.
+- **`config.changed`** `{source, version}`: `source` is an open string (`events.ConfigSource*`,
+  `KnownConfigSource`); `init` is reserved (nothing emits it: `Init` saves before the bus exists), `expiry` is for
+  later. Offline CLI edits change the file and therefore the version the next daemon start reports.
+- **Typed edits** go through `Node.editTyped(ctx, ifVersion, f)`: params embed `node.ConfigCAS`, results embed
+  `node.ConfigVersioned`, and `exists`/`not-found` come from `config` sentinels mapped in `pkg/node/errors.go`.
+  `v1.exit.use` takes `ifVersion`; `v1.services.connect{persist}` / `disconnect` do not (runtime forward operations
+  returning `ForwardStatus`), though their writes take the same lock and change the version. `v1.app.send` is not a
+  config edit and rejects it.
+- **`shares.allow` / `services.allow`** take full DeviceIDs, the type of every allow list, so peers can be
+  pre-authorized before pairing; no name or short-ID resolution. Adding a listed or removing an unlisted ID is a
+  no-op; both lists empty or an ID in both is `invalid`; an unknown name is `not-found`.
+- **`shares.add`** needs an absolute path (existence is not checked, as before). An existing name is `exists`
+  (-32002) unless `replace`, which upserts in place. A remote admin may share any absolute path, the same power as
+  `config.set shares.-` (admin = full plus remote management, §8.9).
+

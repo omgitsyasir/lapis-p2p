@@ -18,7 +18,6 @@ import (
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
-	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
 	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
 )
 
@@ -54,6 +53,7 @@ func errAdminLocalOnly(caller identity.DeviceID) error {
 type PeerRoleParams struct {
 	Peer string `json:"peer" desc:"Peer DeviceID, short ID or name."`
 	Role string `json:"role" enum:"restricted,full,admin"`
+	ConfigCAS
 }
 
 // PeerSetParams changes a peer's settings; absent fields stay as they are.
@@ -63,6 +63,7 @@ type PeerSetParams struct {
 	Introducer *bool            `json:"introducer,omitempty"`
 	AutoAccept *bool            `json:"autoAccept,omitempty"`
 	Overrides  map[string]*bool `json:"overrides,omitempty" desc:"canDiscover, canRelay, canExit, allowLAN, autoAcceptTransfers: true or false sets the override, null removes it (back to the role default)."`
+	ConfigCAS
 }
 
 // PeerRefParams names a peer by DeviceID, short ID or name.
@@ -88,18 +89,18 @@ func (n *Node) peerRef(ref string) (identity.DeviceID, error) {
 
 func peerMethods(n *Node) []control.Method {
 	return []control.Method{
-		control.Typed("v1.peer.role", "Set a peer's role (restricted, full or admin). Admin can be granted or revoked only through the local control socket.", func(ctx context.Context, p PeerRoleParams) (peers.Status, error) {
+		control.Typed("v1.peer.role", "Set a peer's role (restricted, full or admin). Admin can be granted or revoked only through the local control socket.", func(ctx context.Context, p PeerRoleParams) (PeerEditResult, error) {
 			id, err := n.peerRef(p.Peer)
 			if err != nil {
-				return peers.Status{}, err
+				return PeerEditResult{}, err
 			}
 			if !slices.Contains(config.Roles, p.Role) {
-				return peers.Status{}, errInvalid("role must be one of %v", config.Roles)
+				return PeerEditResult{}, errInvalid("role must be one of %v", config.Roles)
 			}
 			if caller, remote := remoteCaller(ctx); remote && (p.Role == config.RoleAdmin || n.perms(id).Admin) {
-				return peers.Status{}, errAdminLocalOnly(caller)
+				return PeerEditResult{}, errAdminLocalOnly(caller)
 			}
-			err = n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
+			version, err := n.editTyped(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) {
 				return c.UpdatePeer(id, func(pc *config.PeerConfig) error {
 					pc.Role = p.Role
 					pc.IntroducedBy = identity.DeviceID{} // edited here: pinned
@@ -107,16 +108,16 @@ func peerMethods(n *Node) []control.Method {
 				})
 			})
 			if err != nil {
-				return peers.Status{}, fail(err, control.ReasonInvalid)
+				return PeerEditResult{}, err
 			}
-			return n.peerStatus(id), nil
+			return n.peerEdited(id, version), nil
 		}),
-		control.Typed("v1.peer.set", "Change a peer's name, introducer flag, autoAccept or capability overrides.", func(ctx context.Context, p PeerSetParams) (peers.Status, error) {
+		control.Typed("v1.peer.set", "Change a peer's name, introducer flag, autoAccept or capability overrides.", func(ctx context.Context, p PeerSetParams) (PeerEditResult, error) {
 			id, err := n.peerRef(p.Peer)
 			if err != nil {
-				return peers.Status{}, err
+				return PeerEditResult{}, err
 			}
-			err = n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
+			version, err := n.editTyped(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) {
 				return c.UpdatePeer(id, func(pc *config.PeerConfig) error {
 					pc.IntroducedBy = identity.DeviceID{} // edited here: pinned
 					if p.Name != nil {
@@ -142,9 +143,9 @@ func peerMethods(n *Node) []control.Method {
 				})
 			})
 			if err != nil {
-				return peers.Status{}, fail(err, control.ReasonInvalid)
+				return PeerEditResult{}, err
 			}
-			return n.peerStatus(id), nil
+			return n.peerEdited(id, version), nil
 		}),
 		control.Typed("v1.peer.permissions", "What a peer may use on this device: its role and overrides combined with the enabled host modules.", func(ctx context.Context, p PeerRefParams) (config.Permissions, error) {
 			id, err := n.peerRef(p.Peer)

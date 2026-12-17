@@ -17,9 +17,11 @@ import (
 	"encoding/json"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/omgitsyasir/lapis-p2p/internal/jsonschema"
+	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/version"
 )
 
@@ -105,7 +107,33 @@ type DaemonStoppingData struct {
 
 // ConfigChangedData is the payload of ConfigChanged.
 type ConfigChangedData struct {
-	Source string `json:"source" enum:"rpc,init"`
+	Source  string `json:"source" desc:"Who made the change; open string. Known: rpc, init, pairing, introducer, remote:<DeviceID>, expiry (later)."`
+	Version string `json:"version" desc:"Config version after the change."`
+}
+
+// Values of ConfigChangedData.Source. The set is open: consumers must accept
+// values they do not know.
+const (
+	ConfigSourceRPC          = "rpc"
+	ConfigSourceInit         = "init" // reserved: nothing emits it yet
+	ConfigSourcePairing      = "pairing"
+	ConfigSourceIntroducer   = "introducer"
+	ConfigSourceExpiry       = "expiry"  // reserved: nothing emits it yet
+	ConfigSourceRemotePrefix = "remote:" // followed by the admin's DeviceID
+)
+
+// KnownConfigSource reports whether s is a documented config.changed source.
+func KnownConfigSource(s string) bool {
+	switch s {
+	case ConfigSourceRPC, ConfigSourceInit, ConfigSourcePairing, ConfigSourceIntroducer, ConfigSourceExpiry:
+		return true
+	}
+	id, ok := strings.CutPrefix(s, ConfigSourceRemotePrefix)
+	if !ok {
+		return false
+	}
+	d, err := identity.ParseDeviceID(id)
+	return err == nil && !d.IsEmpty()
 }
 
 // EventsDroppedData is the payload of EventsDropped, sent to a subscriber

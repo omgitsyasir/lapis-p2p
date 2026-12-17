@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -18,15 +17,8 @@ import (
 // Load reads, migrates, strictly decodes and validates a config file.
 // Unknown fields are rejected; embedders store their data under "extensions".
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("config: %w", err)
-	}
-	c, err := Parse(data)
-	if err != nil {
-		return nil, fmt.Errorf("config: %s: %w", path, err)
-	}
-	return c, nil
+	c, _, err := LoadVersioned(path)
+	return c, err
 }
 
 // Parse migrates, strictly decodes and validates config JSON.
@@ -73,15 +65,8 @@ func decodeStrict(data []byte) (*Config, error) {
 
 // Save validates c and writes it atomically (temp file + rename) with mode 0600.
 func Save(path string, c *Config) error {
-	c.normalize()
-	if err := c.Validate(); err != nil {
-		return fmt.Errorf("config: refusing to save invalid config: %w", err)
-	}
-	data, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return fmt.Errorf("config: %w", err)
-	}
-	return WriteFileAtomic(path, append(data, '\n'), 0o600)
+	_, err := SaveVersioned(path, c)
+	return err
 }
 
 // WriteFileAtomic writes data to path via a synced temporary file in the same

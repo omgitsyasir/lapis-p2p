@@ -53,6 +53,7 @@ type Status struct {
 	ProxyAddress      string                   `json:"proxyAddress,omitempty" desc:"Bound SOCKS5/HTTP proxy address, when running."`
 	Forwards          int                      `json:"forwards"`
 	Transfers         int                      `json:"transfers" desc:"Transfers not finished yet (either direction)."`
+	ConfigVersion     string                   `json:"configVersion" desc:"Version of the running config (see ifVersion)."`
 }
 
 // ExposeParams exposes (or replaces) a local service.
@@ -63,6 +64,7 @@ type ExposeParams struct {
 	Allow           []identity.DeviceID `json:"allow,omitempty"`
 	AllowAllTrusted bool                `json:"allowAllTrusted,omitempty"`
 	Mode            string              `json:"mode,omitempty" enum:"stream,datagram" desc:"Default UDP delivery announced to peers; default stream."`
+	ConfigCAS
 }
 
 // ServiceNameParams names an exposed service.
@@ -130,15 +132,52 @@ type ConfigPathParams struct {
 	Path string `json:"path,omitempty" desc:"Dotted path (mesh.enabled) or JSON Pointer (/extensions/com.example); empty means the whole config."`
 }
 
+// ConfigCAS is embedded in the parameters of config edits that support
+// compare-and-swap.
+type ConfigCAS struct {
+	IfVersion string `json:"ifVersion,omitempty" desc:"Fail with -32002 version-mismatch unless the config version is still this."`
+}
+
+// ConfigVersioned is embedded in the result of a config edit.
+type ConfigVersioned struct {
+	ConfigVersion string `json:"configVersion" desc:"Config version after the edit."`
+}
+
+// EditOK acknowledges a config edit.
+type EditOK struct {
+	OK bool `json:"ok"`
+	ConfigVersioned
+}
+
+// ConfigGetParams are the parameters of v1.config.get.
+type ConfigGetParams struct {
+	Path        string `json:"path,omitempty" desc:"Dotted path (mesh.enabled) or JSON Pointer (/extensions/com.example); empty means the whole config."`
+	WithVersion bool   `json:"withVersion,omitempty" desc:"Return {version, value} instead of the bare value."`
+}
+
+// ConfigGetResult is the result of v1.config.get with withVersion.
+type ConfigGetResult struct {
+	Version string `json:"version" desc:"Version of the whole config the value was read from."`
+	Value   any    `json:"value"`
+}
+
 // ConfigSetParams sets a value in the config.
 type ConfigSetParams struct {
 	Path  string          `json:"path"`
 	Value json.RawMessage `json:"value"`
+	ConfigCAS
+}
+
+// ConfigUnsetParams removes a map key or array element from the config.
+type ConfigUnsetParams struct {
+	Path string `json:"path" desc:"Dotted path or JSON Pointer."`
+	ConfigCAS
 }
 
 // ConfigReplaceParams replaces the whole config.
 type ConfigReplaceParams struct {
 	Config *config.Config `json:"config"`
+	ConfigCAS
 }
 
 // PeerAddParams adds a trusted peer.
@@ -147,11 +186,30 @@ type PeerAddParams struct {
 	Name       string            `json:"name,omitempty"`
 	Addresses  []string          `json:"addresses,omitempty" desc:"Default [\"dynamic\"] (LAN/global discovery)."`
 	AutoAccept bool              `json:"autoAccept,omitempty"`
+	ConfigCAS
 }
 
 // PeerParams names one peer.
 type PeerParams struct {
 	DeviceID identity.DeviceID `json:"deviceId"`
+}
+
+// PeerRemoveParams are the parameters of v1.peers.remove.
+type PeerRemoveParams struct {
+	DeviceID identity.DeviceID `json:"deviceId"`
+	ConfigCAS
+}
+
+// UnexposeParams are the parameters of v1.services.unexpose.
+type UnexposeParams struct {
+	Name string `json:"name"`
+	ConfigCAS
+}
+
+// PeerEditResult is the result of v1.peers.add, v1.peer.role and v1.peer.set.
+type PeerEditResult struct {
+	peers.Status
+	ConfigVersioned
 }
 
 // PingResult is the result of v1.peers.ping.
@@ -173,52 +231,54 @@ func newMux(n *Node) *control.Mux {
 		control.Typed("v1.capabilities", "Build tags, tier, protocol versions and features of this binary.", func(context.Context, struct{}) (capabilities.Report, error) {
 			return capabilities.Get(), nil
 		}),
-		control.Typed("v1.config.get", "Read the running config or a value inside it.", func(ctx context.Context, p ConfigPathParams) (any, error) {
-			v, err := n.Config().Get(p.Path)
+		control.Typed("v1.config.get", "Read the running config or a value inside it; with withVersion, also the config version.", func(ctx context.Context, p ConfigGetParams) (any, error) {
+			cfg, version := n.configVersioned()
+			v, err := cfg.Get(p.Path)
 			if err != nil {
 				return nil, fail(err, "")
 			}
+			if p.WithVersion {
+				return ConfigGetResult{Version: version, Value: v}, nil
+			}
 			return v, nil
 		}),
-		control.Typed("v1.config.set", "Set one value; the result is validated and saved atomically.", func(ctx context.Context, p ConfigSetParams) (OK, error) {
+		control.Typed("v1.config.set", "Set one value; the result is validated and saved atomically.", func(ctx context.Context, p ConfigSetParams) (EditOK, error) {
 			if p.Path == "" || len(p.Value) == 0 {
-				return OK{}, errInvalid("path and value are required")
+				return EditOK{}, errInvalid("path and value are required")
 			}
-			return OK{true}, n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.Set(p.Path, p.Value) })
+			return n.editOK(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) { return c.Set(p.Path, p.Value) })
 		}),
-		control.Typed("v1.config.unset", "Remove a map key or array element.", func(ctx context.Context, p ConfigPathParams) (OK, error) {
+		control.Typed("v1.config.unset", "Remove a map key or array element.", func(ctx context.Context, p ConfigUnsetParams) (EditOK, error) {
 			if p.Path == "" {
-				return OK{}, errInvalid("path is required")
+				return EditOK{}, errInvalid("path is required")
 			}
-			return OK{true}, n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.Unset(p.Path) })
+			return n.editOK(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) { return c.Unset(p.Path) })
 		}),
-		control.Typed("v1.config.replace", "Replace the whole config; it is validated and saved atomically.", func(ctx context.Context, p ConfigReplaceParams) (OK, error) {
+		control.Typed("v1.config.replace", "Replace the whole config; it is validated and saved atomically.", func(ctx context.Context, p ConfigReplaceParams) (EditOK, error) {
 			if p.Config == nil {
-				return OK{}, errInvalid("config is required")
+				return EditOK{}, errInvalid("config is required")
 			}
-			if err := n.setConfig(ctx, p.Config, "rpc"); err != nil {
-				return OK{}, fail(err, "")
-			}
-			return OK{true}, nil
+			return n.editOK(ctx, p.IfVersion, func(*config.Config) (*config.Config, error) { return p.Config, nil })
 		}),
 		control.Typed("v1.peers.list", "Configured peers with live connection state.", func(context.Context, struct{}) ([]peers.Status, error) {
 			return n.peerList(), nil
 		}),
-		control.Typed("v1.peers.add", "Trust a peer (persisted); it is dialed when discovered or via static addresses.", func(ctx context.Context, p PeerAddParams) (peers.Status, error) {
+		control.Typed("v1.peers.add", "Trust a peer (persisted); it is dialed when discovered or via static addresses.", func(ctx context.Context, p PeerAddParams) (PeerEditResult, error) {
 			if p.DeviceID.IsEmpty() {
-				return peers.Status{}, errInvalid("deviceId is required")
+				return PeerEditResult{}, errInvalid("deviceId is required")
 			}
 			if p.DeviceID == n.DeviceID() {
-				return peers.Status{}, errInvalid("cannot add this device as its own peer")
+				return PeerEditResult{}, errInvalid("cannot add this device as its own peer")
 			}
 			pc := config.PeerConfig{DeviceID: p.DeviceID, Name: p.Name, Addresses: p.Addresses, AutoAccept: p.AutoAccept}
-			if err := n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.AddPeer(pc) }); err != nil {
-				return peers.Status{}, err
+			version, err := n.editTyped(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) { return c.AddPeer(pc) })
+			if err != nil {
+				return PeerEditResult{}, err
 			}
-			return n.peerStatus(p.DeviceID), nil
+			return n.peerEdited(p.DeviceID, version), nil
 		}),
-		control.Typed("v1.peers.remove", "Stop trusting a peer and drop its connection.", func(ctx context.Context, p PeerParams) (OK, error) {
-			return OK{true}, n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.RemovePeer(p.DeviceID) })
+		control.Typed("v1.peers.remove", "Stop trusting a peer and drop its connection.", func(ctx context.Context, p PeerRemoveParams) (EditOK, error) {
+			return n.editOK(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) { return c.RemovePeer(p.DeviceID) })
 		}),
 		control.Typed("v1.peers.ping", "Measure round-trip time to a connected peer over its control stream.", func(ctx context.Context, p PeerParams) (PingResult, error) {
 			m := n.Peers()
@@ -281,7 +341,7 @@ func newMux(n *Node) *control.Mux {
 		control.Typed("v1.services.list", "Exposed services, services peers offer to this device, and local forwards.", func(context.Context, struct{}) (ServicesList, error) {
 			return n.servicesList(), nil
 		}),
-		control.Typed("v1.services.expose", "Expose a local TCP/UDP endpoint to allowed peers (persisted; replaces a service of the same name).", func(ctx context.Context, p ExposeParams) (config.ServiceConfig, error) {
+		control.Typed("v1.services.expose", "Expose a local TCP/UDP endpoint to allowed peers (persisted; replaces a service of the same name).", func(ctx context.Context, p ExposeParams) (ServiceEditResult, error) {
 			s := config.ServiceConfig{Name: p.Name, Target: p.Target, Protocols: p.Protocols, Allow: p.Allow, AllowAllTrusted: p.AllowAllTrusted, Mode: p.Mode}
 			if len(s.Protocols) == 0 {
 				s.Protocols = []string{"tcp"}
@@ -289,16 +349,14 @@ func newMux(n *Node) *control.Mux {
 			if s.Allow == nil {
 				s.Allow = []identity.DeviceID{}
 			}
-			if err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) { return c.SetService(s), nil }); err != nil {
-				return config.ServiceConfig{}, fail(err, control.ReasonInvalid)
+			version, err := n.editTyped(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) { return c.SetService(s), nil })
+			if err != nil {
+				return ServiceEditResult{}, err
 			}
-			return s, nil
+			return ServiceEditResult{ServiceConfig: s, ConfigVersioned: ConfigVersioned{ConfigVersion: version}}, nil
 		}),
-		control.Typed("v1.services.unexpose", "Stop exposing a service; open connections to it are closed.", func(ctx context.Context, p ServiceNameParams) (OK, error) {
-			if err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) { return c.RemoveService(p.Name) }); err != nil {
-				return OK{}, fail(err, control.ReasonInvalid)
-			}
-			return OK{true}, nil
+		control.Typed("v1.services.unexpose", "Stop exposing a service; open connections to it are closed.", func(ctx context.Context, p UnexposeParams) (EditOK, error) {
+			return n.editOK(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) { return c.RemoveService(p.Name) })
 		}),
 		control.Typed("v1.services.connect", "Forward a local loopback port to a peer's service; the peer is dialed on demand.", func(ctx context.Context, p ConnectParams) (services.ForwardStatus, error) {
 			return n.connectForward(ctx, p)
@@ -321,11 +379,26 @@ func newMux(n *Node) *control.Mux {
 	m.Register(appMethods(n)...)
 	m.Register(peerMethods(n)...)
 	m.Register(exitMethods(n)...)
+	m.Register(shareMethods(n)...)
 	return m
 }
 
+// editOK is editTyped for methods whose result is a bare acknowledgement.
+func (n *Node) editOK(ctx context.Context, ifVersion string, f func(*config.Config) (*config.Config, error)) (EditOK, error) {
+	version, err := n.editTyped(ctx, ifVersion, f)
+	if err != nil {
+		return EditOK{}, err
+	}
+	return EditOK{OK: true, ConfigVersioned: ConfigVersioned{ConfigVersion: version}}, nil
+}
+
+// peerEdited is the result of an edit of one peer entry.
+func (n *Node) peerEdited(id identity.DeviceID, version string) PeerEditResult {
+	return PeerEditResult{Status: n.peerStatus(id), ConfigVersioned: ConfigVersioned{ConfigVersion: version}}
+}
+
 func (n *Node) status() Status {
-	cfg := n.Config()
+	cfg, cfgVersion := n.configVersioned()
 	n.mu.RLock()
 	started := n.started
 	n.mu.RUnlock()
@@ -342,6 +415,7 @@ func (n *Node) status() Status {
 		ListenErrors:   n.ListenErrors(),
 		LANDiscovery:   cfg.Discovery.Local.Enabled,
 		Mesh:           MeshAddress{Enabled: cfg.Mesh.Enabled},
+		ConfigVersion:  cfgVersion,
 	}
 	st.ExternalAddresses, st.NATMappings, st.GlobalDiscovery = []string{}, []events.NATMapping{}, n.globalStatus()
 	if nw := n.network(); nw != nil {

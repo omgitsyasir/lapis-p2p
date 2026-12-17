@@ -130,6 +130,13 @@ func (n *Node) DialExit(ctx context.Context, host string, port uint16) (net.Conn
 // ExitUseParams selects the exit peer.
 type ExitUseParams struct {
 	Peer string `json:"peer" desc:"Peer DeviceID, short ID or name; \"off\" or empty to stop using an exit node."`
+	ConfigCAS
+}
+
+// ExitUseResult is the result of v1.exit.use.
+type ExitUseResult struct {
+	ExitStatus
+	ConfigVersioned
 }
 
 // ExitStatus is the result of v1.exit.use and v1.exit.status.
@@ -168,23 +175,23 @@ func (n *Node) exitStatus() ExitStatus {
 
 func exitMethods(n *Node) []control.Method {
 	return []control.Method{
-		control.Typed("v1.exit.use", "Send proxy traffic for destinations outside the mesh through a peer's exit node (persisted as proxy.exit), or stop with \"off\".", func(ctx context.Context, p ExitUseParams) (ExitStatus, error) {
+		control.Typed("v1.exit.use", "Send proxy traffic for destinations outside the mesh through a peer's exit node (persisted as proxy.exit), or stop with \"off\".", func(ctx context.Context, p ExitUseParams) (ExitUseResult, error) {
 			var id identity.DeviceID
 			if p.Peer != "" && p.Peer != "off" {
 				var err error
 				if id, err = n.peerRef(p.Peer); err != nil {
-					return ExitStatus{}, err
+					return ExitUseResult{}, err
 				}
 			}
-			err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
+			version, err := n.editTyped(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) {
 				out := c.Clone()
 				out.Proxy.Exit = id
 				return out, out.Validate()
 			})
 			if err != nil {
-				return ExitStatus{}, fail(err, control.ReasonInvalid)
+				return ExitUseResult{}, err
 			}
-			return n.exitStatus(), nil
+			return ExitUseResult{ExitStatus: n.exitStatus(), ConfigVersioned: ConfigVersioned{ConfigVersion: version}}, nil
 		}),
 		control.Typed("v1.exit.status", "The selected exit peer and the peers offering one.", func(context.Context, struct{}) (ExitStatus, error) {
 			return n.exitStatus(), nil

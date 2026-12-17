@@ -73,7 +73,7 @@ type (
 	// RPCError is the error type returned for control-method failures; its
 	// Code is one of the control.Code* constants and Reason() (or ReasonOf)
 	// the machine-readable data.reason. Call and the typed methods that go through
-	// it return an RPCError (errors.As); UpdateConfig, WaitConnected, DialService,
+	// it return an RPCError (errors.As); EditConfig, UpdateConfig, WaitConnected, DialService,
 	// DialExit and WaitTransfer return plain errors. The original error stays
 	// reachable with errors.Is.
 	RPCError = control.Error
@@ -242,14 +242,31 @@ func (l *Node) Status(ctx context.Context) (Status, error) {
 // Config returns a copy of the running config.
 func (l *Node) Config() *Config { return l.n.Config() }
 
-// UpdateConfig edits, validates, saves and applies the config. Sections that
-// are read at start (listen, discovery, mesh, proxy address) need a restart.
-func (l *Node) UpdateConfig(ctx context.Context, f func(*Config) error) error {
-	c := l.n.Config()
-	if err := f(c); err != nil {
-		return err
+// ConfigVersion returns the version of the running config. It changes
+// whenever the saved config does (config.changed carries it too).
+func (l *Node) ConfigVersion() string { return l.n.ConfigVersion() }
+
+// EditConfig edits, validates, saves and applies the config as one atomic
+// step: no concurrent edit (RPC, pairing, introducer) is lost. f gets a copy;
+// if it returns an error, that error is returned unchanged and nothing is
+// saved. f runs under the config edit lock, so it must be quick and must not
+// edit the config through this node (UpdateConfig, EditConfig, or a method or
+// RPC that writes config): such a call waits until its ctx ends. ctx bounds
+// the wait for the lock. Sections that are read at start (listen, discovery,
+// mesh, proxy address) need a restart.
+func (l *Node) EditConfig(ctx context.Context, f func(*Config) error) error {
+	select {
+	case <-l.done:
+		return ErrClosed
+	default:
 	}
-	return l.Call(ctx, "v1.config.replace", node.ConfigReplaceParams{Config: c}, nil)
+	_, err := l.n.EditConfig(ctx, f)
+	return err
+}
+
+// UpdateConfig is EditConfig.
+func (l *Node) UpdateConfig(ctx context.Context, f func(*Config) error) error {
+	return l.EditConfig(ctx, f)
 }
 
 // Events streams events of the given types (exact names or "prefix.*"; none
@@ -367,6 +384,38 @@ func (l *Node) Expose(ctx context.Context, s Service) error {
 // Unexpose stops exposing a service.
 func (l *Node) Unexpose(ctx context.Context, name string) error {
 	return l.Call(ctx, "v1.services.unexpose", node.ServiceNameParams{Name: name}, nil)
+}
+
+// AllowService adds peers to and removes peers from an exposed service's
+// allow list and returns the edited service.
+func (l *Node) AllowService(ctx context.Context, name string, add, remove []DeviceID) (Service, error) {
+	var s Service
+	return s, l.Call(ctx, "v1.services.allow", node.AllowEditParams{Name: name, Add: add, Remove: remove}, &s)
+}
+
+// Shares returns the files and directories peers may pull.
+func (l *Node) Shares(ctx context.Context) ([]Share, error) {
+	var s []Share
+	return s, l.Call(ctx, "v1.shares.list", nil, &s)
+}
+
+// AddShare shares s.Path (absolute) as s.Name. An existing share of that name
+// is an error (reason "exists") unless replace is set.
+func (l *Node) AddShare(ctx context.Context, s Share, replace bool) (Share, error) {
+	var out Share
+	return out, l.Call(ctx, "v1.shares.add", node.ShareAddParams{Name: s.Name, Path: s.Path, Allow: s.Allow, AllowAllTrusted: s.AllowAllTrusted, Replace: replace}, &out)
+}
+
+// RemoveShare stops sharing name.
+func (l *Node) RemoveShare(ctx context.Context, name string) error {
+	return l.Call(ctx, "v1.shares.remove", node.ShareNameParams{Name: name}, nil)
+}
+
+// AllowShare adds peers to and removes peers from a share's allow list and
+// returns the edited share.
+func (l *Node) AllowShare(ctx context.Context, name string, add, remove []DeviceID) (Share, error) {
+	var s Share
+	return s, l.Call(ctx, "v1.shares.allow", node.AllowEditParams{Name: name, Add: add, Remove: remove}, &s)
 }
 
 // Connect forwards a local loopback port to a peer's service.

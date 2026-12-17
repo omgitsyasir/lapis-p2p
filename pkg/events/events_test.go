@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 )
 
 func TestFilterAndOrder(t *testing.T) {
@@ -157,5 +159,56 @@ func TestPeerConnectedSchemaHasFeatures(t *testing.T) {
 	with, _ := json.Marshal(PeerConnectedData{DeviceID: "x", Features: []string{"transfer"}})
 	if !strings.Contains(string(with), `"features":["transfer"]`) {
 		t.Fatalf("features missing: %s", with)
+	}
+}
+
+func TestConfigChangedSourceIsOpenString(t *testing.T) {
+	raw, err := json.Marshal(JSONSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s map[string]any
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	var data map[string]any
+	for _, v := range s["oneOf"].([]any) {
+		props := v.(map[string]any)["properties"].(map[string]any)
+		if props["type"].(map[string]any)["const"] == string(ConfigChanged) {
+			data = props["data"].(map[string]any)
+		}
+	}
+	if data == nil {
+		t.Fatal("no config.changed variant")
+	}
+	props := data["properties"].(map[string]any)
+	source := props["source"].(map[string]any)
+	if _, ok := source["enum"]; ok || source["type"] != "string" {
+		t.Fatalf("source must be an open string: %v", source)
+	}
+	desc, _ := source["description"].(string)
+	for _, known := range []string{"rpc", "init", "pairing", "introducer", "remote:<DeviceID>", "expiry"} {
+		if !strings.Contains(desc, known) {
+			t.Errorf("source description %q does not name %q", desc, known)
+		}
+	}
+	version, ok := props["version"].(map[string]any)
+	if !ok || version["type"] != "string" {
+		t.Fatalf("version schema = %v", props["version"])
+	}
+	if req, _ := data["required"].([]any); !slices.Contains(req, any("version")) {
+		t.Fatal("version must be required")
+	}
+
+	remote := ConfigSourceRemotePrefix + identity.NewDeviceID([]byte("admin")).String()
+	for _, known := range []string{ConfigSourceRPC, ConfigSourceInit, ConfigSourcePairing, ConfigSourceIntroducer, ConfigSourceExpiry, remote} {
+		if !KnownConfigSource(known) {
+			t.Errorf("KnownConfigSource(%q) = false", known)
+		}
+	}
+	for _, unknown := range []string{"", "other", "remote:", "remote:junk"} {
+		if KnownConfigSource(unknown) {
+			t.Errorf("KnownConfigSource(%q) = true", unknown)
+		}
 	}
 }
