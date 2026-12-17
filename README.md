@@ -110,7 +110,7 @@ Release binaries for every tier and platform are attached to each
 | [Configuration](docs/configuration.md) | every config key, defaults, what applies live, examples |
 | [Embedding](docs/embedding.md) | `pkg/lapis`, the control socket from any language, contracts and stability |
 | [Deployment](docs/deployment.md) | build tiers, releases, systemd / SteamOS / Windows, ports, self-hosted infrastructure |
-| [CLAUDE.md](CLAUDE.md) | contributor guide: settled design decisions and every public contract |
+| [CLAUDE.md](CLAUDE.md), [docs/agents/](docs/agents/) | contributor rules; settled design decisions and every public contract |
 
 ## Status
 

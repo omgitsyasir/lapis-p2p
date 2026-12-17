@@ -274,7 +274,7 @@ func (b *bridge) open() error {
 			u.Close()
 			return errors.New("bridge: could not join " + b.cfg.Group + " on any interface")
 		}
-		// Windows applies IP_MULTICAST_LOOP on the receiving socket (CLAUDE.md §12).
+		// Windows applies IP_MULTICAST_LOOP on the receiving socket (docs/agents/reference.md §12).
 		p.SetMulticastLoopback(true)
 	}
 	b.capture = u

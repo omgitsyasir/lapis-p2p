@@ -273,7 +273,7 @@ func TestPersistedForwardAndPortRange(t *testing.T) {
 // Linux (32768+) and Windows (49152+): an ephemeral port picked with :0 is
 // handed out again to the next auto-bound socket in the system (on Windows
 // in particular), so "port+1 of an ephemeral port" is routinely taken by
-// the time a test binds it (CLAUDE.md §12).
+// the time a test binds it (docs/agents/reference.md §12).
 func reserveUDPPorts(t *testing.T, n int) (first int, release func()) {
 	t.Helper()
 	const lo, hi = 20000, 32000
@@ -389,7 +389,7 @@ func TestBridgeBroadcast(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer appB.Close()
-	ipv4.NewPacketConn(appB).SetMulticastLoopback(true) // receive-side on Windows (CLAUDE.md §12)
+	ipv4.NewPacketConn(appB).SetMulticastLoopback(true) // receive-side on Windows (docs/agents/reference.md §12)
 
 	appA, err := net.ListenUDP("udp4", &net.UDPAddr{})
 	if err != nil {

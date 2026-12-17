@@ -20,7 +20,7 @@ var (
 	BuildDate = ""
 )
 
-// Protocol and contract versions. Bump these only with a compatibility note in CLAUDE.md.
+// Protocol and contract versions. Bump these only with a compatibility note in CLAUDE.md or docs/agents/contracts.md.
 const (
 	// ALPN is the TLS application protocol negotiated between peers.
 	ALPN = "lapis-p2p/1"
