@@ -45,11 +45,12 @@ type Globals struct {
 // App carries per-invocation state into commands.
 type App struct {
 	*Globals
+	stdin          io.Reader
 	stdout, stderr io.Writer
 	logger         *slog.Logger
 }
 
-func newApp(g *Globals, stdout, stderr io.Writer) *App {
+func newApp(g *Globals, stdin io.Reader, stdout, stderr io.Writer) *App {
 	var lvl slog.Level
 	_ = lvl.UnmarshalText([]byte(g.LogLevel))
 	opts := &slog.HandlerOptions{Level: lvl}
@@ -57,7 +58,7 @@ func newApp(g *Globals, stdout, stderr io.Writer) *App {
 	if g.JSON {
 		h = slog.NewJSONHandler(stderr, opts)
 	}
-	return &App{Globals: g, stdout: stdout, stderr: stderr, logger: slog.New(h)}
+	return &App{Globals: g, stdin: stdin, stdout: stdout, stderr: stderr, logger: slog.New(h)}
 }
 
 func (a *App) paths() (*config.Paths, error) {

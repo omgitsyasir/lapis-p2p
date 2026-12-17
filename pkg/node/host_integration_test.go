@@ -7,6 +7,7 @@
 package node
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,12 +53,19 @@ func TestPeerHostedDiscovery(t *testing.T) {
 	}
 
 	host.setRole(t, bob, config.RoleFull)
-	eventually(t, "alice↔bob connected directly", 30*time.Second, func() bool {
-		a := alice.peer(t, bob)
-		return a.ConnectedAt != nil && a.Transport != transport.SchemeRelay
+	// DiscoveredAddresses is a live view of the host lookup cache, filled by
+	// two async control messages (the reply to alice's own lookup and the
+	// host's punch). The connection can come up (bob dialled alice) before
+	// either is handled, and an empty early reply stops alice asking again
+	// for rendezvousRetry (15s); every alice.peer call re-asks once that
+	// expires. So poll for the addresses too instead of reading them once.
+	var st peers.Status
+	eventually(t, "alice↔bob connected directly with discovered addresses", 45*time.Second, func() bool {
+		st = alice.peer(t, bob)
+		return st.ConnectedAt != nil && st.Transport != transport.SchemeRelay && len(st.DiscoveredAddresses) > 0
 	})
-	st := alice.peer(t, bob)
-	if st.State != peers.StateConnectedLAN || len(st.DiscoveredAddresses) == 0 {
+	hasScheme := func(a string) bool { return strings.HasPrefix(a, "quic://") || strings.HasPrefix(a, "tcp://") }
+	if st.State != peers.StateConnectedLAN || !slices.ContainsFunc(st.DiscoveredAddresses, hasScheme) {
 		t.Fatalf("alice's view of bob: %+v", st)
 	}
 	if host.n.network().host.CircuitCount() != 0 {

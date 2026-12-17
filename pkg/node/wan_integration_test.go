@@ -283,3 +283,50 @@ func TestPairingInviteViaRelay(t *testing.T) {
 		return bob.peer(t, alice).State == peers.StateRelayed
 	})
 }
+
+// TestSTUNServersApplyLive: nat.stunServers is applied without a restart,
+// in both directions, and an unrelated edit leaves the external addresses as
+// they are (that it does not re-query is checked by
+// TestSTUNServersLiveRequeriesOnChange in pkg/nat).
+func TestSTUNServersApplyLive(t *testing.T) {
+	d := startDaemonWith(t, "alice", daemonOpts{loopback: true, mod: func(c *config.Config) {
+		c.Listen.Addresses = []string{"quic://127.0.0.1:0"}
+	}})
+	if st := d.statusOf(t); len(st.ExternalAddresses) != 0 || len(st.NATMappings) != 0 {
+		t.Fatalf("external addresses before STUN: %+v", st)
+	}
+	set := func(path, value string) {
+		t.Helper()
+		if err := d.c.Call(t.Context(), "v1.config.set", ConfigSetParams{Path: path, Value: []byte(value)}, nil); err != nil {
+			t.Fatalf("config set %s: %v", path, err)
+		}
+	}
+	natAddrs := func(ev events.Event) int { return len(ev.Data.(events.NATChangedData).ExternalAddresses) }
+
+	set("nat.stunServers", `["`+stunServer(t)+`"]`)
+	d.waitEvent(t, events.NATChanged, func(ev events.Event) bool { return natAddrs(ev) > 0 })
+	st := d.statusOf(t)
+	own := d.addr("quic")
+	if !slices.Contains(st.ExternalAddresses, own) {
+		t.Fatalf("external %v does not contain the listen address %s", st.ExternalAddresses, own)
+	}
+	if !slices.ContainsFunc(st.NATMappings, func(m events.NATMapping) bool { return m.Method == "stun" }) {
+		t.Fatalf("no stun mapping: %+v", st.NATMappings)
+	}
+
+	set("device.name", `"x"`)
+	d.waitEvent(t, events.ConfigChanged, nil)
+	select {
+	case ev := <-d.sub.C():
+		if ev.Type == events.NATChanged {
+			t.Fatalf("unrelated edit published nat.changed: %+v", ev.Data)
+		}
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	set("nat.stunServers", `[]`)
+	d.waitEvent(t, events.NATChanged, func(ev events.Event) bool { return natAddrs(ev) == 0 })
+	if st := d.statusOf(t); len(st.ExternalAddresses) != 0 || len(st.NATMappings) != 0 {
+		t.Fatalf("results survived an empty list: %+v", st)
+	}
+}

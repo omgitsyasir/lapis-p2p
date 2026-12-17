@@ -57,10 +57,23 @@ HTTP API runs. `lapis-p2p config path` prints the config location.
 |---|---|
 | `config show` | The whole config |
 | `config get <path>` | One value |
-| `config set <path> <value>` | Set a value; `<value>` is JSON, anything else is stored as a string |
+| `config set <path> [<value>] [--value-stdin \| --value-file <path>]` | Set a value; `<value>` is JSON, anything else is stored as a string |
 | `config unset <path>` | Remove a value (back to its default) |
 | `config path` | Where the config file is |
 | `config validate [<file>]` | Validate the profile's config or another file |
+
+`config set` takes its value from exactly one of the positional `<value>`, `--value-stdin` or `--value-file <path>`
+(none or several is a usage error, exit 2). Reading it from stdin or a file keeps a secret, such as a relay URL with
+`token=`, out of the process list. The value is parsed the same way (JSON if valid, else a string). Exactly one trailing
+newline (`\n` or `\r\n`) is removed from stdin and file input and nothing else is trimmed; a positional value is never
+trimmed, and `-` is an ordinary string, not "stdin". Empty input (empty stdin or file, or only a newline) is refused
+with exit 8, so a script cannot write an empty secret by accident; pass `''` as the positional value to set an empty
+string. A missing or unreadable `--value-file` exits 1, and a value over about 1 MiB exits 8. It works through the daemon or
+offline, like the positional form.
+
+```sh
+printf '%s' 'relay://relay.example.net:22067/?id=<DeviceID>&token=<token>' | lapis-p2p config set relays.- --value-stdin
+```
 
 Paths are dotted (`mesh.enabled`, `peers.0.name`, `bridges.-` appends) or JSON Pointers
 (`/extensions/com.example.app`, for keys containing dots).

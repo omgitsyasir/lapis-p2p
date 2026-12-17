@@ -10,8 +10,10 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,6 +74,14 @@ func TestSTUNRoundTripAndRejects(t *testing.T) {
 // stunServer answers Binding requests with the source address it saw.
 func stunServer(t *testing.T) string {
 	t.Helper()
+	addr, _ := countingSTUNServer(t)
+	return addr
+}
+
+// countingSTUNServer is stunServer plus a counter of valid Binding requests.
+func countingSTUNServer(t *testing.T) (string, *atomic.Int64) {
+	t.Helper()
+	hits := new(atomic.Int64)
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -87,12 +97,24 @@ func stunServer(t *testing.T) string {
 			if n < stunHeaderLen || buf[1] != 0x01 || buf[0] != 0 {
 				continue
 			}
+			hits.Add(1)
 			var id txID
 			copy(id[:], buf[8:20])
 			src := netip.MustParseAddrPort(from.String())
 			pc.WriteTo(encodeBindingSuccess(id, src), from)
 		}
 	}()
+	return pc.LocalAddr().String(), hits
+}
+
+// silentUDP is a UDP socket that never answers.
+func silentUDP(t *testing.T) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
 	return pc.LocalAddr().String()
 }
 
@@ -217,5 +239,180 @@ func TestSTUNWithSkippedFamilyListener(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not stop")
+	}
+}
+
+// liveRig runs a nat.Service over a fresh QUIC transport with a long STUN
+// interval, so only list changes trigger queries.
+type liveRig struct {
+	svc    *Service
+	quic   string
+	sub    *events.Subscription
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func newLiveRig(t *testing.T, servers []string) *liveRig {
+	t.Helper()
+	tr, _ := newTransport(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	go tr.Serve(ctx, func(c *transport.Conn) { c.Close("unexpected") })
+	bus := events.NewBus()
+	r := &liveRig{
+		sub:    bus.Subscribe(16, string(events.NATChanged)),
+		quic:   tr.ListenAddrs()[0],
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	r.svc = New(Options{Sockets: tr, STUNServers: servers, Bus: bus, STUNInterval: time.Hour})
+	go func() { r.svc.Run(ctx); close(r.done) }()
+	t.Cleanup(func() { cancel(); <-r.done })
+	return r
+}
+
+func (r *liveRig) next(t *testing.T, within time.Duration) []string {
+	t.Helper()
+	select {
+	case ev := <-r.sub.C():
+		return ev.Data.(events.NATChangedData).ExternalAddresses
+	case <-time.After(within):
+		t.Fatal("no nat.changed event")
+		return nil
+	}
+}
+
+func (r *liveRig) expectQuiet(t *testing.T, d time.Duration) {
+	t.Helper()
+	select {
+	case ev := <-r.sub.C():
+		t.Fatalf("unexpected nat.changed %+v", ev.Data)
+	case <-time.After(d):
+	}
+}
+
+func TestSTUNServersLiveStartFromEmpty(t *testing.T) {
+	r := newLiveRig(t, nil)
+	r.expectQuiet(t, 300*time.Millisecond)
+	if pa := r.svc.PunchAddrs(); len(pa) != 0 {
+		t.Fatalf("punch addrs %v with no servers", pa)
+	}
+	addr, _ := countingSTUNServer(t)
+	r.svc.SetSTUNServers([]string{addr})
+	if got := r.next(t, 10*time.Second); !slices.Equal(got, []string{r.quic}) {
+		t.Fatalf("mapped %v, want %s", got, r.quic)
+	}
+	if pa := r.svc.PunchAddrs(); !slices.Equal(pa, []string{r.quic}) {
+		t.Fatalf("punch addrs %v", pa)
+	}
+	if m := r.svc.Mappings(); len(m) != 1 || m[0].Method != "stun" {
+		t.Fatalf("mappings %+v", m)
+	}
+}
+
+func TestSTUNServersLiveRequeriesOnChange(t *testing.T) {
+	a, _ := countingSTUNServer(t)
+	b, bHits := countingSTUNServer(t)
+	r := newLiveRig(t, []string{a})
+	r.next(t, 10*time.Second)
+
+	r.svc.SetSTUNServers([]string{b})
+	deadline := time.Now().Add(3 * time.Second)
+	for bHits.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the new server was not queried at once")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pa := r.svc.PunchAddrs(); !slices.Equal(pa, []string{r.quic}) {
+		t.Fatalf("mapping lost across a list change: %v", pa)
+	}
+	time.Sleep(200 * time.Millisecond)
+	before := bHits.Load()
+	r.svc.SetSTUNServers([]string{b}) // identical: no-op
+	time.Sleep(300 * time.Millisecond)
+	if after := bHits.Load(); after != before {
+		t.Fatalf("an identical list re-queried (%d -> %d)", before, after)
+	}
+}
+
+func TestSTUNServersLiveEmptyDropsResults(t *testing.T) {
+	a, hits := countingSTUNServer(t)
+	r := newLiveRig(t, []string{a})
+	r.next(t, 10*time.Second)
+
+	r.svc.SetSTUNServers(nil)
+	if ea := r.svc.ExternalAddresses(); len(ea) != 0 {
+		t.Fatalf("external %v after emptying", ea)
+	}
+	if pa := r.svc.PunchAddrs(); len(pa) != 0 {
+		t.Fatalf("punch %v after emptying", pa)
+	}
+	if m := r.svc.Mappings(); len(m) != 0 {
+		t.Fatalf("mappings %+v after emptying", m)
+	}
+	if got := r.next(t, 3*time.Second); got == nil || len(got) != 0 {
+		t.Fatalf("nat.changed addresses %#v, want empty non-nil", got)
+	}
+	time.Sleep(200 * time.Millisecond)
+	before := hits.Load()
+	time.Sleep(300 * time.Millisecond)
+	if hits.Load() != before {
+		t.Fatal("server still queried with an empty list")
+	}
+
+	r.svc.SetSTUNServers([]string{a}) // reader restarts
+	if got := r.next(t, 10*time.Second); !slices.Equal(got, []string{r.quic}) {
+		t.Fatalf("restored %v, want %s", got, r.quic)
+	}
+}
+
+func TestSTUNServersLiveAbortsInFlightQuery(t *testing.T) {
+	r := newLiveRig(t, []string{silentUDP(t)})
+	time.Sleep(200 * time.Millisecond) // the query is in flight
+	good, _ := countingSTUNServer(t)
+	r.svc.SetSTUNServers([]string{good})
+	if got := r.next(t, 3*time.Second); !slices.Equal(got, []string{r.quic}) {
+		t.Fatalf("mapped %v, want %s", got, r.quic)
+	}
+	if pa := r.svc.PunchAddrs(); !slices.Equal(pa, []string{r.quic}) {
+		t.Fatalf("punch addrs %v", pa)
+	}
+}
+
+func TestSTUNServersLiveRunStopsCleanly(t *testing.T) {
+	good, _ := countingSTUNServer(t)
+	before := runtime.NumGoroutine()
+	for _, initial := range [][]string{nil, {good}} {
+		tr, _ := newTransport(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		svc := New(Options{Sockets: tr, STUNServers: initial, STUNInterval: time.Hour})
+		done := make(chan struct{})
+		go func() { svc.Run(ctx); close(done) }()
+		time.Sleep(100 * time.Millisecond)
+		svc.SetSTUNServers([]string{good})
+		svc.SetSTUNServers(nil)
+		svc.SetSTUNServers([]string{silentUDP(t)})
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run did not stop")
+		}
+		finished := make(chan struct{})
+		go func() { svc.SetSTUNServers([]string{good}); svc.SetSTUNServers(nil); close(finished) }()
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SetSTUNServers blocked after Run returned")
+		}
+		tr.Close()
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for runtime.NumGoroutine() > before+2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines %d, was %d before", runtime.NumGoroutine(), before)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

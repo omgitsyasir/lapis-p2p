@@ -11,9 +11,27 @@ prints the full JSON Schema with descriptions.
 
 ## What applies when
 
-| Applies live | Read at daemon start (restart to change) |
-|---|---|
-| `peers` (roles, overrides, introducers), `services`, `forwards`, `bridges`, `shares`, `transfer`, `discoveryServer`, `relayServer`, `exitNode`, `proxy.exit`, `device.name` | `listen`, `discovery`, `nat`, `relays`, `control`, `mesh`, `proxy.enabled`, `proxy.address` |
+`live` = applied by the running daemon at once; `restart` = read once at daemon start. `version` is not a setting
+(it is migrated on load). A row for a key covers everything below it.
+
+| Key | Applies | Notes |
+|---|---|---|
+| `device` | live | new connections and pairing use the new name; connected peers keep the old one until they reconnect |
+| `listen` | restart | includes `listen.strict` |
+| `discovery` | restart | local and global |
+| `nat.stunServers` | live | re-queries at once; `nat.changed` is published when the external addresses change; an empty list drops STUN results |
+| `nat.upnp` / `nat.natpmp` | restart | |
+| `relays` | restart | |
+| `rendezvous` | live | not read yet (reserved for internet short codes) |
+| `control` | restart | HTTP API |
+| `mesh` | restart | |
+| `proxy.enabled` / `proxy.address` | restart | |
+| `proxy.exit` | live | |
+| `peers` | live | roles, overrides, introducers |
+| `services` / `forwards` / `bridges` | live | |
+| `shares` / `transfer` | live | |
+| `discoveryServer` / `relayServer` / `exitNode` | live | limits such as `maxBytesPerSec` and `maxCircuitsPerPeer` included |
+| `extensions` | live | opaque to lapis-p2p |
 
 ## Keys
 
@@ -51,7 +69,7 @@ address, so an outbound-only daemon cannot host pairing (`pair.start` in invite 
 
 | Key | Default | Notes |
 |---|---|---|
-| `nat.stunServers` | `[]` | `host:port`; enables STUN and hole punching |
+| `nat.stunServers` | `[]` | `host:port`; enables STUN and hole punching; applies live (see What applies when) |
 | `nat.upnp` / `nat.natpmp` | `true` / `true` | port mapping on the default gateway |
 | `relays` | `[]` | `relay://host:port/?id=<DeviceID>[&token=…]` or `dynamic+https://…` pools |
 | `rendezvous` | `[]` | reserved for internet short codes |

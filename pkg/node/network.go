@@ -61,6 +61,7 @@ func (nw *network) apply(cfg *config.Config) {
 	nw.peers.SetPeers(cfg.Peers)
 	nw.services.SetConfig(cfg.Services, cfg.Forwards)
 	nw.bridge.SetConfig(cfg.Bridges)
+	nw.nat.SetSTUNServers(cfg.NAT.STUNServers)
 	if nw.router != nil {
 		ids := make([]identity.DeviceID, 0, len(cfg.Peers))
 		for _, p := range cfg.Peers {
@@ -80,8 +81,9 @@ func (nw *network) apply(cfg *config.Config) {
 }
 
 // startNetwork binds the transport and starts every network service.
-// Listen, discovery, NAT and relay settings are read once; changing them
-// requires a daemon restart. Peer list changes apply live.
+// Listen, discovery, relay and the other NAT settings are read once;
+// changing them requires a daemon restart. nat.stunServers and the peer list
+// apply live (see docs/configuration.md, "What applies when").
 func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, error) {
 	cfg := n.Config()
 	nw := &network{}

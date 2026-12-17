@@ -13,7 +13,8 @@ same change.
   checklist to confirm a green tree, then pick up the next milestone in §14.
 - **State as of 2026-12-11:** every milestone below is implemented and tested on Linux + Windows CI.
   v0.2.0 work is in progress on `dev`; items A1 (peer feature negotiation, §8.6), A7 (typed error reasons, §9) and A8 (listeners that
-  never stop the daemon, §8.6) are implemented.
+  never stop the daemon, §8.6), A9 (live `nat.stunServers` + the live/restart table, §8.7, §9) and A10 (`config set
+  --value-stdin`/`--value-file`, §9) are implemented.
   1. Foundation: identity, config/profiles, events, JSON-RPC control socket + HTTP API, capabilities, CLI.
   2. Transport (QUIC + TLS/TCP/yamux) and LAN discovery, peer manager.
   3. WAN: STUN / NAT-PMP / UPnP, hole punching, global discovery client, relay fallback.
@@ -525,7 +526,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   after 3× interval (`peer.lost`); a new `instance` means a restart and re-fires `peer.discovered`. Beacons skip
   loopback and point-to-point interfaces (e.g. `tailscale0`), which also keeps announcements off VPN tunnels.
   Missing multicast is a warning, not an error.
-- Listen and discovery settings are read at daemon start (restart to change); the peer list applies live.
+- Listen and discovery settings are read at daemon start (restart to change); the peer list applies live, and so does
+  `nat.stunServers` (§8.7).
 - Config stays **JSON** (`config.json`). TOML was suggested in the Phase 2 brief, but strict unknown-field
   rejection, JSON Pointer editing and schema generation all depend on JSON; switching needs maintainer agreement.
 - Tests use loopback listeners and a random multicast port on the real group addresses, never the default port,
@@ -538,6 +540,10 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - **STUN** (`pkg/nat`): RFC 5389 Binding over each QUIC socket (`Transport.PacketConn`), retransmit from 250ms,
   re-query every 90s to keep the mapping warm. Results feed `ExternalAddresses()` (announced) and
   `PunchAddrs()` (QUIC only). `nat.stunServers` is empty by default, so STUN is off unless configured.
+  **Live (A9):** `Service.SetSTUNServers` (called from `network.apply`) swaps the list; an unchanged list is a no-op.
+  Each QUIC family loop starts its STUN reader lazily (only while the list is non-empty), aborts an in-flight query
+  when the list changes, discards results of a stale list generation, re-queries at once, and an empty list drops the
+  results and publishes `nat.changed` (also published whenever the list change alters the external address set).
 - **Port mapping:** NAT-PMP first, then UPnP IGD (SSDP to `239.255.255.250:1900`, a protocol constant, not an
   endpoint), on the default gateway only; 1h leases renewed at half; mappings removed on shutdown. Loopback and
   IPv6-specific listeners are never mapped. UPnP error 725 falls back to a permanent lease. NAT-PMP lifetimes
@@ -747,7 +753,7 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 
 ### CLI
 - Global flags: `-p/--profile`, `--home`, `--json`, `--log-level` (stderr).
-- Commands: `init [--name]`, `daemon [--init]`, `status`, `config show|get <path>|set <path> <value>|unset
+- Commands: `init [--name]`, `daemon [--init]`, `status`, `config show|get <path>|set <path> [<value>] [--value-stdin|--value-file <path>]|unset
   <path>|path|validate [<file>]`, `peers [list] | add <device-id> [--name] [--addr ...] [--no-discovery]
   [--auto-accept] | remove <device-id>`, `events [-t types,prefix.*]`, `pair [--invite] [--ttl 10m] [--no-wait]`,
   `accept <code-or-invite> [--name]`, `capabilities`, `schema [all|config|events|rpc|capabilities]`, `version`. `pair` waits for the outcome (Ctrl-C
@@ -773,7 +779,13 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - **Exit codes (stable):** 0 ok, 1 error, 2 usage, 3 daemon not running, 4 not compiled in, 5 auth/pairing failed,
   6 profile not initialized, 7 daemon already running, 8 invalid config/params. Pinned by
   `cmd/lapis-p2p/main_test.go`.
-- `config set PATH VALUE`: VALUE is JSON; anything that isn't valid JSON is treated as a string. PATH is dotted
+- `config set PATH [VALUE] [--value-stdin | --value-file FILE]`: exactly one of the three sources (else usage, exit 2,
+  and nothing is read). The value is JSON; anything that isn't valid JSON is treated as a string. Stdin and file input
+  lose exactly one trailing `\n` or `\r\n`; the positional VALUE is never trimmed and `-` is a plain string. Empty
+  stdin/file input (or only a newline) is refused with exit 8 (pass `''` as VALUE to set an empty string); a missing
+  or unreadable file or a stdin read error exits 1; a value over ~1 MiB (`maxValueBytes`) exits 8. This keeps secrets
+  (relay `token=`) out of argv. The CLI reads stdin through `App.stdin` (`runIO`; `run` wraps it with `os.Stdin`).
+  Config validation errors never echo a `token=` value (`config.redactSecrets`). PATH is dotted
   (`mesh.enabled`, `peers.0.name`, `peers.-` to append) or a JSON Pointer (`/extensions/com.example.app`, needed
   for keys containing dots).
 
@@ -785,9 +797,10 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `*FieldError{Path, Message}` joined.
 - Every endpoint list (`discovery.global`, `relays`, `nat.stunServers`, `rendezvous`) defaults to `[]`.
 - `services`, `forwards`, `bridges` and `shares` default to `[]`; names are DNS labels; ranges span ≤256 ports.
-  `mode: datagram` requires `udp` in `protocols`. Services, forwards, bridges, shares, `transfer`, the peer
-  list (roles included), the host modules and `proxy.exit` apply live; `proxy.enabled/address` and `mesh` are
-  read at daemon start. New sections need no migration (absent = defaults); `version` stays 1.
+  `mode: datagram` requires `udp` in `protocols`. Read once at daemon start (restart to change): `listen`, `discovery`, `nat.upnp`, `nat.natpmp`,
+  `relays`, `control`, `mesh`, `proxy.enabled`, `proxy.address`. Everything else applies live, including
+  `nat.stunServers` (A9). The table in `docs/configuration.md` ("What applies when") lists every key, and
+  `TestDocsConfigAppliesTable` pins the restart set, so changing either means editing both. New sections need no migration (absent = defaults); `version` stays 1.
 - **Key reference** (defaults after `init`; `lapis-p2p schema config` has descriptions and types):
 
   | Key | Default / shape |

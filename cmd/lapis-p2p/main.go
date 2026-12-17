@@ -53,7 +53,10 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
+// run is runIO without stdin (reads from the process stdin).
+func run(args []string, stdout, stderr io.Writer) int { return runIO(args, os.Stdin, stdout, stderr) }
+
+func runIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var cli CLI
 	exitCode := -1
 	parser, err := kong.New(&cli,
@@ -75,10 +78,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		// Parsing failed, so flags were not bound; honour --json anyway so
 		// embedders always get a machine-readable error.
 		cli.Globals.JSON = slices.Contains(args, "--json")
-		app := newApp(&cli.Globals, stdout, stderr)
+		app := newApp(&cli.Globals, stdin, stdout, stderr)
 		return app.fail(&exitErr{code: ExitUsage, kind: "usage", err: fmt.Errorf("%w (see 'lapis-p2p --help')", err)})
 	}
-	app := newApp(&cli.Globals, stdout, stderr)
+	app := newApp(&cli.Globals, stdin, stdout, stderr)
 	if err := kctx.Run(app); err != nil {
 		return app.fail(err)
 	}

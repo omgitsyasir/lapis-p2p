@@ -313,3 +313,31 @@ func TestListenStrictConfig(t *testing.T) {
 		t.Fatalf("schema listen.strict = %v", s)
 	}
 }
+
+// A relay URL carries token=<secret>; validation errors must never echo it.
+func TestValidationDoesNotEchoRelayToken(t *testing.T) {
+	const secret = "s3cretT0ken"
+	for _, bad := range []string{
+		"relay://relay.example.net:22067/%zz?id=" + testPeer + "&token=" + secret,
+		"relay://relay.example.net:bad/?token=" + secret,
+		"relay://[::1/?token=" + secret,
+	} {
+		c := Default()
+		c.Relays = []string{bad}
+		err := c.Validate()
+		if err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error echoes the token: %v", err)
+		}
+		c = Default()
+		c.Peers = []PeerConfig{{DeviceID: testID(t), Addresses: []string{bad}}}
+		if err := c.Validate(); err == nil || strings.Contains(err.Error(), secret) {
+			t.Errorf("peer address error: %v", err)
+		}
+	}
+	if got := redactSecrets("x?id=1&token=abc&y=2"); got != "x?id=1&token=REDACTED&y=2" {
+		t.Errorf("redactSecrets: %q", got)
+	}
+}

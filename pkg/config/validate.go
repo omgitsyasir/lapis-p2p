@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -125,10 +126,20 @@ func (v *validator) listenURL(path, s string) {
 	}
 }
 
+// tokenParam matches a token=<secret> query parameter (relay URLs carry one).
+var tokenParam = regexp.MustCompile(`(?i)([?&;]token=)[^&;\s"]*`)
+
+// redactSecrets hides token values so validation errors never echo them.
+func redactSecrets(s string) string { return tokenParam.ReplaceAllString(s, "${1}REDACTED") }
+
 func (v *validator) urlScheme(path, s string, schemes ...string) {
 	u, err := url.Parse(s)
 	if err != nil {
-		v.add(path, "invalid URL: %v", err)
+		// *url.Error quotes the whole URL; keep only the reason.
+		if ue, ok := errors.AsType[*url.Error](err); ok {
+			err = ue.Err
+		}
+		v.add(path, "invalid URL: %s", redactSecrets(err.Error()))
 		return
 	}
 	for _, sc := range schemes {

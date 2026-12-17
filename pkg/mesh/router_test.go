@@ -166,7 +166,16 @@ func TestRouterIPv4Collisions(t *testing.T) {
 	r.SetSelf(mid)
 	r.SetPeers([]identity.DeviceID{small, large})
 
+	// x must not be the attempt-0 guess of any of the three IDs: with random
+	// IDs in a /24 a fixed address collided with a guess about 1 run in 125,
+	// and the router then (correctly) routed it elsewhere.
+	guessed := func(a netip.Addr) bool {
+		return slices.ContainsFunc(ids, func(id identity.DeviceID) bool { return Addresses(prefix, cidr, id)[1] == a })
+	}
 	x := netip.MustParseAddr("100.112.0.77")
+	for guessed(x) {
+		x = x.Next()
+	}
 	if d := r.PeerIPv4(large, x); d.MoveSelf || len(d.Notify) != 0 {
 		t.Fatalf("first claim: %+v", d)
 	}

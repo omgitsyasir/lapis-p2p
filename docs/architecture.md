@@ -103,7 +103,7 @@ Go API.
 | **LAN beacon** | nothing | multicast `239.192.152.149:24827` / `[ff12::4c50:3250]:24827`, own magic `LP2P`; skips loopback and point-to-point (VPN) interfaces |
 | **Static addresses** | an address | `quic://host:port`, `tcp://host:port` in the peer entry |
 | **NAT-PMP / UPnP IGD** | a cooperative router | on by default; talks only to the default gateway; 1 h leases renewed at half |
-| **STUN** | `nat.stunServers` | runs on each bound QUIC listener's own UDP socket, so the mapped address is the one peers reach |
+| **STUN** | `nat.stunServers` | runs on each bound QUIC listener's own UDP socket, so the mapped address is the one peers reach; the list applies without a restart |
 | **Hole punching** | STUN on both sides | connected peers exchange mapped `quic://` addresses and dial each other simultaneously |
 | **Upgrade loop** | a connection below QUIC | retries better candidates and hole punching in the background (2 s → 5 min) |
 | **Global discovery** | `discovery.global` | `stdiscosrv`-compatible, HTTPS + mTLS, server DeviceID pinned in the handshake |

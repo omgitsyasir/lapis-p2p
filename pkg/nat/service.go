@@ -30,7 +30,7 @@ type Sockets interface {
 // Options configures a Service.
 type Options struct {
 	Sockets     Sockets
-	STUNServers []string // host[:port]; empty disables STUN
+	STUNServers []string // host[:port]; initial list, empty disables STUN; change with SetSTUNServers
 	UPnP        bool
 	NATPMP      bool
 	Bus         *events.Bus
@@ -59,10 +59,13 @@ type mapping struct {
 type Service struct {
 	opts Options
 
-	mu       sync.Mutex
-	stun     map[string]netip.AddrPort // family → mapped address
-	mapped   []mapping                 // UPnP / NAT-PMP
-	lastSent []string
+	mu          sync.Mutex
+	stun        map[string]netip.AddrPort // family → mapped address
+	stunServers []string                  // current list (see SetSTUNServers)
+	stunGen     uint64                    // bumped on every effective list change
+	stunChanged chan struct{}             // closed and replaced on every effective list change
+	mapped      []mapping                 // UPnP / NAT-PMP
+	lastSent    []string
 }
 
 // New returns a NAT service; call Run to start it.
@@ -78,24 +81,23 @@ func New(opts Options) *Service {
 	opts.pmpPort = cmp.Or(opts.pmpPort, natpmpPort)
 	opts.ssdpAddr = cmp.Or(opts.ssdpAddr, ssdpIPv4)
 	opts.minRenew = cmp.Or(opts.minRenew, 30*time.Second)
-	return &Service{opts: opts, stun: map[string]netip.AddrPort{}}
+	servers := slices.Clone(opts.STUNServers)
+	opts.STUNServers = nil // the live list is Service.stunServers
+	return &Service{opts: opts, stun: map[string]netip.AddrPort{}, stunServers: servers, stunChanged: make(chan struct{})}
 }
 
 // Run keeps STUN results and port mappings fresh until ctx is done, then
 // removes the port mappings it created.
 func (s *Service) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
-	if len(s.opts.STUNServers) > 0 {
-		for _, fam := range s.opts.Sockets.QUICFamilies() {
-			pc := s.opts.Sockets.PacketConn(fam)
-			if pc == nil {
-				continue
-			}
-			network := map[string]string{"4": "udp4", "6": "udp6"}[fam]
-			c := NewSTUNClient(pc, cmp.Or(network, "udp"))
-			wg.Go(func() { c.Run(ctx) })
-			wg.Go(func() { s.stunLoop(ctx, fam, c) })
+	for _, fam := range s.opts.Sockets.QUICFamilies() {
+		pc := s.opts.Sockets.PacketConn(fam)
+		if pc == nil {
+			continue
 		}
+		// The loop starts its STUN reader only while servers are
+		// configured, so a default daemon runs no reader.
+		wg.Go(func() { s.stunLoop(ctx, fam, pc) })
 	}
 	if s.opts.UPnP || s.opts.NATPMP {
 		wg.Go(func() { s.mapLoop(ctx) })
@@ -104,23 +106,119 @@ func (s *Service) Run(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) stunLoop(ctx context.Context, fam string, c *STUNClient) {
+// SetSTUNServers replaces the STUN server list. Running loops re-query at
+// once, an in-flight query of the old list is aborted, and an empty list
+// drops the STUN results. An unchanged list is a no-op. It is safe before,
+// during and after Run.
+func (s *Service) SetSTUNServers(servers []string) {
+	s.mu.Lock()
+	if slices.Equal(servers, s.stunServers) {
+		s.mu.Unlock()
+		return
+	}
+	s.stunServers = slices.Clone(servers)
+	s.stunGen++
+	close(s.stunChanged)
+	s.stunChanged = make(chan struct{})
+	emptied := len(servers) == 0
+	if emptied {
+		clear(s.stun)
+	}
+	s.mu.Unlock()
+	if emptied {
+		s.publish()
+	}
+}
+
+func (s *Service) stunSnapshot() (servers []string, gen uint64, changed <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.stunServers), s.stunGen, s.stunChanged
+}
+
+func (s *Service) stunLoop(ctx context.Context, fam string, pc net.PacketConn) {
+	network := cmp.Or(map[string]string{"4": "udp4", "6": "udp6"}[fam], "udp")
+	var (
+		client     *STUNClient
+		readerStop context.CancelFunc
+		readerDone chan struct{}
+	)
+	startReader := func() {
+		if client != nil {
+			return
+		}
+		client = NewSTUNClient(pc, network)
+		var rctx context.Context
+		rctx, readerStop = context.WithCancel(ctx)
+		done := make(chan struct{})
+		readerDone = done
+		go func(c *STUNClient) {
+			defer close(done)
+			c.Run(rctx)
+		}(client)
+	}
+	stopReader := func() {
+		if client == nil {
+			return
+		}
+		readerStop() // cancel before waiting
+		<-readerDone
+		client = nil
+		pc.SetReadDeadline(time.Time{}) // best effort: drop the reader's stale deadline
+	}
+	defer stopReader()
+
 	for {
+		servers, gen, changed := s.stunSnapshot()
+		if len(servers) == 0 {
+			stopReader()
+			select {
+			case <-ctx.Done():
+				return
+			case <-changed:
+			}
+			continue
+		}
+		startReader() // before the first query: quic-go drops non-QUIC packets until a reader ran
+
+		// The walk runs under ictx, which a list change cancels at once.
+		ictx, icancel := context.WithCancel(ctx)
+		watchDone := make(chan struct{})
+		watchExit := make(chan struct{})
+		go func() {
+			defer close(watchExit)
+			select {
+			case <-changed:
+				icancel()
+			case <-watchDone:
+			}
+		}()
 		var got netip.AddrPort
-		for _, srv := range s.opts.STUNServers {
-			qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			ap, err := c.Query(qctx, srv)
+		for _, srv := range servers {
+			qctx, cancel := context.WithTimeout(ictx, 5*time.Second)
+			ap, err := client.Query(qctx, srv)
 			cancel()
 			if err == nil {
 				got = ap
 				break
 			}
-			if ctx.Err() != nil {
-				return
+			if ictx.Err() != nil {
+				break
 			}
 			s.opts.Logger.Debug("STUN query failed", "server", srv, "err", err)
 		}
+		close(watchDone)
+		<-watchExit
+		icancel()
+		if ctx.Err() != nil {
+			return
+		}
+
 		s.mu.Lock()
+		if s.stunGen != gen {
+			s.mu.Unlock() // the list changed meanwhile: discard and start over
+			continue
+		}
 		if got.IsValid() {
 			s.stun[fam] = got
 		} else {
@@ -128,10 +226,15 @@ func (s *Service) stunLoop(ctx context.Context, fam string, c *STUNClient) {
 		}
 		s.mu.Unlock()
 		s.publish()
+
+		timer := time.NewTimer(s.opts.STUNInterval)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(s.opts.STUNInterval):
+		case <-changed:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }
