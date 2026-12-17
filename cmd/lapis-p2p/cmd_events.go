@@ -20,7 +20,8 @@ import (
 
 // EventsCmd streams events from the daemon until interrupted or the daemon stops.
 type EventsCmd struct {
-	Types []string `short:"t" sep:"," help:"Event types or prefixes (peer.*) to include; default all."`
+	Types  []string `short:"t" sep:"," help:"Event types or prefixes (peer.*) to include; default all."`
+	Topics []string `name:"topic" sep:"," help:"App message topics (or prefix.*) to include in app.* events; other event types are unaffected."`
 }
 
 // Run executes the command.
@@ -32,7 +33,7 @@ func (c *EventsCmd) Run(app *App) error {
 		return err
 	}
 	defer cl.Close()
-	evs, err := cl.Subscribe(ctx, control.SubscribeParams{Types: c.Types})
+	evs, err := cl.Subscribe(ctx, control.SubscribeParams{Types: c.Types, Topics: c.Topics})
 	if err != nil {
 		return err
 	}

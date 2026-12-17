@@ -32,6 +32,7 @@ func always(*Node) bool { return true }
 // announce nothing, so only features introduced in v0.2.0 or later may be
 // gated on.
 var wireFeatures = []wireFeature{
+	{"app.messages", always},
 	{"transfer", always},
 	{"transfer.multisource", always},
 }

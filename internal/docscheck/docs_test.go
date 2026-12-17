@@ -120,7 +120,9 @@ func appliesRows(t *testing.T) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, sec, ok := strings.Cut(string(data), "\n## What applies when\n")
+	// Windows checkouts may convert to CRLF; compare with LF only.
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	_, sec, ok := strings.Cut(text, "\n## What applies when\n")
 	if !ok {
 		t.Fatal("docs/configuration.md has no '## What applies when' section")
 	}

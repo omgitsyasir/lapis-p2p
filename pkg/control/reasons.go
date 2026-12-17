@@ -55,6 +55,12 @@ const (
 	ReasonNotAdmin             = "not-admin"
 	ReasonAdminChangeForbidden = "admin-change-forbidden"
 	ReasonForbidden            = "forbidden"
+
+	// App messages.
+	ReasonNoAck             = "no-ack"
+	ReasonNoReceiver        = "no-receiver"
+	ReasonTopicNotAvailable = "topic-not-available"
+	ReasonRateLimited       = "rate-limited"
 )
 
 // ReasonInfo describes one catalogue entry.
@@ -89,6 +95,10 @@ var reasonCatalogue = []ReasonInfo{
 	{Reason: ReasonNotAdmin, Code: CodeForbidden, Description: "The calling peer is not (or no longer) an admin of this device."},
 	{Reason: ReasonAdminChangeForbidden, Code: CodeForbidden, Description: "Admin roles can only be granted or revoked through the local control socket."},
 	{Reason: ReasonForbidden, Code: CodeForbidden, Description: "The caller may not do this."},
+	{Reason: ReasonNoAck, Code: CodeUnavailable, Description: "The peer did not acknowledge the app message within 10 seconds."},
+	{Reason: ReasonNoReceiver, Code: CodeUnavailable, Description: "The peer allows the topic but no subscription on it is listening right now."},
+	{Reason: ReasonTopicNotAvailable, Code: CodeForbidden, Description: "The peer refused the topic (unknown to it or not allowed for this device; the two cases are indistinguishable by design)."},
+	{Reason: ReasonRateLimited, Code: CodeConflict, Description: "The peer's per-peer app message rate limit was exceeded."},
 	{Reason: ReasonNotCompiled, Code: CodeNotCompiled, Description: "The feature is not compiled into this build tier."},
 	{Reason: ReasonInternal, Code: CodeInternalError, Description: "Unexpected failure (I/O or an unclassified error)."},
 }

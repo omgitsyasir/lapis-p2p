@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/omgitsyasir/lapis-p2p/pkg/appmsg"
 	"github.com/omgitsyasir/lapis-p2p/pkg/capabilities"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
@@ -222,6 +223,33 @@ func TestStatusListenErrorsSchema(t *testing.T) {
 	for _, r := range data["required"].([]any) {
 		if r == "listenErrors" {
 			t.Error("daemon.started listenErrors must be optional")
+		}
+	}
+}
+
+func TestMapErrorApp(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		reason string
+	}{
+		{appmsg.ErrNoAck, control.ReasonNoAck},
+		{appmsg.ErrNoReceiver, control.ReasonNoReceiver},
+		{appmsg.ErrTopicNotAvailable, control.ReasonTopicNotAvailable},
+		{appmsg.ErrRateLimited, control.ReasonRateLimited},
+		{appmsg.ErrInvalid, control.ReasonInvalid},
+		{appmsg.ErrNotRunning, control.ReasonNotRunning},
+		{config.ErrAppTopicNotFound, control.ReasonNotFound},
+	} {
+		for _, err := range []error{tc.err, fmt.Errorf("wrapped: %w", tc.err)} {
+			got := fail(err, "")
+			var re *control.Error
+			if !errors.As(got, &re) || re.Reason() != tc.reason {
+				t.Errorf("%v: reason %q, want %q", err, control.ReasonOf(got), tc.reason)
+				continue
+			}
+			if code, _ := control.ReasonCode(tc.reason); re.Code != code || !errors.Is(got, tc.err) {
+				t.Errorf("%v: code %d, want %d (or lost the cause)", err, re.Code, code)
+			}
 		}
 	}
 }

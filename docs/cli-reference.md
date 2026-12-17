@@ -126,11 +126,26 @@ pushed transfers, or when the other peer shares the content under another name).
 probes every connected trusted peer for the pull's share reference. Sources that turn out not to have the
 identical content, or that refuse, are reported per source and never used.
 
+### App messages
+
+| Command | Purpose |
+|---|---|
+| `app send <peer> <topic> <json> [--timeout 30s]` | Send a JSON value to a connected peer and wait for its acknowledgement; `--timeout 0` does not wait for a connection |
+| `app topics [list]` | List the topics this device accepts app messages on |
+| `app topics set <topic> [--allow ID …] [--role R,…] [--all-trusted]` | Accept a topic from the listed peers and roles (replaces the topic's entry) |
+| `app topics remove <topic>` | Stop accepting a topic |
+| `events [-t types] [--topic topics]` | `--topic a,p.*` limits `app.*` events to those topics (other events are unaffected) |
+
+`app send` prints `Delivered <id>.` (`--json`: `{"id", "state":"delivered"}`). Delivered means a live subscription on
+the peer received it, so a peer that allows the topic but is not listening answers `no-receiver`; see
+[App messages](architecture.md#app-messages). `app topics set` needs `--allow`, `--role` or `--all-trusted`
+(usage error otherwise), and `app send` needs a running daemon.
+
 ### Which commands need the daemon
 
-- **Daemon only:** `connect`, `disconnect`, `exit`, `peer call`, `pair`, `accept`, every transfer command,
+- **Daemon only:** `connect`, `disconnect`, `exit`, `peer call`, `pair`, `accept`, every transfer command, `app send`,
   `events`, `status`.
-- **Either:** `config set/unset`, `peers add/remove`, `peer role/set`, `expose/unexpose` edit `config.json`
+- **Either:** `config set/unset`, `peers add/remove`, `peer role/set`, `expose/unexpose`, `app topics` (list, set, remove) edit `config.json`
   directly when the daemon is stopped, and go through the daemon when it is running so the change applies (and
   is announced) at once.
 - **Offline:** `init`, `capabilities`, `schema`, `version`, `config show/get/path/validate`.
@@ -244,7 +259,7 @@ authoritative list with schemas.
 |---|---|
 | meta | `v1.methods`, `v1.status`, `v1.capabilities`, `v1.daemon.shutdown` |
 | config | `v1.config.get`, `v1.config.set`, `v1.config.unset`, `v1.config.replace` |
-| events | `v1.events.subscribe {types?, buffer?}` → `v1.event` notifications, `v1.events.unsubscribe` |
+| events | `v1.events.subscribe {types?, topics?, buffer?}` → `v1.event` notifications, `v1.events.unsubscribe` |
 | peers | `v1.peers.list`, `v1.peers.add`, `v1.peers.remove`, `v1.peers.ping` |
 | per peer | `v1.peer.role`, `v1.peer.set`, `v1.peer.permissions`, `v1.peer.call` |
 | discovery | `v1.discovery.lan`, `v1.discovery.global` |
@@ -252,11 +267,23 @@ authoritative list with schemas.
 | services | `v1.services.list`, `v1.services.expose`, `v1.services.unexpose`, `v1.services.connect`, `v1.services.disconnect`, `v1.bridges.list` |
 | exit | `v1.exit.use`, `v1.exit.status` |
 | transfers | `v1.transfer.send`, `v1.transfer.pull`, `v1.transfer.sources`, `v1.transfer.list`, `v1.transfer.approve`, `v1.transfer.reject`, `v1.transfer.cancel` |
+| app messages | `v1.app.send`, `v1.app.topics.set`, `v1.app.topics.remove`, `v1.app.topics.list` |
 
 Multi-source parameters: `v1.transfer.pull {peer, share, directory?, sources?: ["<peer>" | "<peer>=<share>[/<path>]"],
 autoSources?}` and `v1.transfer.sources {id, sources?, autoSources?}` (at most 16 sources; `-32002` when the
 transfer is not incoming or already finished). `transfer.Status` reports `sources: [{peer, share, auto?, state
 (active/unavailable/mismatch/refused/failed), bytes, error?}]` and `autoSources`.
+
+App message parameters: `v1.app.send {peer, topic, data, connectTimeoutSeconds?}` → `{id, state: "delivered"}`
+(`data` is any JSON value, `null` included, required, at most 65536 bytes compact; `connectTimeoutSeconds` is 0 to
+3600, default 30, and 0 neither waits nor wakes the dialer). `v1.app.topics.set {topic, allow?, allowAllTrusted?,
+roles?}` replaces the topic's entry and needs at least one of the three (use `v1.app.topics.remove {topic}` to
+revoke; `-32602` `not-found` for an unknown topic) and returns the stored entry; `v1.app.topics.list` returns
+the entries. Edits go through the serialized config editor, so concurrent callers never lose each other's
+changes. A remote admin can call them through `v1.peer.call`. `v1.events.subscribe` accepts `topics`: exact
+topics or `prefix.*` that filter `app.*` events (invalid entries, or more than 64, are `-32602` `invalid`); an
+unfiltered subscription is also a receiver. Compare-and-swap (`ifVersion`) for these edits arrives with config
+versions; until then an unknown `ifVersion` field is rejected as `invalid`.
 
 **Peer features.** `peers.Status.features` (results of `v1.peers.list`, `v1.peers.add`, `v1.pair.accept`) lists the
 names announced in the peer's hello; it is absent while the peer is disconnected or for v0.1.0 peers. Gate new
@@ -301,6 +328,10 @@ to the code. Parse, invalid-request and method-not-found errors happen before a 
 | `admin-change-forbidden` | -32005 | Admin roles can only be granted or revoked through the local control socket. |
 | `forbidden` | -32005 | The caller may not do this (for example a remote admin chaining `v1.peer.call`). |
 | `not-compiled` | -32001 | The feature is not compiled into this build tier. |
+| `no-ack` | -32003 | The peer did not acknowledge the app message within 10 seconds (it may still have been delivered). |
+| `no-receiver` | -32003 | The peer allows the topic but no subscription on it is listening right now. |
+| `topic-not-available` | -32005 | The peer refused the topic: unknown to it or not allowed for this device (the two cases are indistinguishable by design). |
+| `rate-limited` | -32002 | The peer's per-peer app message rate limit (`app.rateLimitPerPeer`) was exceeded. |
 | `internal` | -32603 | Unexpected failure (I/O or an unclassified error). |
 
 `address-in-use` is what `v1.services.connect` returns when the requested loopback port is taken, so a client can
@@ -312,7 +343,7 @@ unsupported name or that is not a regular file or directory, and a config edit t
 `v1.config.replace` save failure (I/O) went from `-32602` to `-32603 internal`; and `v1.services.connect` while
 networking is not running went from `-32002` to `-32003 not-running`.
 
-The optional **HTTP API** (`control.http.enabled`) serves `POST /v1/rpc` and an NDJSON `GET /v1/events?types=…`
+The optional **HTTP API** (`control.http.enabled`) serves `POST /v1/rpc` and an NDJSON `GET /v1/events?types=…&topics=…`
 on loopback, with `Authorization: Bearer <api-token>`; any `Origin` header is refused and `Host` must be the
 bound address.
 
@@ -330,6 +361,7 @@ Envelope `{seq, time, type, data}`; `seq` grows by one per event, and a slow sub
 | services | `services.manifest`, `service.denied`, `forward.failed`, `bridge.dropped` |
 | transfers | `transfer.offered`, `transfer.accepted`, `transfer.progress`, `transfer.source`, `transfer.completed`, `transfer.failed` |
 | host modules | `host.denied`, `admin.request`, `circuit.opened`, `circuit.closed` |
+| app messages | `app.message`, `app.denied` |
 
 `daemon.started` carries `listenAddresses` (the bound listeners) and, when any listener could not bind as
 configured, `listenErrors` (same shape as in `v1.status`: `{address, reason, message, fallback?}`).
@@ -339,3 +371,9 @@ configured, `listenErrors` (same shape as in `v1.status`: `{address, reason, mes
 
 `peer.connected {deviceId, name?, state, transport, remoteAddress, outbound, upgrade?, features?}`: `features` is the
 list of wire features the peer announced (absent for v0.1.0 peers). Additive; the events schema version is unchanged.
+
+`app.message {id, deviceId, topic, data, receivedAt}` is a message accepted from a peer (`deviceId` comes from the
+authenticated connection; `data` is the sender's JSON, compact and uninterpreted; `receivedAt` is RFC 3339 UTC);
+`app.denied {deviceId, topic}` is a message refused because the topic is unknown or not allowed for that peer. Both
+carry a topic, so `topics` filters on them. `v1.events.subscribe` / `lapis-p2p events --topic` constrain only these
+two types.

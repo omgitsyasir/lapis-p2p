@@ -21,12 +21,14 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 )
 
 // The loopback HTTP API exposes the same methods as the socket:
 //
 //	POST /v1/rpc      one JSON-RPC request in the body, one response back
-//	GET  /v1/events   NDJSON event stream; ?types=a,b.* filters
+//	GET  /v1/events   NDJSON event stream; ?types=a,b.* and ?topics=t,p.* filter
 //
 // Every request must carry "Authorization: Bearer <token>" (the profile's
 // api-token file). Requests with an Origin header are refused, and the Host
@@ -101,7 +103,15 @@ func HTTPHandler(s *Server, token string, boundAddr string) http.Handler {
 		if t := r.URL.Query().Get("types"); t != "" {
 			filters = strings.Split(t, ",")
 		}
-		sub := s.bus.Subscribe(defaultSubscriptionBuffer, filters...)
+		var topics []string
+		if t := r.URL.Query().Get("topics"); t != "" {
+			topics = strings.Split(t, ",")
+		}
+		if err := ValidateTopics(topics); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sub := s.bus.SubscribeWith(events.SubscribeOptions{Buffer: defaultSubscriptionBuffer, Types: filters, Topics: topics})
 		defer sub.Close()
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		w.Header().Set("Cache-Control", "no-store")

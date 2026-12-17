@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/omgitsyasir/lapis-p2p/internal/apptopic"
 )
 
 // Bus fans events out to subscribers. Publish never blocks: a subscriber whose
@@ -31,22 +33,50 @@ type Subscription struct {
 	bus     *Bus
 	ch      chan Event
 	filters []string
-	dropped uint64 // guarded by bus.mu
-	closed  bool   // guarded by bus.mu
+	topics  []string // only constrains events that implement TopicEvent
+	dropped uint64   // guarded by bus.mu
+	closed  bool     // guarded by bus.mu
 }
 
 // Subscribe returns a subscription with the given buffer size (minimum 1).
 // Each filter is an exact type ("peer.connected") or a prefix ending in ".*"
 // ("peer.*"). No filters means all events.
 func (b *Bus) Subscribe(buffer int, filters ...string) *Subscription {
-	if buffer < 1 {
-		buffer = 1
+	return b.SubscribeWith(SubscribeOptions{Buffer: buffer, Types: filters})
+}
+
+// SubscribeOptions configures SubscribeWith.
+type SubscribeOptions struct {
+	Buffer int // minimum 1
+	// Types are exact event types or "prefix.*" patterns; empty means all (or
+	// "app.*" when Topics is set).
+	Types []string
+	// Topics are exact app topics or "prefix.*" patterns. They constrain only
+	// events that carry a topic (TopicEvent); other types are unaffected.
+	Topics []string
+}
+
+// SubscribeWith is Subscribe with topic filtering.
+func (b *Bus) SubscribeWith(o SubscribeOptions) *Subscription {
+	if o.Buffer < 1 {
+		o.Buffer = 1
 	}
-	s := &Subscription{bus: b, ch: make(chan Event, buffer), filters: filters}
+	types := o.Types
+	if len(o.Topics) > 0 && len(types) == 0 {
+		types = []string{"app.*"}
+	}
+	s := &Subscription{bus: b, ch: make(chan Event, o.Buffer), filters: types, topics: o.Topics}
 	b.mu.Lock()
 	b.subs[s] = struct{}{}
 	b.mu.Unlock()
 	return s
+}
+
+// Subscribers returns the number of open subscriptions.
+func (b *Bus) Subscribers() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subs)
 }
 
 // C returns the event channel. It is closed by Close.
@@ -64,7 +94,19 @@ func (s *Subscription) Close() {
 	close(s.ch)
 }
 
-func (s *Subscription) matches(t Type) bool {
+func (s *Subscription) matches(t Type, data any) bool {
+	if !s.matchesType(t) {
+		return false
+	}
+	if len(s.topics) > 0 {
+		if te, ok := data.(TopicEvent); ok {
+			return apptopic.Match(s.topics, te.EventTopic())
+		}
+	}
+	return true
+}
+
+func (s *Subscription) matchesType(t Type) bool {
 	if len(s.filters) == 0 {
 		return true
 	}
@@ -82,12 +124,21 @@ func (s *Subscription) matches(t Type) bool {
 
 // Publish stamps and delivers an event and returns it.
 func (b *Bus) Publish(t Type, data any) Event {
+	ev, _ := b.PublishCounted(t, data)
+	return ev
+}
+
+// PublishCounted is Publish that also returns how many subscriptions matched
+// the event (type and topic) and accepted it into their buffer. A subscriber
+// whose buffer is full misses the event and is not counted.
+func (b *Bus) PublishCounted(t Type, data any) (Event, int) {
+	count := 0
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.seq++
 	ev := Event{Seq: b.seq, Time: b.now().UTC(), Type: t, Data: data}
 	for s := range b.subs {
-		if !s.matches(t) {
+		if !s.matches(t, data) {
 			continue
 		}
 		if s.dropped > 0 {
@@ -102,9 +153,10 @@ func (b *Bus) Publish(t Type, data any) Event {
 		}
 		select {
 		case s.ch <- ev:
+			count++
 		default:
 			s.dropped++
 		}
 	}
-	return ev
+	return ev, count
 }

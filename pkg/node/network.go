@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/pkg/appmsg"
 	"github.com/omgitsyasir/lapis-p2p/pkg/bridge"
 	"github.com/omgitsyasir/lapis-p2p/pkg/capabilities"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
@@ -50,6 +51,7 @@ type network struct {
 	services  *services.Manager
 	bridge    *bridge.Manager
 	transfers *transfer.Manager
+	appmsg    *appmsg.Manager
 	router    *mesh.Router      // nil unless the mesh is enabled and compiled in
 	proxy     *proxy.Server     // nil unless the proxy is enabled and compiled in
 	host      *host             // peer-hosted modules, introductions, remote admin
@@ -118,6 +120,15 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 				wg.Go(func() { r.Attach(ctx, c.RemoteID(), c) })
 			}
 		},
+	})
+	nw.appmsg = appmsg.New(appmsg.Options{
+		Peers:      nw.peers,
+		Bus:        n.bus,
+		Logger:     n.logger.With("component", "appmsg"),
+		Allowed:    n.appTopicAllowed,
+		RateLimit:  func() int { return n.snap.Load().App.RateLimitPerPeer },
+		AckTimeout: n.testAppAckTimeout,
+		Mute:       n.testAppMute,
 	})
 	nw.host = newHost(n, nw)
 	nw.host.ctx, nw.host.wg = ctx, wg
@@ -306,6 +317,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 	wg.Go(func() { nw.services.Run(ctx) })
 	wg.Go(func() { nw.bridge.Run(ctx) })
 	wg.Go(func() { nw.transfers.Run(ctx) })
+	wg.Go(func() { nw.appmsg.Run(ctx) })
 	if r := nw.router; r != nil {
 		wg.Go(func() {
 			r.Run(ctx)

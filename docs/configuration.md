@@ -30,6 +30,7 @@ prints the full JSON Schema with descriptions.
 | `peers` | live | roles, overrides, introducers |
 | `services` / `forwards` / `bridges` | live | |
 | `shares` / `transfer` | live | |
+| `app` | live | topics and the rate limit are read per message; nothing to restart |
 | `discoveryServer` / `relayServer` / `exitNode` | live | limits such as `maxBytesPerSec` and `maxCircuitsPerPeer` included |
 | `extensions` | live | opaque to lapis-p2p |
 
@@ -137,6 +138,24 @@ Names are DNS labels, ranges span at most 256 ports, and `mode: "datagram"` requ
 |---|---|
 | `shares[]` | `{name, path (absolute), allow: [DeviceID], allowAllTrusted}`: what peers may pull, and what this device serves as a multi-source seed |
 | `transfer.directory` | `""` = `<state dir>/received`; absolute when set |
+
+### App messages
+
+| Key | Default | Notes |
+|---|---|---|
+| `app.topics[]` | `[]` | `{topic, allow: [DeviceID], allowAllTrusted, roles}`: the topics this device accepts app messages on, and from whom |
+| `app.rateLimitPerPeer` | `50` | messages per second accepted from one peer (1-10000); excess messages are answered `rate-limited` |
+
+A topic is `^[a-z0-9][a-z0-9.-]{0,63}$`. A peer may send on it if it is in `allow`, if `allowAllTrusted` is true, or
+if its **current** role is in `roles` (`restricted`, `full`, `admin`; a role change or a peer paired later is
+covered without editing the topic, and `admin` is a role of its own, so list `["full", "admin"]` for both). Only
+configured peers are ever admitted: `allowAllTrusted` and `roles` never admit an unpaired or removed device. A topic
+that is not listed is refused exactly like one that does not allow the sender. Edit with `lapis-p2p app topics
+set|remove` or `v1.app.topics.set|remove`; a hand-edited entry that allows nobody is valid and admits no one.
+
+```json
+"app": { "topics": [ { "topic": "com.example.app", "roles": ["full", "admin"], "allow": ["<laptop DeviceID>"] } ], "rateLimitPerPeer": 50 }
+```
 
 ### Extensions
 

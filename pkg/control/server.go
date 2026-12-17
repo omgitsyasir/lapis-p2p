@@ -16,6 +16,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/omgitsyasir/lapis-p2p/internal/apptopic"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 )
 
@@ -70,6 +71,7 @@ type MethodInfo struct {
 type SubscribeParams struct {
 	Types  []string `json:"types,omitempty" desc:"Exact event types or prefixes like \"peer.*\"; empty means all."`
 	Buffer int      `json:"buffer,omitempty" desc:"Events buffered before the subscriber is considered slow (default 256)."`
+	Topics []string `json:"topics,omitempty" desc:"App message topics (exact or \"prefix.*\") filtering app.* events; other event types are unaffected. With topics and no types, types defaults to app.*."`
 }
 
 // SubscribeResult is the result of v1.events.subscribe.
@@ -117,9 +119,10 @@ func (s *Server) closeAll() {
 
 // connState is per-connection state reachable from handlers via the context.
 type connState struct {
-	enc *events.NDJSONEncoder
-	mu  sync.Mutex
-	sub *events.Subscription
+	conn net.Conn
+	enc  *events.NDJSONEncoder
+	mu   sync.Mutex
+	sub  *events.Subscription
 }
 
 type connStateKey struct{}
@@ -130,7 +133,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 	s.conns[conn] = struct{}{}
 	s.mu.Unlock()
 
-	st := &connState{enc: events.NewNDJSONEncoder(conn)}
+	st := &connState{conn: conn, enc: events.NewNDJSONEncoder(conn)}
 	ctx, cancel := context.WithCancel(context.WithValue(ctx, connStateKey{}, st))
 	var wg sync.WaitGroup
 	defer func() {
@@ -240,11 +243,15 @@ func (s *Server) subscribe(ctx context.Context, p SubscribeParams) (SubscribeRes
 	if buf <= 0 {
 		buf = defaultSubscriptionBuffer
 	}
-	sub := s.bus.Subscribe(buf, p.Types...)
+	if err := ValidateTopics(p.Topics); err != nil {
+		return SubscribeResult{}, err
+	}
+	sub := s.bus.SubscribeWith(events.SubscribeOptions{Buffer: buf, Types: p.Types, Topics: p.Topics})
 	st.sub = sub
 	go func() {
 		for ev := range sub.C() {
 			if err := st.enc.Encode(Notification{JSONRPC: JSONRPCVersion, Method: EventNotification, Params: ev}); err != nil {
+				st.conn.Close() // a dead write side: tear down and remove the subscription at once
 				return
 			}
 		}
@@ -264,4 +271,20 @@ func (s *Server) unsubscribe(ctx context.Context, _ struct{}) (SubscribeResult, 
 		st.sub = nil
 	}
 	return SubscribeResult{Subscribed: false}, nil
+}
+
+// maxTopicFilters bounds the topics of one subscription.
+const maxTopicFilters = 64
+
+// ValidateTopics checks subscription topic filters (also used by embedders).
+func ValidateTopics(topics []string) error {
+	if len(topics) > maxTopicFilters {
+		return ReasonError(ReasonInvalid, "at most %d topic filters", maxTopicFilters)
+	}
+	for _, t := range topics {
+		if !apptopic.ValidFilter(t) {
+			return ReasonError(ReasonInvalid, "invalid topic filter %q (want a topic or \"prefix.*\")", t)
+		}
+	}
+	return nil
 }

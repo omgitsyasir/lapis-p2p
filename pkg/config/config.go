@@ -35,6 +35,7 @@ type Config struct {
 	Proxy      ProxyConfig     `json:"proxy"`
 	Shares     []ShareConfig   `json:"shares" desc:"Local files or directories peers may pull (lapis-p2p pull)."`
 	Transfer   TransferConfig  `json:"transfer"`
+	App        AppConfig       `json:"app" desc:"App messages: topics peers may send on and the per-peer rate limit."`
 	// Peer-hosted modules this device offers to its peers (off by default;
 	// who may use them follows each peer's role and overrides).
 	DiscoveryServer DiscoveryServerConfig `json:"discoveryServer"`
@@ -162,6 +163,7 @@ func (c *Config) normalize() {
 			c.Shares[i].Allow = []identity.DeviceID{}
 		}
 	}
+	c.normalizeApp()
 	for i := range c.Peers {
 		if c.Peers[i].Addresses == nil {
 			c.Peers[i].Addresses = []string{}

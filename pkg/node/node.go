@@ -81,6 +81,10 @@ type Node struct {
 	// testDropFeatures removes these names from the hello this node sends, so
 	// tests can emulate an older peer. Never set outside tests.
 	testDropFeatures []string
+	// testAppAckTimeout shortens the app message ack wait and testAppMute makes
+	// the receiver answer nothing. Never set outside tests.
+	testAppAckTimeout time.Duration
+	testAppMute       bool
 	// testListenHook is passed to transport.Options.BindHook. Never set
 	// outside tests.
 	testListenHook func(network, hostPort string) error

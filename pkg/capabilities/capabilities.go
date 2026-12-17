@@ -80,6 +80,7 @@ var (
 		{Name: "admin.remote", Status: StatusExperimental, Description: "JSON-RPC management by admin peers over the peer connection (v1.peer.call)."},
 		{Name: "discoveryServer", Status: StatusExperimental, Description: "Peer-hosted rendezvous: address lookups and coordinated hole punching for paired peers (off by default)."},
 		{Name: "relayServer", Status: StatusExperimental, Description: "Peer-hosted blind relay circuits for paired peers, with per-peer circuit limits and rate caps (off by default)."},
+		{Name: "app.messages", Status: StatusExperimental, Description: "Small JSON messages between paired peers on topics the receiver allows (v1.app.*)."},
 	}
 )
 

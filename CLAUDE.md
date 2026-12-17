@@ -14,7 +14,8 @@ same change.
 - **State as of 2026-12-11:** every milestone below is implemented and tested on Linux + Windows CI.
   v0.2.0 work is in progress on `dev`; items A1 (peer feature negotiation, §8.6), A7 (typed error reasons, §9) and A8 (listeners that
   never stop the daemon, §8.6), A9 (live `nat.stunServers` + the live/restart table, §8.7, §9) and A10 (`config set
-  --value-stdin`/`--value-file`, §9) are implemented.
+  --value-stdin`/`--value-file`, §9) are implemented, and A2a (app messages without the queue, §8.10); A2b (the
+  persistent queue) is next.
   1. Foundation: identity, config/profiles, events, JSON-RPC control socket + HTTP API, capabilities, CLI.
   2. Transport (QUIC + TLS/TCP/yamux) and LAN discovery, peer manager.
   3. WAN: STUN / NAT-PMP / UPnP, hole punching, global discovery client, relay fallback.
@@ -142,7 +143,7 @@ launchers, save syncers, co-op LAN tools, and self-hosted file or game servers.
 
 | Binary | Tags | Tier name | Contents |
 |---|---|---|---|
-| `lapis-p2p-core` | *(none)* | `core` | identity, profiles/config, control socket + HTTP API, events, transport, LAN/global discovery, NAT, relay, pairing, service exposure + port forwards (stream + datagram mode), broadcast bridge, transfers, roles/introducers/remote admin, peer-hosted discovery + relay servers, `pkg/lapis` |
+| `lapis-p2p-core` | *(none)* | `core` | identity, profiles/config, control socket + HTTP API, events, transport, LAN/global discovery, NAT, relay, pairing, service exposure + port forwards (stream + datagram mode), broadcast bridge, transfers, app messages, roles/introducers/remote admin, peer-hosted discovery + relay servers, `pkg/lapis` |
 | `lapis-p2p` | `mesh,proxy` | `standard` | core + userspace mesh (gVisor netstack + router, services on mesh addresses, IPv4 negotiation), loopback SOCKS5/HTTP proxy to the mesh and through an exit peer, exit node; later WebDAV |
 | `lapis-p2p-full` | `mesh,proxy,webrtc` | `full` | standard + WebRTC DataChannel gateway |
 
@@ -183,11 +184,14 @@ pkg/services/           exposed services, manifests, service streams + datagram 
 pkg/bridge/             UDP broadcast/multicast discovery bridge (capture, inject, reply path, rate limits)
 pkg/proxy/              loopback SOCKS5 + HTTP proxy to <peer>.lapis / mesh only (proxy tag; stub otherwise)
 pkg/transfer/           FastCDC chunker, BLAKE3 manifests, offers/consent/shares, resumable receive, bulk-stream serving
+pkg/appmsg/             app messages: send with ack/nack, receiver (rate limit, topic check, dedupe, counted publish)
 pkg/node/               composition root for one profile: Init, Open, Run, RPC methods, RPCSchema;
                         access.go (roles, admin), host.go (offers, rendezvous, introductions), circuit.go, exit.go,
-                        features.go (wire-feature registry, requirePeerFeature), errors.go (sentinel -> reason table, `fail`)
+                        features.go (wire-feature registry, requirePeerFeature), errors.go (sentinel -> reason table, `fail`),
+                        app.go (v1.app.* RPCs, Allowed closure)
 pkg/lapis/              in-process embedding API over pkg/node (Open(profileDir, opts...), typed methods, Call)
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
+internal/apptopic/      app topic syntax and filter matching (shared by events, control, config, appmsg)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
 internal/netutil/       bind-error predicates (in use, family unsupported, not available, permission) per OS; nettest/ = synthetic errors for tests
 internal/errtag/        Tag(err, sentinel): attach a sentinel without changing the message
@@ -477,7 +481,7 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - **Peer features (v0.2.0, A1).** The hello carries `features`: sorted wire-feature names, the same names as
   `v1.capabilities` features. There is **no separate features control message**: they are known the moment the
   connection attaches. The receiver sanitizes them (`transport.CleanFeatures`: names `[a-z0-9][a-z0-9.-]{0,63}`,
-  deduplicated, sorted, at most 64). Baseline: `transfer` + `transfer.multisource`. v0.1.0 peers send none, so
+  deduplicated, sorted, at most 64). Baseline: `transfer` + `transfer.multisource`; `app.messages` (A2). v0.1.0 peers send none, so
   absence is only meaningful for features introduced in v0.2.0 or later; never read a missing `transfer` as "no
   transfer support". Registry: `wireFeatures` in `pkg/node/features.go` (each new peer-to-peer feature adds one
   entry there and one capabilities entry, checked by `TestWireFeaturesAreCapabilities`). Helpers:
@@ -626,6 +630,59 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   **Everything else is refused** (SOCKS5 `0x02`, HTTP 403), so it is never an open proxy. Any local process can
   use it, like the forwards.
 
+### 8.10 App messages (v0.2.0, A2; `pkg/appmsg`, core)
+A2 ships in two commits. **A2a (implemented)**: direct send with ack/nack, the receiver, topics, topic-filtered
+subscriptions, rate limit, dedupe. **A2b (not built)**: the persistent queue (`queue`/`ttlSeconds` send params,
+`app.queue` config, `queue-full`, `<state>/app-queue`, retry loop, `v1.app.pending/cancel`, `app.delivered` and
+`app.expired`). A2b must not change any A2a wire format or reason; A2a must not add any of those names.
+- **Wire (feature `app.messages`, first entry of `wireFeatures`):** control messages `app.message {id, topic, data}`,
+  `app.ack {id}`, `app.nack {id, reason}`. `id` = `crypto/rand.Text()` from the sender, accepted as
+  `^[A-Za-z0-9_-]{1,64}$`; `data` = the compact JSON of any value (`null` ok, absent not), at most **65536 bytes
+  compact** (measured after undoing the `<`-style escapes `encoding/json` adds when framing a `RawMessage`:
+  `unescapeHTML`, applied both to RPC input and to received data). Nack reasons are constants in `pkg/appmsg`:
+  `topic not available`, `no receiver`, `rate limited`, `invalid message`; any other text maps to `invalid` on the
+  sender. Acks and nacks count only from the peer the message went to.
+- **Topics** (`internal/apptopic`): `^[a-z0-9][a-z0-9.-]{0,63}$`; a filter is a topic or `prefix.*`, and `prefix.*`
+  matches `prefix.<anything>` but **never the bare `prefix`** (consumers follow two topics with
+  `["t","t.*"]`). `config.App.Topics[]` = `{topic, allow, allowAllTrusted?, roles?}`; `Config.AppTopicAllows(topic,
+  id)` requires a *trusted* peer and reads its **current** effective role (`admin` is a role of its own); it is read
+  from `n.snap` per message. `v1.app.topics.set` replaces the entry through `editRPC` (serialized) and requires at
+  least one of allow/allowAllTrusted/roles (`invalid`; config validation itself accepts an entry that allows nobody);
+  `remove` of an unknown topic is `not-found`. `ifVersion` is **not** accepted until A6 (strict decoding rejects it).
+- **Receiver order** (`handleMessage`, runs on the connection's control read loop, never blocks): (1) token
+  bucket per peer (`app.rateLimitPerPeer`, default 50/s, burst = rate, read live; needs only the connection's
+  peer) runs **first** -> nack `rate limited` and *nothing else*, and only when the message's id passes `ValidID`
+  (otherwise the message is dropped without an answer); (2) parse + validate id, topic and data -> nack
+  `invalid message` (no event); an undecodable or invalid-id message is nacked with an **empty id**, an id is
+  echoed only once it validated; (3) `Allowed(peer, topic)` -> else
+  nack `topic not available` + `app.denied` (identical for unknown and forbidden topics, so no enumeration); (4)
+  under `rxMu`: id in the peer's seen set (last 1024 ids, 10 min, in memory) -> ack without publishing; otherwise
+  `Bus.PublishCounted(app.message)`; count 0 -> nack `no receiver` and the id is **not** recorded; count >= 1 ->
+  record the id and ack. The sender is always `c.RemoteID()`.
+- **Receivers.** `ack` means the event reached >= 1 live subscription matching type and topic. **Every** such
+  subscription counts: control-socket, HTTP and in-process ones, an unfiltered `events` stream, `daemon --json`, a
+  remote admin's subscription and, in tests, the harness's always-open unfiltered `d.sub` (close it, `d.sub.Close()`,
+  in no-receiver tests). A subscription whose buffer is full does not count. `events.Bus` gained
+  `SubscribeWith{Buffer, Types, Topics}`, `PublishCounted`, `Subscribers()` and the `events.TopicEvent` interface;
+  `topics` constrains only events whose payload implements it (the `app.*` ones), and `topics` without `types`
+  means `app.*`. `control.Server` closes a connection whose event write fails, so a dead subscriber is removed at
+  once; HTTP subscriptions end with the request.
+- **Sending** (`Manager.Send`; the RPC resolves the peer, validates, then calls it): live connection, else
+  `connectTimeoutSeconds` (`*int`: absent = 30, 0 = do not wait, max 3600) through `Peers.WaitConn` (wakes the
+  dialer; **0 neither waits nor wakes it**, so presence pings do not reset dial backoff); a connected peer without
+  the feature fails at once with `peer-unsupported` (`data.feature`); then send and wait for ack/nack, `AckTimeout`
+  (10 s) -> `no-ack`. If the connection closes unanswered and the peer has another live connection with the
+  feature, the **same id** is sent again there (`Manager.transmit`; at most `maxResends` = 4 resends, all inside
+  the one `AckTimeout` deadline, which a resend does not restart); the receiver's per-peer dedupe makes that
+  safe. Without another live connection the loss is `no-ack` ("connection lost"). Sentinels (`ErrNoAck`, `ErrNoReceiver`, `ErrTopicNotAvailable`, `ErrRateLimited`, `ErrInvalid`,
+  `ErrNotRunning`) are mapped in `pkg/node/errors.go`; `ErrNotFound` (pending id) is A2b. `app.delivered` is A2b.
+- **Tests/hooks:** `Node.testAppAckTimeout`, `testAppMute` (`daemonOpts.appAckTimeout`, `appMute`);
+  `Manager.PendingAcks()`. `pkg/lapis`: `SendApp`, `AppConnectTimeout(d)`, `SetAppTopic`, `RemoveAppTopic`,
+  `AppTopics`, `AppMessages(ctx, topics...) (<-chan AppMessage, error)` (an in-process subscription is a receiver while ctx
+  lives; an invalid filter returns an error with reason `invalid`, no channel).
+- Data is opaque: never interpreted and never logged (only id, topic, peer short ID and size at debug). No
+  encryption at rest concerns in A2a (nothing is stored); A2b's queue files will hold bodies in the state dir.
+
 ---
 
 ## 9. Control plane contracts (IPC / CLI / config)
@@ -665,7 +722,7 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   (`internal/errtag` adds one without changing the text); `pkg/node/errors.go` `mapError`/`fail` is the only
   sentinel-to-reason table. `v1.services.connect` returns `address-in-use` (-32002) for a busy port;
   `ForwardStatus.errorReason` (`address-in-use`/`bind-failed`) reports persisted forwards that cannot bind. Reasons of later
-  items are not declared until built (A2: `no-ack`, `no-receiver`, `topic-not-available`, `rate-limited`, `queue-full`;
+  items are not declared until built (A2a declared `no-ack`, `no-receiver`, `topic-not-available`, `rate-limited`; A2b: `queue-full`;
   A6: `version-mismatch`, `exists`; B1: `intent-mismatch`; `share-not-available`). Code changes: two former -32603 user mistakes are
   now -32602 `invalid` (`transfer.send` of an unsupported name/non-regular file, and a config edit failing validation);
   a `config.replace` save I/O failure went -32602 -> -32603 `internal`; `services.connect` with networking down went
@@ -725,6 +782,13 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   v0.2.0 adds (A1): `peers.Status` gained `features?` (wire features from the peer's hello, absent while
   disconnected or for v0.1.0 peers); `peer.connected` gained `features?`. Additive; no schema version bump.
 
+  v0.2.0 adds (A2a, §8.10): `v1.app.send {peer, topic, data, connectTimeoutSeconds?}` -> `{id, state: "delivered"}`;
+  `v1.app.topics.set {topic, allow?, allowAllTrusted?, roles?}` -> the stored `config.AppTopicConfig`;
+  `v1.app.topics.remove {topic}` -> `{ok}`; `v1.app.topics.list` -> `[AppTopicConfig]`; `v1.events.subscribe` gained
+  `topics?` (and `GET /v1/events?topics=`); events `app.message {id, deviceId, topic, data, receivedAt}` and
+  `app.denied {deviceId, topic}`; reasons `no-ack`, `no-receiver` (-32003), `topic-not-available` (-32005),
+  `rate-limited` (-32002); wire feature `app.messages`; config `app.{topics[], rateLimitPerPeer}`. Additive.
+
   Embedders may add methods via `Node.Mux()` in their own `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
@@ -748,7 +812,7 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   (discovery/relay/exit/admin), reason, target?}`, `admin.request {deviceId, method, allowed, error?}`,
   `circuit.opened`, `circuit.closed {from, to, bytes?}`; milestone 8: `transfer.source {id, deviceId, share?,
   state, reason?}`, `peer.unintroduced` (payload of `peer.introduced`); v0.2.0: `peer.connected` gained
-  `features?`; `daemon.started` gained `listenErrors?` (A8). Types and fields are a
+  `features?`; `daemon.started` gained `listenErrors?` (A8); `app.message`, `app.denied` (A2a, §8.10). Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI
@@ -770,6 +834,9 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   Transfers (need the daemon): `send <peer> <path> [--wait]`, `pull <peer> <share>[/<path>] [--dir]
   [--sources spec,…] [--auto-sources] [--wait]`, `sources <id> [spec…] [--auto]`, `transfers`, `approve <id> [--dir]`, `reject <id>`, `cancel <id>`. Incoming-offer approval is `approve`,
   because `accept` is the pairing verb.
+  App messages (A2a): `app send <peer> <topic> <json> [--timeout 30s]` (daemon only; `--timeout 0` = do not wait),
+  `app topics [list]` (daemon or config file), `app topics set <topic> [--allow id ...] [--role r,...] [--all-trusted]`
+  and `app topics remove <topic>` (daemon-or-offline like `peers`), `events --topic t,p.*`.
   `peers add/remove` go through the daemon when it holds the lock, otherwise edit config offline (same rule as
   `config set`). Don't add stub commands before they work.
 - `--json`: stdout carries **only** machine output, either one JSON object or NDJSON for streams (`daemon --json`
@@ -826,6 +893,7 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   | `forwards[]` | `{peer, service, protocols, listen: "127.0.0.1:port[-last]", connectTimeoutSeconds, mode?}` |
   | `shares[]` | `{name, path (absolute), allow: [DeviceID], allowAllTrusted}` (default `[]`) |
   | `transfer.directory` | `""` = `<state dir>/received` (absolute when set) |
+  | `app.topics[]`, `app.rateLimitPerPeer` | `[]`, `50`: `{topic, allow: [DeviceID], allowAllTrusted?, roles?: ["restricted"|"full"|"admin"]}` (§8.10) |
   | `bridges[]` | `{name, port, group?, inject?, peers: [DeviceID]}` (empty peers = all connected trusted) |
   | `extensions` | `{}` keyed by reverse-DNS name, opaque |
 

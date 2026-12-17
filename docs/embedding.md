@@ -84,6 +84,29 @@ if _, err := n.Connect(ctx, lapis.ConnectOptions{Peer: peer, Service: "web", Lis
 }
 ```
 
+**App messages.** Small JSON messages to a connected peer, on topics the peer has allowed:
+
+```go
+// Receiver: accept a topic from one peer, then listen.
+n.SetAppTopic(ctx, lapis.AppTopic{Topic: "com.example.app", Allow: []lapis.DeviceID{peerID}})
+msgs, err := n.AppMessages(ctx, "com.example.app") // invalid filter: error, ReasonOf(err) == "invalid"
+if err != nil {
+	return err
+}
+for m := range msgs { // m.ID, m.DeviceID, m.Topic, m.Data (compact JSON)
+	handle(m)
+}
+// Sender: delivered means a live subscription on the peer received it.
+res, err := n.SendApp(ctx, "peer-name", "com.example.app", map[string]any{"seq": 1},
+	lapis.AppConnectTimeout(0)) // 0 = do not wait for a connection (presence pings)
+```
+
+`lapis.ReasonOf(err)` tells what to do: `peer-not-connected`, `peer-unsupported` and `no-receiver` mean the peer is not
+reachable right now; `no-ack` means it may or may not have received the message (retrying can deliver it twice);
+`topic-not-available` means it is not allowed; `rate-limited` means slow down. Gate on the peer's
+`PeerStatus.Features` containing `app.messages`. An `AppMessages` subscription is a receiver for as long as its
+context lives.
+
 **Lower level** (`n.Node()` or `pkg/node` directly):
 
 - `Mux()` registers your own RPC methods in a `vN.<app>.` namespace; they are served on the socket and to
@@ -114,7 +137,17 @@ JSON object per line:
 ```
 
 Notifications arrive as `{"jsonrpc":"2.0","method":"v1.event","params":{seq,time,type,data}}`, possibly before
-the subscribe response. The method list, params and results are in `lapis-p2p schema rpc`; events in
+the subscribe response.
+
+For app messages subscribe with `{"types":["app.message"],"topics":["com.example.app","com.example.app.*"]}`.
+`prefix.*` matches topics below the prefix and **not** the bare prefix, so list both to follow a topic and its
+children; with `topics` and no `types`, types default to `app.*`. The subscription is what makes your process a
+receiver: the sender's `v1.app.send` succeeds only while at least one live subscription (any unfiltered
+`events` stream, `daemon --json` or a remote admin's subscription included, but not one whose buffer is full)
+matches. It ends when the socket or pipe closes (including when your process dies) or on the first failed write,
+and for the HTTP API when the request ends. Send with `{"method":"v1.app.send","params":{"peer":"…","topic":"…","data":{…},"connectTimeoutSeconds":0}}`.
+
+The method list, params and results are in `lapis-p2p schema rpc`; events in
 `lapis-p2p schema events`. See the [CLI reference](cli-reference.md#control-api-json-rpc) for error codes.
 Errors look like `{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"...","data":{"reason":"address-in-use"}}}`;
 branch on `code` and `data.reason` (see [error reasons](cli-reference.md#error-reasons)), never on `message`.

@@ -81,7 +81,7 @@ Go API.
   packet exceeds the datagram limit, the same payloads fall back to framed streams.
 - **Hello and peer features.** The first message on the control stream is `{deviceName, version, tier, features}`.
   `features` is a sorted list of the names (as in `v1.capabilities`) of the wire features the peer implements
-  (today `transfer`, `transfer.multisource`). A peer that sends none (v0.1.0) has none: callers treat that as
+  (today `app.messages`, `transfer`, `transfer.multisource`). A peer that sends none (v0.1.0) has none: callers treat that as
   v0.1.0 behaviour, and the absence of `transfer` is not proof that such a peer lacks transfer support. New
   peer-to-peer RPCs fail at once with `-32003` `peer does not support <feature>` instead of timing out.
 - **Listeners.** IPv4 and IPv6 wildcards (`0.0.0.0` and `[::]`) bind the same port side by side (the IPv6 sockets
@@ -239,6 +239,49 @@ sent to. The SOCKS5 relay socket accepts datagrams only from the client's own ad
   away reports completion to the primary when it returns.
 - **Priorities:** bulk streams run at QUIC urgency 5.
 
+## App messages
+
+Small JSON messages between paired peers, for applications built on lapis-p2p (presence pings, sync nudges,
+chat). The receiver decides which topics it accepts and from whom; the data is opaque to lapis-p2p, never
+interpreted and never logged.
+
+```
+ sender                                    receiver
+ v1.app.send ──► control: app.message {id, topic, data}
+                                           rate limit ► topic allowed? ► duplicate id? ► publish app.message
+              ◄── control: app.ack {id}  or  app.nack {id, reason}   (ack = handed to >= 1 live subscription)
+```
+
+- **Topics** are `^[a-z0-9][a-z0-9.-]{0,63}$`. `app.topics[]` lists the topics a device accepts; a peer may send
+  on one if it is listed in `allow`, if `allowAllTrusted` is set, or if its *current* role is in `roles`. `admin`
+  is a role of its own: `roles: ["full"]` does not admit an admin peer. A device that is not a configured peer is
+  never admitted, whatever the topic says.
+- **Acknowledgement means delivery.** `ack` is sent only after the message was handed to at least one live
+  subscription whose type and topic filter match (control socket, HTTP or in-process). With none, the receiver
+  answers `no receiver` at once and the sender gets `no-receiver` (not a 10 second wait). With no answer within
+  10 seconds the sender gets `no-ack`. If the connection closes unanswered (typically a losing duplicate
+  connection) and the peer has another live connection with the feature, the same id is sent again there, at
+  most 4 times, all inside that one 10 second deadline; the receiver's per-peer duplicate check makes it safe. A retry may then deliver the message twice, so receivers should be
+  idempotent. *Any* matching subscription counts, including an unfiltered `events` stream, `daemon --json` and a
+  remote admin's event subscription; a subscription whose buffer is full does not.
+- **Unknown and forbidden topics are indistinguishable.** Both get `topic not available` and one `app.denied`
+  event on the receiver; a malformed message gets `invalid message` and no event.
+- **Rate limit.** `app.rateLimitPerPeer` (default 50) messages per second per peer, a token bucket read per
+  message. The check comes first, before the message is parsed or anything is published, so a flood costs at
+  most one short `rate limited` answer per message and nothing else; a limited message whose id is not valid
+  is dropped without an answer.
+- **Duplicates.** The sender chooses the message id. The receiver remembers the last 1024 ids (at most 10
+  minutes) per peer, in memory: a repeated id is acknowledged without being delivered again, and an id that was
+  answered `no receiver` is not remembered. Delivery is at-least-once, also across a receiver restart.
+- **Size.** The compact JSON encoding of `data` may be at most 65536 bytes.
+- **Feature.** Peers announce `app.messages` in their hello; sending to a connected peer that did not fails at
+  once with `peer-unsupported`.
+- **Subscribing by topic.** `v1.events.subscribe {types?, topics?}` and `GET /v1/events?topics=` filter `app.*`
+  events by topic: exact names or `prefix.*`. `prefix.*` matches topics below the prefix and **not** the bare
+  prefix, so to follow `com.example.friends` and `com.example.friends.own` subscribe to
+  `["com.example.friends", "com.example.friends.*"]`. With `topics` and no `types`, types default to `app.*`;
+  other event types are never affected by `topics`.
+
 ## Roles and host modules
 
 Every peer has a role on *your* device:
@@ -278,7 +321,9 @@ Every peer has a role on *your* device:
 - **Least privilege by default:** new, paired and introduced peers are `restricted`; host modules are off;
   shares and services need an explicit allow; `allowLAN` is never implied by a role.
 - **No enumeration:** unknown and forbidden services, shares and seed requests get the same answer
-  (`service not available` / `share not available`).
+  (`service not available` / `share not available`); unknown and forbidden app topics get `topic not available`.
+- **App messages are allow-listed:** a topic must be configured and allow the sender. The sender is always the
+  authenticated connection, never a field of the payload, and the data is never interpreted.
 - **Loopback only:** forwards, the proxy, SOCKS5 UDP relays and the HTTP API refuse non-loopback addresses. The
   HTTP API also requires a bearer token, rejects any `Origin` header and checks `Host`.
 - **Transfers stay inside their destination:** see the manifest rules above; shares resolve symlinks and must

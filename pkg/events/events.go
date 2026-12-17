@@ -14,6 +14,7 @@
 package events
 
 import (
+	"encoding/json"
 	"reflect"
 	"slices"
 	"time"
@@ -77,6 +78,9 @@ const (
 	AdminRequest     Type = "admin.request"
 	CircuitOpened    Type = "circuit.opened"
 	CircuitClosed    Type = "circuit.closed"
+
+	AppMessage Type = "app.message"
+	AppDenied  Type = "app.denied"
 )
 
 // DaemonStartedData is the payload of DaemonStarted.
@@ -190,6 +194,8 @@ var descriptors = []Descriptor{
 	{CircuitOpened, "This device's relay server joined two peers with a circuit.", CircuitData{}},
 	{CircuitClosed, "A relay circuit through this device ended.", CircuitData{}},
 	{MeshIPv4Changed, "This device moved to another mesh IPv4 address because a peer with a smaller DeviceID claimed the same one.", MeshIPv4ChangedData{}},
+	{AppMessage, "A peer sent this device an app message on a topic it allows (data is the sender's JSON, never interpreted).", AppMessageData{}},
+	{AppDenied, "A peer sent an app message on a topic that is unknown or not allowed for it.", AppDeniedData{}},
 }
 
 // NATChangedData is the payload of NATChanged.
@@ -404,3 +410,28 @@ type ListenError struct {
 	Message  string `json:"message" desc:"The operating system's error text for the first bind attempt (may be localised)."`
 	Fallback string `json:"fallback,omitempty" desc:"Present only when the configured non-zero port could not be bound and the listener is running on an ephemeral port instead: the URL actually listening. An entry without fallback is a listener that is not running."`
 }
+
+// TopicEvent is implemented by event payloads that carry an app message
+// topic. Subscriptions with topic filters only see matching topics.
+type TopicEvent interface{ EventTopic() string }
+
+// AppMessageData is the payload of AppMessage.
+type AppMessageData struct {
+	ID         string          `json:"id" desc:"Message ID chosen by the sender; a retry of the same message keeps it."`
+	DeviceID   string          `json:"deviceId" desc:"The sending peer, from the authenticated connection."`
+	Topic      string          `json:"topic"`
+	Data       json.RawMessage `json:"data" desc:"The sender's JSON value, compact and uninterpreted."`
+	ReceivedAt time.Time       `json:"receivedAt" desc:"RFC 3339, UTC."`
+}
+
+// EventTopic implements TopicEvent.
+func (d AppMessageData) EventTopic() string { return d.Topic }
+
+// AppDeniedData is the payload of AppDenied.
+type AppDeniedData struct {
+	DeviceID string `json:"deviceId"`
+	Topic    string `json:"topic"`
+}
+
+// EventTopic implements TopicEvent.
+func (d AppDeniedData) EventTopic() string { return d.Topic }

@@ -52,6 +52,10 @@ type daemonOpts struct {
 	resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 	// listenHook is passed to transport.Options.BindHook.
 	listenHook func(network, hostPort string) error
+	// appAckTimeout shortens the sender's app message ack wait; appMute makes
+	// the receiver answer nothing.
+	appAckTimeout time.Duration
+	appMute       bool
 }
 
 // initProfile initializes a profile without starting it, so a test can
@@ -103,6 +107,8 @@ func startDaemonWith(t *testing.T, name string, o daemonOpts) *daemon {
 	n.testDropFeatures = o.dropFeatures
 	n.testResolver = o.resolver
 	n.testListenHook = o.listenHook
+	n.testAppAckTimeout = o.appAckTimeout
+	n.testAppMute = o.appMute
 	d := &daemon{n: n, sub: n.Events().Subscribe(1024)}
 	started := n.Events().Subscribe(4, string(events.DaemonStarted))
 	defer started.Close()

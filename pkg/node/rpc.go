@@ -318,6 +318,7 @@ func newMux(n *Node) *control.Mux {
 		}),
 	)
 	m.Register(transferMethods(n)...)
+	m.Register(appMethods(n)...)
 	m.Register(peerMethods(n)...)
 	m.Register(exitMethods(n)...)
 	return m

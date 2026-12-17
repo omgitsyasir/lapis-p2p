@@ -10,6 +10,7 @@ import (
 	"errors"
 
 	"github.com/omgitsyasir/lapis-p2p/internal/netutil"
+	"github.com/omgitsyasir/lapis-p2p/pkg/appmsg"
 	"github.com/omgitsyasir/lapis-p2p/pkg/capabilities"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
@@ -37,6 +38,20 @@ func mapError(err error) *control.Error {
 		reason = control.ReasonNotRunning
 	case errors.Is(err, transfer.ErrState):
 		reason = control.ReasonWrongState
+	case errors.Is(err, appmsg.ErrNotRunning):
+		reason = control.ReasonNotRunning
+	case errors.Is(err, appmsg.ErrNoAck):
+		reason = control.ReasonNoAck
+	case errors.Is(err, appmsg.ErrNoReceiver):
+		reason = control.ReasonNoReceiver
+	case errors.Is(err, appmsg.ErrTopicNotAvailable):
+		reason = control.ReasonTopicNotAvailable
+	case errors.Is(err, appmsg.ErrRateLimited):
+		reason = control.ReasonRateLimited
+	case errors.Is(err, appmsg.ErrInvalid):
+		reason = control.ReasonInvalid
+	case errors.Is(err, config.ErrAppTopicNotFound):
+		reason = control.ReasonNotFound
 	case errors.Is(err, transfer.ErrNotFound):
 		reason = control.ReasonNotFound
 	case errors.Is(err, transfer.ErrUnknownPeer), errors.Is(err, peers.ErrNotTrusted):

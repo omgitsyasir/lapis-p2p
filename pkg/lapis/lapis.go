@@ -15,7 +15,7 @@
 // API token), takes the profile lock and starts networking in the
 // background; Close stops it. Everything the daemon offers is available as
 // typed methods: pairing, peers and roles, exposing and connecting services,
-// transfers, the exit node and events. Call reaches any other control method
+// transfers, app messages, the exit node and events. Call reaches any other control method
 // (the same JSON-RPC API as the daemon's socket, without a socket).
 //
 // The package makes no application-specific assumptions and adds no
@@ -27,6 +27,7 @@ package lapis
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -64,6 +65,9 @@ type (
 	Event          = events.Event
 	EventType      = events.Type
 	ExitStatus     = node.ExitStatus
+	AppSendResult  = node.AppSendResult
+	AppTopic       = config.AppTopicConfig
+	AppMessage     = events.AppMessageData
 	// RPCError is the error type returned for control-method failures; its
 	// Code is one of the control.Code* constants and Reason() (or ReasonOf)
 	// the machine-readable data.reason. Call and the typed methods that go through
@@ -489,3 +493,97 @@ func (l *Node) DialExit(ctx context.Context, host string, port uint16) (net.Conn
 // control.Reasons for the catalogue), or "" when err has none. Use
 // control.DetailOf for extra data such as "feature".
 func ReasonOf(err error) string { return control.ReasonOf(err) }
+
+// ---- app messages ----
+
+// AppSendOption adjusts SendApp.
+type AppSendOption func(*node.AppSendParams)
+
+// AppConnectTimeout sets how long SendApp waits for a connection to the peer
+// (default 30s). Zero does not wait and does not wake the dialer.
+func AppConnectTimeout(d time.Duration) AppSendOption {
+	return func(p *node.AppSendParams) {
+		s := int(d / time.Second)
+		p.ConnectTimeoutSeconds = &s
+	}
+}
+
+// SendApp sends data (any JSON-encodable value, at most 64 KiB encoded) to a
+// connected peer on a topic and waits until the peer acknowledges that a
+// local subscription received it. Failures carry a reason (see ReasonOf):
+// peer-not-connected, peer-unsupported, no-receiver, no-ack,
+// topic-not-available, rate-limited, invalid or unknown-peer.
+func (l *Node) SendApp(ctx context.Context, peer, topic string, data any, opts ...AppSendOption) (AppSendResult, error) {
+	b, err := json.Marshal(data)
+	if err != nil {
+		return AppSendResult{}, fmt.Errorf("lapis: app message data: %w", err)
+	}
+	p := node.AppSendParams{Peer: peer, Topic: topic, Data: b}
+	for _, o := range opts {
+		o(&p)
+	}
+	var res AppSendResult
+	return res, l.Call(ctx, "v1.app.send", p, &res)
+}
+
+// SetAppTopic accepts app messages on a topic from the peers, roles or all
+// trusted peers it lists, replacing the topic's earlier entry.
+func (l *Node) SetAppTopic(ctx context.Context, t AppTopic) (AppTopic, error) {
+	var out AppTopic
+	return out, l.Call(ctx, "v1.app.topics.set", node.AppTopicSetParams{Topic: t.Topic, Allow: t.Allow, AllowAllTrusted: t.AllowAllTrusted, Roles: t.Roles}, &out)
+}
+
+// RemoveAppTopic stops accepting app messages on a topic.
+func (l *Node) RemoveAppTopic(ctx context.Context, topic string) error {
+	return l.Call(ctx, "v1.app.topics.remove", node.AppTopicParams{Topic: topic}, nil)
+}
+
+// AppTopics lists the topics this node accepts app messages on.
+func (l *Node) AppTopics(ctx context.Context) ([]AppTopic, error) {
+	var out []AppTopic
+	return out, l.Call(ctx, "v1.app.topics.list", nil, &out)
+}
+
+// AppMessages delivers the app messages received on the given topics (exact
+// names or "prefix.*"; "prefix.*" does not match the bare prefix) until ctx
+// is done or the node stops. While ctx lives this subscription is a receiver:
+// senders get no-receiver only when no subscription listens on the topic. A
+// reader that falls behind misses messages, it never blocks the node. Topic
+// filters are validated like the socket and HTTP paths do (at most 64, each a
+// topic or "prefix.*"): an invalid one returns an error whose ReasonOf is
+// "invalid", with no channel and nothing subscribed.
+func (l *Node) AppMessages(ctx context.Context, topics ...string) (<-chan AppMessage, error) {
+	if err := control.ValidateTopics(topics); err != nil {
+		return nil, err
+	}
+	sub := l.n.Events().SubscribeWith(events.SubscribeOptions{Buffer: 256, Types: []string{string(events.AppMessage)}, Topics: topics})
+	out := make(chan AppMessage)
+	go func() {
+		defer close(out)
+		defer sub.Close()
+		for {
+			select {
+			case ev, ok := <-sub.C():
+				if !ok {
+					return
+				}
+				m, ok := ev.Data.(events.AppMessageData)
+				if !ok {
+					continue
+				}
+				select {
+				case out <- m:
+				case <-ctx.Done():
+					return
+				case <-l.done:
+					return
+				}
+			case <-ctx.Done():
+				return
+			case <-l.done:
+				return
+			}
+		}
+	}()
+	return out, nil
+}

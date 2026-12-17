@@ -43,6 +43,7 @@ type CLI struct {
 	Reject       RejectCmd       `cmd:"" help:"Refuse an incoming transfer."`
 	Cancel       CancelCmd       `cmd:"" help:"Stop a transfer in either direction."`
 	Exit         ExitCmd         `cmd:"" help:"Choose the peer whose exit node carries proxy traffic outside the mesh."`
+	AppMsg       AppMsgCmd       `cmd:"" name:"app" help:"Send app messages to peers and choose the topics this device accepts."`
 	Events       EventsCmd       `cmd:"" help:"Stream daemon events (NDJSON with --json)."`
 	Capabilities CapabilitiesCmd `cmd:"" help:"Show what this binary was built with."`
 	Schema       SchemaCmd       `cmd:"" help:"Print JSON Schemas for config, events, RPC and capabilities."`
