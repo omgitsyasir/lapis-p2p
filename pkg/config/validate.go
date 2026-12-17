@@ -130,6 +130,9 @@ func (v *validator) listenURL(path, s string) {
 // tokenParam matches a token=<secret> query parameter (relay URLs carry one).
 var tokenParam = regexp.MustCompile(`(?i)([?&;]token=)[^&;\s"]*`)
 
+// RedactSecrets hides relay token values, for text that may reach logs.
+func RedactSecrets(s string) string { return redactSecrets(s) }
+
 // redactSecrets hides token values so validation errors never echo them.
 func redactSecrets(s string) string { return tokenParam.ReplaceAllString(s, "${1}REDACTED") }
 

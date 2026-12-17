@@ -219,6 +219,8 @@ func TestIntroducer(t *testing.T) {
 	alice.addPeerNamed(t, bob, "bob")
 	bob.addPeerNamed(t, alice, "alice", alice.addr("quic"))
 	connected(t, alice, bob)
+	lifecycle := bob.n.Events().Subscribe(256, peerLifecycleTypes...)
+	defer lifecycle.Close()
 
 	// Not an introducer yet: nothing is added.
 	time.Sleep(300 * time.Millisecond)
@@ -304,6 +306,28 @@ func TestIntroducer(t *testing.T) {
 	ev = bob.waitEvent(t, events.PeerUnintroduced, nil)
 	if d := ev.Data.(events.PeerIntroducedData); d.Introducer != alice.id().String() {
 		t.Fatalf("unintroduced: %+v", d)
+	}
+	var carolAdded, carolRemoved []any
+	for _, ev := range queued(lifecycle) {
+		switch d := ev.Data.(type) {
+		case events.PeerAddedData:
+			if d.DeviceID == carol.id().String() {
+				if d.Source != events.ConfigSourceIntroducer || d.Role != config.RoleRestricted {
+					t.Fatalf("peer.added: %+v", d)
+				}
+				carolAdded = append(carolAdded, d)
+			}
+		case events.PeerRemovedData:
+			if d.DeviceID == carol.id().String() {
+				if d.Source != events.ConfigSourceIntroducer {
+					t.Fatalf("peer.removed: %+v", d)
+				}
+				carolRemoved = append(carolRemoved, d)
+			}
+		}
+	}
+	if len(carolAdded) != 1 || len(carolRemoved) != 1 {
+		t.Fatalf("carol: added %+v, removed %+v", carolAdded, carolRemoved)
 	}
 	time.Sleep(200 * time.Millisecond)
 	if _, ok := bob.n.Config().Peer(erin.DeviceID()); !ok {
@@ -396,6 +420,19 @@ func TestRemoteAdminConfigEdits(t *testing.T) {
 	}
 
 	alice.setRole(t, bob, config.RoleAdmin)
+	lifecycle := alice.n.Events().Subscribe(16, peerLifecycleTypes...)
+	defer lifecycle.Close()
+	other := newDeviceID(t)
+	if err := bob.remote(t, alice, "v1.peers.add", PeerAddParams{DeviceID: other}, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantAdded := events.PeerAddedData{DeviceID: other.String(), Role: config.RoleRestricted, Source: events.ConfigSourceRemotePrefix + bob.id().String()}
+	if evs := queued(lifecycle); len(evs) != 1 || evs[0].Data != wantAdded {
+		t.Fatalf("remote peers.add events: %+v", evs)
+	}
+	if err := bob.remote(t, alice, "v1.peers.remove", PeerRemoveParams{DeviceID: other}, nil); err != nil {
+		t.Fatal(err)
+	}
 	var got versionedConfig
 	if err := bob.remote(t, alice, "v1.config.get", ConfigGetParams{WithVersion: true}, &got); err != nil || got.Version != alice.n.ConfigVersion() {
 		t.Fatalf("remote config.get: %q %v", got.Version, err)

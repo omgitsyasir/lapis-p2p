@@ -139,6 +139,9 @@ go n.Run(ctx) // until ctx is cancelled
 sub := n.Events().Subscribe(64, "peer.*")
 ```
 
+`peer.*` includes `peer.added`, `peer.removed` and `peer.updated`, so a parent can keep its peer list current
+without polling `v1.peers.list` (re-read it after `events.dropped`).
+
 ## Control socket (any language)
 
 Start `lapis-p2p --home <dir> --profile <name> daemon --init --json` (stdout is an NDJSON event stream), then

@@ -478,3 +478,10 @@ format or reason.
   (-32002) unless `replace`, which upserts in place. A remote admin may share any absolute path, the same power as
   `config.set shares.-` (admin = full plus remote management, §8.9).
 
+### 8.12 Peer lifecycle events (A3)
+`peer.added`, `peer.removed` and `peer.updated` are diffed in `Node.commit`, the one place that replaces the
+config, so every writer is covered and no caller publishes them. They follow `config.changed` under `n.mu`, in the
+order removed, added, updated, at most one per peer; reordering the list is nothing. Compared fields: name,
+addresses (order matters), autoAccept, effective role, overrides, introducer, introducedBy. A new `PeerConfig`
+field must be added to the diff (`peerevents.go`). `peer.connected`/`peer.disconnected` are not ordered against
+them: `commit` applies the config to the network before publishing.

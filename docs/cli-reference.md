@@ -405,7 +405,7 @@ Envelope `{seq, time, type, data}`; `seq` grows by one per event, and a slow sub
 | Group | Types |
 |---|---|
 | daemon | `daemon.started`, `daemon.stopping`, `config.changed`, `events.dropped` |
-| peers | `peer.discovered`, `peer.lost`, `peer.connected`, `peer.disconnected`, `peer.rejected`, `peer.introduced`, `peer.unintroduced` |
+| peers | `peer.discovered`, `peer.lost`, `peer.connected`, `peer.disconnected`, `peer.rejected`, `peer.introduced`, `peer.unintroduced`, `peer.added`, `peer.removed`, `peer.updated` |
 | network | `nat.changed`, `relay.joined`, `relay.left`, `mesh.ipv4.changed` |
 | pairing | `pair.started`, `pair.succeeded`, `pair.failed` |
 | services | `services.manifest`, `service.denied`, `forward.failed`, `bridge.dropped` |
@@ -418,6 +418,15 @@ configured, `listenErrors` (same shape as in `v1.status`: `{address, reason, mes
 
 `transfer.source {id, deviceId, share?, state, reason?}` reports each change of a source's state;
 `peer.unintroduced` (same payload as `peer.introduced`) reports a peer removed because its introducer dropped it.
+
+`peer.added {deviceId, name, role, source}`, `peer.removed {deviceId, name, source}` and `peer.updated {deviceId,
+name, role, changed}` report every change to the configured peer list, by any path, while the daemon runs. They
+follow that edit's `config.changed`; `source` has the same vocabulary. `changed` names `name`, `addresses`,
+`autoAccept`, `role`, `overrides`, `introducer` and/or `introducedBy` (accept unknown names); `name` and `role` are
+always the new values, and each other changed field is carried under its own name, including cleared values
+(`false`, `[]`, `{}`, `""`). There are none at daemon start or for edits made while no daemon runs, and they have no
+order relative to `peer.connected`/`peer.disconnected`. After `events.dropped` (a large introducer list can burst),
+re-read `v1.peers.list`. A type filter listing exact types without them never receives them; `peer.*` does.
 
 `config.changed {source, version}` reports each saved config change: `version` is the new config version, and
 `source` says who made it. `source` is an open string (accept unknown values); known ones are `rpc`, `pairing`,

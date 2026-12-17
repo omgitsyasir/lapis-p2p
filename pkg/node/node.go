@@ -250,9 +250,10 @@ func (n *Node) edit(ctx context.Context, req editReq, f func(*config.Config) (*c
 	return n.commit(ctx, next, req.source)
 }
 
-// commit validates, saves and applies c and publishes config.changed; only
+// commit validates, saves and applies c and publishes config.changed, then
+// peer.added/removed/updated for the differences in the peer list; only
 // edit calls it, holding the edit lock. A remote admin (ctx carries the
-// caller) may change anything except who is an admin. Appliers and the event
+// caller) may change anything except who is an admin. Appliers and the events
 // run under mu so that they see configs in commit order; neither may block or
 // edit the config.
 func (n *Node) commit(ctx context.Context, c *config.Config, source string) (string, error) {
@@ -271,12 +272,16 @@ func (n *Node) commit(ctx context.Context, c *config.Config, source string) (str
 	if err != nil {
 		return "", err
 	}
+	old := n.cfg.Peers // n.cfg is replaced, never modified in place
 	n.cfg, n.cfgVersion = c.Clone(), version
 	n.snap.Store(n.cfg)
 	if n.net != nil {
 		n.net.apply(n.cfg)
 	}
 	n.bus.Publish(events.ConfigChanged, events.ConfigChangedData{Source: source, Version: version})
+	for _, e := range peerChanges(old, n.cfg.Peers, source) {
+		n.bus.Publish(e.typ, e.data)
+	}
 	return version, nil
 }
 

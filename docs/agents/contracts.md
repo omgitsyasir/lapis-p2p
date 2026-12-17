@@ -162,7 +162,10 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   (discovery/relay/exit/admin), reason, target?}`, `admin.request {deviceId, method, allowed, error?}`,
   `circuit.opened`, `circuit.closed {from, to, bytes?}`; milestone 8: `transfer.source {id, deviceId, share?,
   state, reason?}`, `peer.unintroduced` (payload of `peer.introduced`); v0.2.0: `peer.connected` gained
-  `features?`; `daemon.started` gained `listenErrors?` (A8); `app.message`, `app.denied` (A2a, §8.10); `app.delivered`, `app.expired` (A2b). Types and fields are a
+  `features?`; `daemon.started` gained `listenErrors?` (A8); `app.message`, `app.denied` (A2a, §8.10); `app.delivered`, `app.expired` (A2b); `peer.added {deviceId, name, role,
+  source}`, `peer.removed {deviceId, name, source}`, `peer.updated {deviceId, name, role, changed, addresses?,
+  autoAccept?, overrides?, introducer?, introducedBy?}` (A3, §8.12; an optional field is present exactly when
+  `changed` names it; `changed` and `role` are open; `token=` values in `addresses` are `REDACTED`; additive, events schema 1). Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI

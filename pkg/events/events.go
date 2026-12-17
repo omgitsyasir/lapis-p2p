@@ -52,6 +52,10 @@ const (
 	PeerDisconnected Type = "peer.disconnected"
 	PeerRejected     Type = "peer.rejected"
 
+	PeerAdded   Type = "peer.added"
+	PeerRemoved Type = "peer.removed"
+	PeerUpdated Type = "peer.updated"
+
 	NATChanged  Type = "nat.changed"
 	RelayJoined Type = "relay.joined"
 	RelayLeft   Type = "relay.left"
@@ -184,6 +188,35 @@ type PeerRejectedData struct {
 	Reason   string `json:"reason"`
 }
 
+// PeerAddedData is the payload of PeerAdded.
+type PeerAddedData struct {
+	DeviceID string `json:"deviceId"`
+	Name     string `json:"name" desc:"Configured name; may be empty."`
+	Role     string `json:"role" desc:"Effective role: restricted, full or admin; open string."`
+	Source   string `json:"source" desc:"Who made the change; same vocabulary as config.changed."`
+}
+
+// PeerRemovedData is the payload of PeerRemoved.
+type PeerRemovedData struct {
+	DeviceID string `json:"deviceId"`
+	Name     string `json:"name" desc:"Last configured name; may be empty."`
+	Source   string `json:"source" desc:"Who made the change; same vocabulary as config.changed."`
+}
+
+// PeerUpdatedData is the payload of PeerUpdated. Name and Role are always the
+// new values; each optional field is set exactly when Changed names it.
+type PeerUpdatedData struct {
+	DeviceID     string           `json:"deviceId"`
+	Name         string           `json:"name" desc:"Configured name after the change."`
+	Role         string           `json:"role" desc:"Effective role after the change; open string."`
+	Changed      []string         `json:"changed" desc:"Changed settings. Known: name, addresses, autoAccept, role, overrides, introducer, introducedBy; open set."`
+	Addresses    *[]string        `json:"addresses,omitempty" desc:"present when listed in changed; token values are REDACTED"`
+	AutoAccept   *bool            `json:"autoAccept,omitempty" desc:"present when listed in changed"`
+	Overrides    *map[string]bool `json:"overrides,omitempty" desc:"present when listed in changed"`
+	Introducer   *bool            `json:"introducer,omitempty" desc:"present when listed in changed"`
+	IntroducedBy *string          `json:"introducedBy,omitempty" desc:"present when listed in changed"`
+}
+
 // Descriptor documents one event type.
 type Descriptor struct {
 	Type        Type
@@ -195,6 +228,9 @@ var descriptors = []Descriptor{
 	{DaemonStarted, "The daemon finished starting and is accepting control connections.", DaemonStartedData{}},
 	{DaemonStopping, "The daemon is shutting down.", DaemonStoppingData{}},
 	{ConfigChanged, "The running configuration was replaced and saved.", ConfigChangedData{}},
+	{PeerAdded, "A peer was added to the config (published after config.changed).", PeerAddedData{}},
+	{PeerRemoved, "A peer was removed from the config (published after config.changed).", PeerRemovedData{}},
+	{PeerUpdated, "A configured peer's settings changed (published after config.changed).", PeerUpdatedData{}},
 	{EventsDropped, "This subscriber was too slow and missed events.", EventsDroppedData{}},
 	{PeerDiscovered, "A device was seen (or restarted) on the LAN.", PeerDiscoveredData{}},
 	{PeerLost, "A LAN device stopped announcing itself.", PeerLostData{}},

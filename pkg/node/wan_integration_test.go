@@ -158,6 +158,10 @@ func TestPairingInvite(t *testing.T) {
 	alice := startDaemon(t, "alice", false, 0)
 	bob := startDaemon(t, "bob", false, 0)
 	mallory := startDaemon(t, "mallory", false, 0)
+	aliceSub := alice.n.Events().Subscribe(64, peerLifecycleTypes...)
+	defer aliceSub.Close()
+	bobSub := bob.n.Events().Subscribe(64, peerLifecycleTypes...)
+	defer bobSub.Close()
 
 	var info pairing.Info
 	if err := alice.c.Call(t.Context(), "v1.pair.start", PairStartParams{Mode: "invite"}, &info); err != nil {
@@ -206,6 +210,17 @@ func TestPairingInvite(t *testing.T) {
 	}
 	if err := mallory.c.Call(t.Context(), "v1.pair.accept", PairAcceptParams{Code: "not a code"}, nil); !errors.As(err, &rerr) || rerr.Code != control.CodeInvalidParams {
 		t.Fatalf("garbage: %v", err)
+	}
+	// Exactly one peer.added each; the failed attempts yield nothing.
+	for _, c := range []struct {
+		sub   *events.Subscription
+		other *daemon
+		name  string
+	}{{aliceSub, bob, "bob"}, {bobSub, alice, "alice"}} {
+		want := events.PeerAddedData{DeviceID: c.other.id().String(), Name: c.name, Role: config.RoleRestricted, Source: events.ConfigSourcePairing}
+		if got := queued(c.sub); len(got) != 1 || got[0].Data != want {
+			t.Fatalf("peer events for %s: %+v", c.name, got)
+		}
 	}
 }
 
