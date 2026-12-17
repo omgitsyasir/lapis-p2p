@@ -231,6 +231,18 @@ sent to. The SOCKS5 relay socket accepts datagrams only from the client's own ad
   letters, `:` (streams), NUL, trailing dots/spaces, reserved Windows names or staging names; case-insensitive
   duplicates are refused. The receiver also checks that the manifest's name, file count and size are those of
   the offer it approved. Modification times are kept to the microsecond.
+- **No links:** a transfer never creates a symbolic link or junction. A manifest cannot describe one, links in
+  the sent tree are left out, and everything received is a plain file or directory.
+- **Links in the destination are never followed:** before writing anything, and again for each file, every path
+  component below the destination directory, the file's name and its `.lapis-tmp` name are checked without
+  following links. A symbolic link, junction, volume mount point or other name-surrogate reparse point there
+  fails the whole transfer (`transfer: unsafe destination: ...`, naming the entry); nothing is created, written,
+  renamed or removed through it, and the sender is told (its transfer ends cancelled, `failed by the peer`).
+  Remove the link, or approve or route the transfer into its target directory, and send again. The destination
+  directory itself, and anything above it, may be a link. Not links: cloud (OneDrive), deduplicated and
+  WOF-compressed files, and Unix bind or other mounts. A hard-linked staging file is discarded and a hard-linked
+  destination file replaced, neither written in place. A local process that swaps entries while the transfer runs
+  cannot redirect it through a directory already checked and open.
 - **Consent:** an offer waits for `approve` unless the sender may auto-accept (role `full`/`admin`,
   `autoAccept`, or the `autoAcceptTransfers` override) or the receiver pulled it.
 - **Pull model:** after consent the receiver fetches the manifest, then for each file re-verifies what a

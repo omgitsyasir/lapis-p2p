@@ -85,6 +85,11 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   bytesReused, directory?, source?, share?, error?, createdAt, updatedAt}`. Status gains `mesh.ipv4` and
   `transfers` (unfinished count).
 
+  v0.2.0 (B7): an incoming transfer whose destination holds a link below the destination directory ends `failed`,
+  its `error` (and `transfer.failed` `reason`) starting `transfer: unsafe destination`. After any receiver-side
+  failure the receiver sends the existing `transfer.cancel` with reason `failed`, so the sender's transfer ends
+  `cancelled`, reason `failed by the peer` (it used to stay unfinished).
+
   Milestone 7 adds (peer = DeviceID, short ID or name): `v1.peer.role {peer, role}` → `peers.Status`;
   `v1.peer.set {peer, name?, introducer?, autoAccept?, overrides?: {name: bool|null}}` → `peers.Status`
   (null removes an override); `v1.peer.permissions {peer}` → `config.Permissions`; `v1.peer.call {peer,

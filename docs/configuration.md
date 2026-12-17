@@ -154,8 +154,9 @@ without asking.
 A route directory may not be, contain or lie inside the profile's config or state directory (except below
 `<state dir>/received`). `v1.transfer.routes.set` and `transfers routes set` refuse it; a route written another way
 (`config set`, editing the file) is ignored with a warning and the offer is handled as if there were no route. As with
-`transfer.directory`, symbolic links (and Windows junctions) that already exist inside a route directory are followed
-when files are written: do not point a route at a directory that holds links you would not want written through.
+`transfer.directory`, the route directory itself may be a link, but links inside it are never followed: a transfer that
+would go through a symbolic link, junction or mount point there fails (`transfer: unsafe destination`). To receive
+into a link's target, route or approve the transfer into that directory.
 
 **Retention.** Completed, failed, cancelled and rejected transfers are forgotten after `transfer.keepFinishedHours`,
 and the oldest ones beyond `transfer.maxFinished` earlier. The sweep runs at start and every 10 minutes, without a

@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -709,14 +710,28 @@ func (m *Manager) Cancel(id string) (Status, error) {
 	return st, nil
 }
 
-// removeStaging deletes the partial files of unfinished files.
+// removeStaging deletes the partial files of unfinished files, leaving alone
+// anything reached through a link.
 func removeStaging(man *Manifest, dir string, done Bitmap) {
 	if man == nil || dir == "" {
 		return
 	}
+	t, err := openDest(dir, false)
+	if err != nil || t == nil {
+		return
+	}
+	defer t.Close()
 	for i, f := range man.Files {
-		if !done.Has(i) {
-			os.Remove(filepath.Join(dir, filepath.FromSlash(f.Path)) + TempSuffix)
+		if done.Has(i) {
+			continue
+		}
+		p, err := t.dir(path.Dir(f.Path), false)
+		if err != nil || p == nil {
+			continue
+		}
+		tmp := path.Base(f.Path) + TempSuffix
+		if fi, err := t.entry(p, tmp, f.Path+TempSuffix); err == nil && fi != nil {
+			p.Remove(tmp)
 		}
 	}
 }
@@ -807,7 +822,7 @@ func (m *Manager) OnConnected(c *transport.Conn) {
 	})
 	var offers []offerMsg
 	var pulls []pullMsg
-	var resume, done []string
+	var resume, done, failed []string
 	m.mu.Lock()
 	for _, r := range m.recs {
 		if r.Peer != peer {
@@ -816,6 +831,8 @@ func (m *Manager) OnConnected(c *transport.Conn) {
 		switch {
 		case r.Direction == "in" && r.State == StateCompleted && !r.Notified:
 			done = append(done, r.ID)
+		case r.Direction == "in" && r.State == StateFailed && !r.Notified:
+			failed = append(failed, r.ID)
 		case r.Direction == "out" && r.State == StateOffered:
 			offers = append(offers, r.offer())
 		case r.Direction == "in" && r.State == StateRequested:
@@ -836,6 +853,9 @@ func (m *Manager) OnConnected(c *transport.Conn) {
 	}
 	for _, id := range done {
 		m.tell(c.RemoteID(), msgDone, idMsg{ID: id})
+	}
+	for _, id := range failed {
+		m.tell(c.RemoteID(), msgCancel, idMsg{ID: id, Reason: StateFailed})
 	}
 }
 

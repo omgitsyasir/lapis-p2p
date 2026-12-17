@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -257,18 +259,13 @@ func chunkFile(p string) (FileEntry, error) {
 }
 
 // localChunks indexes the chunks of an existing local file by hash, for
-// reuse (delta sync). A missing file yields an empty index.
-func localChunks(p string) map[Hash]Chunk {
+// reuse (delta sync). Anything but a regular file yields an empty index.
+func localChunks(f *os.File) map[Hash]Chunk {
 	out := map[Hash]Chunk{}
-	f, err := os.Open(p)
-	if err != nil {
-		return out
-	}
-	defer f.Close()
 	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
 		return out
 	}
-	Split(f, func(c Chunk, _ []byte) error {
+	Split(io.NewSectionReader(f, 0, math.MaxInt64), func(c Chunk, _ []byte) error {
 		out[c.Hash] = c
 		return nil
 	})

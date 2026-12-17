@@ -15,6 +15,7 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   --value-stdin`/`--value-file`, §9) are implemented, and A2 (app messages, A2a, and their persistent queue, A2b;
   §8.10), A3 (peer lifecycle events, §8.12) and
   A5 (transfer tags, receiver routes, `transfer.get`, list filters and retention, §8.13).
+  B7 (from R1b, release gate): incoming transfers never go through a link below the destination directory.
   1. Foundation: identity, config/profiles, events, JSON-RPC control socket + HTTP API, capabilities, CLI.
   2. Transport (QUIC + TLS/TCP/yamux) and LAN discovery, peer manager.
   3. WAN: STUN / NAT-PMP / UPnP, hole punching, global discovery client, relay fallback.

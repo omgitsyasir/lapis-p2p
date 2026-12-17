@@ -111,6 +111,17 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   destination file (delta sync, `localChunks`), request the rest with a bitmap, verify each chunk, `WriteAt`
   into `<path>.lapis-tmp`, verify the whole file, fsync, rename, set mtime. The sender re-hashes every chunk it
   reads and fails the transfer if the source changed since the offer.
+- **No links below the destination (B7):** the receiver reaches everything through `destTree` (`dest.go`): an
+  `os.Root` of the destination (which may itself be a link) and a stack of per-directory handles, each component
+  `Lstat`ed, refused if a link, opened with `OpenRoot` and confirmed with `os.SameFile` (`os.Root` alone follows
+  links that stay inside the root). Links are `fs.ModeSymlink` or, on Windows, any reparse tag with the
+  name-surrogate bit `0x20000000` (read from the entry's own handle, never a list of known tags; cloud, dedup and
+  WOF tags are not links). A preflight over the manifest runs before the first write of each attempt, then each
+  file is checked again. Staging files are opened `O_EXCL` when new, `SameFile`-checked when resumed, and
+  recreated if hard-linked or not plain. Delta sync reads only a plain destination file. Refusal is
+  `ErrUnsafeDestination`, permanent, for the whole transfer (skipping files would report an incomplete folder as
+  complete). On any permanent receive failure the receiver sends `transfer.cancel {id, reason: "failed"}`, again
+  on reconnect while the sender has not been told.
 - **State:** `<state>/transfers/<id>.json` (record: status, manifest hash, per-file done bitmap, per-file
   verified-chunk bitmaps, saved ≤1/s and per file) + `<id>.manifest.json`. Incoming `active` becomes `waiting`
   on load and on transient errors; `OnConnected` (or a new connection during a run: `kick`) resumes it.
@@ -524,8 +535,8 @@ stored as the record's directory, so later edits, re-offers and pulls are not re
 directory and, with `autoAccept`, auto-accept; `overrides.autoAcceptTransfers: false` still denies auto-accept
 (the directory is still chosen). `Paths.ProtectedDirectory` keeps routes out of the profile (except below
 `<state>/received`), at set time and again at match time; a protected route written through `config.set` or the file
-is skipped with a warning and never fails a commit or start. Symlinks already inside a destination directory are
-followed when writing, as for `transfer.directory`; a containment check is scheduled with R1b B7.
+is skipped with a warning and never fails a commit or start. Links already inside a destination directory are
+refused, as for `transfer.directory` (B7, above).
 
 `v1.transfer.list` without `limit` returns everything; the cursor is the id of the last item, ordered by
 `(createdAt, id)`, and an id no longer known is `invalid`. Only `completed`, `failed`, `cancelled` and `rejected`

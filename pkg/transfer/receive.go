@@ -12,7 +12,7 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
+	"path"
 	"slices"
 	"time"
 
@@ -89,6 +89,8 @@ func (m *Manager) runWorker(ctx context.Context, id string, w *worker) {
 			dir, done := r.Directory, r.FilesDone
 			m.mu.Unlock()
 			m.opts.Logger.Warn("transfer failed", "id", id, "err", err)
+			// The sender would otherwise wait for this transfer forever.
+			m.tell(peer, msgCancel, idMsg{ID: id, Reason: StateFailed})
 			removeStaging(man, dir, done)
 			return
 		}
@@ -147,14 +149,23 @@ func (m *Manager) receive(ctx context.Context, c *transport.Conn, id string) err
 	r.BytesTotal, r.Files = man.TotalSize(), len(man.Files)
 	m.recount(r, man)
 	m.persist(r)
-	dir := r.Directory
+	dir, finished := r.Directory, slices.Clone(r.FilesDone)
 	m.mu.Unlock()
+	t, err := openDest(dir, true)
+	if err != nil {
+		return err
+	}
+	defer t.Close()
+	// Nothing is written if a link is anywhere in the way.
+	if err := t.preflight(man, finished); err != nil {
+		return err
+	}
 	sw := m.newSwarm(c, r)
 	sw.refresh(ctx)
 
 	for _, d := range man.Dirs {
-		if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(d)), 0o755); err != nil {
-			return permanent("transfer: %w", err)
+		if _, err := t.dir(d, true); err != nil {
+			return err
 		}
 	}
 	for i := range man.Files {
@@ -165,7 +176,7 @@ func (m *Manager) receive(ctx context.Context, c *transport.Conn, id string) err
 			continue
 		}
 		sw.refresh(ctx)
-		if err := m.receiveFile(ctx, sw, r, man, dir, i); err != nil {
+		if err := m.receiveFile(ctx, sw, r, man, t, i); err != nil {
 			return err
 		}
 		m.mu.Lock()
@@ -301,18 +312,23 @@ func (l *limiter) wait(ctx context.Context, n int) {
 
 // receiveFile completes one file: verify what a previous attempt left,
 // reuse chunks of the existing local copy, pull the rest, check the whole
-// file and rename it into place.
-func (m *Manager) receiveFile(ctx context.Context, sw *swarm, r *record, man *Manifest, dir string, i int) error {
+// file and rename it into place. Nothing is done through a link (destTree).
+func (m *Manager) receiveFile(ctx context.Context, sw *swarm, r *record, man *Manifest, t *destTree, i int) error {
 	fe := &man.Files[i]
 	n := len(fe.Chunks)
-	dst := filepath.Join(dir, filepath.FromSlash(fe.Path))
-	tmp := dst + TempSuffix
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return permanent("transfer: %w", err)
-	}
-	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE, 0o644)
+	base := path.Base(fe.Path)
+	tmp := base + TempSuffix
+	parent, err := t.dir(path.Dir(fe.Path), true)
 	if err != nil {
-		return permanent("transfer: %w", err)
+		return err
+	}
+	dfi, err := t.entry(parent, base, fe.Path)
+	if err != nil {
+		return err
+	}
+	f, err := t.staging(parent, tmp, fe.Path+TempSuffix)
+	if err != nil {
+		return err
 	}
 	closed := false
 	defer func() {
@@ -348,28 +364,29 @@ func (m *Manager) receiveFile(ctx context.Context, sw *swarm, r *record, man *Ma
 	}
 	// Delta sync: chunks the old copy of the file already has.
 	var reused int64
-	if have.Count() < n {
-		local := localChunks(dst)
-		if len(local) > 0 {
-			if old, err := os.Open(dst); err == nil {
-				for k, ch := range fe.Chunks {
-					lc, ok := local[ch.Hash]
-					if have.Has(k) || !ok || lc.Size != int(ch.Size) {
-						continue
-					}
-					b := buf[:ch.Size]
-					if _, err := old.ReadAt(b, lc.Offset); err != nil || HashOf(b) != ch.Hash {
-						continue
-					}
-					if _, err := f.WriteAt(b, offs[k]); err != nil {
-						old.Close()
-						return permanent("transfer: %w", err)
-					}
-					have.Set(k)
-					reused += int64(ch.Size)
-				}
-				old.Close()
+	if have.Count() < n && dfi != nil && plainFile(dfi.Mode()) {
+		if old, err := parent.Open(base); err == nil {
+			defer old.Close() // closed again before the rename
+			var local map[Hash]Chunk
+			if ofi, err := old.Stat(); err == nil && os.SameFile(dfi, ofi) {
+				local = localChunks(old)
 			}
+			for k, ch := range fe.Chunks {
+				lc, ok := local[ch.Hash]
+				if have.Has(k) || !ok || lc.Size != int(ch.Size) {
+					continue
+				}
+				b := buf[:ch.Size]
+				if _, err := old.ReadAt(b, lc.Offset); err != nil || HashOf(b) != ch.Hash {
+					continue
+				}
+				if _, err := f.WriteAt(b, offs[k]); err != nil {
+					return permanent("transfer: %w", err)
+				}
+				have.Set(k)
+				reused += int64(ch.Size)
+			}
+			old.Close()
 		}
 	}
 	m.mu.Lock()
@@ -406,16 +423,19 @@ func (m *Manager) receiveFile(ctx context.Context, sw *swarm, r *record, man *Ma
 	if err := f.Sync(); err != nil {
 		return permanent("transfer: %w", err)
 	}
+	if fe.Exec {
+		f.Chmod(0o755)
+	}
 	f.Close()
 	closed = true
-	if err := os.Rename(tmp, dst); err != nil {
-		return permanent("transfer: %w", err)
-	}
 	if !fe.ModTime.IsZero() {
-		os.Chtimes(dst, fe.ModTime, fe.ModTime)
+		parent.Chtimes(tmp, fe.ModTime, fe.ModTime)
 	}
-	if fe.Exec {
-		os.Chmod(dst, 0o755)
+	if _, err := t.entry(parent, base, fe.Path); err != nil {
+		return err
+	}
+	if err := parent.Rename(tmp, base); err != nil {
+		return permanent("transfer: %w", err)
 	}
 	return nil
 }
