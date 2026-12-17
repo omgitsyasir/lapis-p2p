@@ -55,39 +55,32 @@ func (n *Node) transferManager() (*transfer.Manager, error) {
 	if m := n.Transfers(); m != nil {
 		return m, nil
 	}
-	return nil, control.Errorf(control.CodeUnavailable, "networking is not running")
+	return nil, errNotRunning()
 }
 
-// transferErr maps transfer errors to control error codes.
+// transferErr maps errors of transfer.Manager calls to RPC reasons. A missing
+// path (transfer.send) is not-found; everything else goes through fail.
 func transferErr(err error) error {
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, transfer.ErrState):
-		return control.Errorf(control.CodeConflict, "%v", err)
-	case errors.Is(err, transfer.ErrNotRunning):
-		return control.Errorf(control.CodeUnavailable, "%v", err)
-	case errors.Is(err, transfer.ErrNotFound), errors.Is(err, transfer.ErrUnknownPeer), errors.Is(err, fs.ErrNotExist):
-		return control.Errorf(control.CodeInvalidParams, "%v", err)
-	default:
-		return err
+	if errors.Is(err, fs.ErrNotExist) {
+		return control.ReasonError(control.ReasonNotFound, "%v", err).WithCause(err)
 	}
+	return fail(err, "")
 }
 
 // transferSources resolves "<peer>[=<share>[/<path>]]" source specs.
 func (n *Node) transferSources(specs []string) ([]transfer.Source, error) {
 	if len(specs) > transfer.MaxSources {
-		return nil, control.Errorf(control.CodeInvalidParams, "at most %d sources", transfer.MaxSources)
+		return nil, errInvalid("at most %d sources", transfer.MaxSources)
 	}
 	out := make([]transfer.Source, 0, len(specs))
 	for _, spec := range specs {
 		name, ref, _ := strings.Cut(spec, "=")
 		id, ok := n.resolvePeer(name)
 		if !ok {
-			return nil, control.Errorf(control.CodeInvalidParams, "unknown or ambiguous peer %q", name)
+			return nil, errUnknownPeer(name)
 		}
 		if ref != "" && !transfer.ValidShareRef(ref) {
-			return nil, control.Errorf(control.CodeInvalidParams, "invalid share reference %q", ref)
+			return nil, errInvalid("invalid share reference %q", ref)
 		}
 		out = append(out, transfer.Source{Peer: id.String(), Share: ref})
 	}
@@ -96,7 +89,7 @@ func (n *Node) transferSources(specs []string) ([]transfer.Source, error) {
 
 func absDir(d string) error {
 	if d != "" && !filepath.IsAbs(d) {
-		return control.Errorf(control.CodeInvalidParams, "directory must be an absolute path")
+		return errInvalid("directory must be an absolute path")
 	}
 	return nil
 }
@@ -110,10 +103,10 @@ func transferMethods(n *Node) []control.Method {
 			}
 			id, ok := n.resolvePeer(p.Peer)
 			if !ok {
-				return transfer.Status{}, control.Errorf(control.CodeInvalidParams, "unknown or ambiguous peer %q", p.Peer)
+				return transfer.Status{}, errUnknownPeer(p.Peer)
 			}
 			if !filepath.IsAbs(p.Path) {
-				return transfer.Status{}, control.Errorf(control.CodeInvalidParams, "path must be absolute")
+				return transfer.Status{}, errInvalid("path must be absolute")
 			}
 			st, err := m.Send(id, p.Path)
 			return st, transferErr(err)
@@ -125,7 +118,7 @@ func transferMethods(n *Node) []control.Method {
 			}
 			id, ok := n.resolvePeer(p.Peer)
 			if !ok {
-				return transfer.Status{}, control.Errorf(control.CodeInvalidParams, "unknown or ambiguous peer %q", p.Peer)
+				return transfer.Status{}, errUnknownPeer(p.Peer)
 			}
 			if err := absDir(p.Directory); err != nil {
 				return transfer.Status{}, err
@@ -135,10 +128,10 @@ func transferMethods(n *Node) []control.Method {
 				return transfer.Status{}, err
 			}
 			st, err := m.PullFrom(id, p.Share, p.Directory, srcs, p.AutoSources)
-			if err != nil && !errors.Is(err, transfer.ErrUnknownPeer) && !errors.Is(err, transfer.ErrNotRunning) {
-				return st, control.Errorf(control.CodeInvalidParams, "%v", err)
+			if err != nil {
+				return st, fail(err, control.ReasonInvalid)
 			}
-			return st, transferErr(err)
+			return st, nil
 		}),
 		control.Typed("v1.transfer.sources", "Add sources (peers holding identical content) to an unfinished incoming transfer; a running transfer uses them from its next file on.", func(ctx context.Context, p TransferSourcesParams) (transfer.Status, error) {
 			m, err := n.transferManager()
@@ -150,10 +143,10 @@ func transferMethods(n *Node) []control.Method {
 				return transfer.Status{}, err
 			}
 			st, err := m.AddSources(p.ID, srcs, p.AutoSources)
-			if err != nil && !errors.Is(err, transfer.ErrState) && !errors.Is(err, transfer.ErrNotFound) {
-				return st, control.Errorf(control.CodeInvalidParams, "%v", err)
+			if err != nil {
+				return st, fail(err, control.ReasonInvalid)
 			}
-			return st, transferErr(err)
+			return st, nil
 		}),
 		control.Typed("v1.transfer.list", "Transfers in both directions, including finished ones (kept for a week).", func(context.Context, struct{}) ([]transfer.Status, error) {
 			if m := n.Transfers(); m != nil {

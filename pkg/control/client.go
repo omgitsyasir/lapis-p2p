@@ -173,7 +173,7 @@ func (c *Client) Subscribe(ctx context.Context, p SubscribeParams) (<-chan event
 	c.mu.Lock()
 	if c.events != nil {
 		c.mu.Unlock()
-		return nil, Errorf(CodeConflict, "already subscribed")
+		return nil, ReasonError(ReasonAlreadySubscribed, "already subscribed")
 	}
 	c.events = ch
 	c.mu.Unlock()

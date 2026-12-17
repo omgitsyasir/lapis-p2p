@@ -9,7 +9,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/netip"
 	"time"
 
@@ -175,29 +174,29 @@ func newMux(n *Node) *control.Mux {
 		}),
 		control.Typed("v1.config.get", "Read the running config or a value inside it.", func(ctx context.Context, p ConfigPathParams) (any, error) {
 			v, err := n.Config().Get(p.Path)
-			if errors.Is(err, config.ErrPathNotFound) {
-				return nil, control.Errorf(control.CodeInvalidParams, "%v", err)
+			if err != nil {
+				return nil, fail(err, "")
 			}
-			return v, err
+			return v, nil
 		}),
 		control.Typed("v1.config.set", "Set one value; the result is validated and saved atomically.", func(ctx context.Context, p ConfigSetParams) (OK, error) {
 			if p.Path == "" || len(p.Value) == 0 {
-				return OK{}, control.Errorf(control.CodeInvalidParams, "path and value are required")
+				return OK{}, errInvalid("path and value are required")
 			}
 			return OK{true}, n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.Set(p.Path, p.Value) })
 		}),
 		control.Typed("v1.config.unset", "Remove a map key or array element.", func(ctx context.Context, p ConfigPathParams) (OK, error) {
 			if p.Path == "" {
-				return OK{}, control.Errorf(control.CodeInvalidParams, "path is required")
+				return OK{}, errInvalid("path is required")
 			}
 			return OK{true}, n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.Unset(p.Path) })
 		}),
 		control.Typed("v1.config.replace", "Replace the whole config; it is validated and saved atomically.", func(ctx context.Context, p ConfigReplaceParams) (OK, error) {
 			if p.Config == nil {
-				return OK{}, control.Errorf(control.CodeInvalidParams, "config is required")
+				return OK{}, errInvalid("config is required")
 			}
 			if err := n.setConfig(ctx, p.Config, "rpc"); err != nil {
-				return OK{}, rpcErr(err)
+				return OK{}, fail(err, "")
 			}
 			return OK{true}, nil
 		}),
@@ -206,10 +205,10 @@ func newMux(n *Node) *control.Mux {
 		}),
 		control.Typed("v1.peers.add", "Trust a peer (persisted); it is dialed when discovered or via static addresses.", func(ctx context.Context, p PeerAddParams) (peers.Status, error) {
 			if p.DeviceID.IsEmpty() {
-				return peers.Status{}, control.Errorf(control.CodeInvalidParams, "deviceId is required")
+				return peers.Status{}, errInvalid("deviceId is required")
 			}
 			if p.DeviceID == n.DeviceID() {
-				return peers.Status{}, control.Errorf(control.CodeInvalidParams, "cannot add this device as its own peer")
+				return peers.Status{}, errInvalid("cannot add this device as its own peer")
 			}
 			pc := config.PeerConfig{DeviceID: p.DeviceID, Name: p.Name, Addresses: p.Addresses, AutoAccept: p.AutoAccept}
 			if err := n.editRPC(ctx, func(c *config.Config) (*config.Config, error) { return c.AddPeer(pc) }); err != nil {
@@ -223,13 +222,13 @@ func newMux(n *Node) *control.Mux {
 		control.Typed("v1.peers.ping", "Measure round-trip time to a connected peer over its control stream.", func(ctx context.Context, p PeerParams) (PingResult, error) {
 			m := n.Peers()
 			if m == nil {
-				return PingResult{}, control.Errorf(control.CodeUnavailable, "networking is not running")
+				return PingResult{}, errNotRunning()
 			}
 			rtt, err := m.Ping(ctx, p.DeviceID)
-			if errors.Is(err, peers.ErrNotConnected) {
-				return PingResult{}, control.Errorf(control.CodeUnavailable, "%v", err)
+			if err != nil {
+				return PingResult{}, fail(err, "")
 			}
-			return PingResult{RTTMillis: float64(rtt.Microseconds()) / 1000}, err
+			return PingResult{RTTMillis: float64(rtt.Microseconds()) / 1000}, nil
 		}),
 		control.Typed("v1.discovery.lan", "Devices currently announcing themselves on the LAN, trusted or not.", func(context.Context, struct{}) ([]discovery.Entry, error) {
 			return n.LANDevices(), nil
@@ -240,39 +239,27 @@ func newMux(n *Node) *control.Mux {
 		control.Typed("v1.pair.start", "Open a pairing session (single use; ends after success, expiry or too many wrong attempts).", func(ctx context.Context, p PairStartParams) (pairing.Info, error) {
 			m := n.Pairing()
 			if m == nil {
-				return pairing.Info{}, control.Errorf(control.CodeUnavailable, "networking is not running")
+				return pairing.Info{}, errNotRunning()
 			}
 			if p.TTLSeconds < 0 || p.TTLSeconds > 7*24*3600 {
-				return pairing.Info{}, control.Errorf(control.CodeInvalidParams, "ttlSeconds must be between 0 and 604800")
+				return pairing.Info{}, errInvalid("ttlSeconds must be between 0 and 604800")
 			}
 			info, err := m.Start(p.Mode, time.Duration(p.TTLSeconds)*time.Second)
-			if errors.Is(err, pairing.ErrNoLAN) || errors.Is(err, pairing.ErrNoAddresses) {
-				return info, control.Errorf(control.CodeUnavailable, "%v", err)
-			} else if err != nil {
-				return info, control.Errorf(control.CodeInvalidParams, "%v", err)
+			if err != nil {
+				return info, fail(err, control.ReasonInvalid)
 			}
 			return info, nil
 		}),
 		control.Typed("v1.pair.accept", "Pair with the device that showed this code or invite; on success both devices trust each other.", func(ctx context.Context, p PairAcceptParams) (peers.Status, error) {
 			m := n.Pairing()
 			if m == nil {
-				return peers.Status{}, control.Errorf(control.CodeUnavailable, "networking is not running")
+				return peers.Status{}, errNotRunning()
 			}
 			pc, err := m.Accept(ctx, p.Code, p.Name)
-			switch {
-			case err == nil:
-				return n.peerStatus(pc.DeviceID), nil
-			case errors.Is(err, pairing.ErrWrongCode), errors.Is(err, pairing.ErrNotFound):
-				return peers.Status{}, control.Errorf(control.CodeAuthFailed, "%v", err)
-			case errors.Is(err, pairing.ErrNoLAN):
-				return peers.Status{}, control.Errorf(control.CodeUnavailable, "%v", err)
-			case errors.Is(err, pairing.ErrAlreadyPaired):
-				return peers.Status{}, control.Errorf(control.CodeConflict, "%v", err)
-			case errors.Is(err, pairing.ErrInvalidCode):
-				return peers.Status{}, control.Errorf(control.CodeInvalidParams, "%v", err)
-			default:
-				return peers.Status{}, control.Errorf(control.CodeAuthFailed, "%v", err)
+			if err != nil {
+				return peers.Status{}, pairAcceptErr(err)
 			}
+			return n.peerStatus(pc.DeviceID), nil
 		}),
 		control.Typed("v1.pair.list", "Open pairing sessions on this device.", func(context.Context, struct{}) ([]pairing.Info, error) {
 			if m := n.Pairing(); m != nil {
@@ -283,10 +270,10 @@ func newMux(n *Node) *control.Mux {
 		control.Typed("v1.pair.cancel", "End a pairing session.", func(ctx context.Context, p PairCancelParams) (OK, error) {
 			m := n.Pairing()
 			if m == nil {
-				return OK{}, control.Errorf(control.CodeUnavailable, "networking is not running")
+				return OK{}, errNotRunning()
 			}
 			if err := m.Cancel(p.SessionID); err != nil {
-				return OK{}, control.Errorf(control.CodeInvalidParams, "%v", err)
+				return OK{}, fail(err, control.ReasonNotFound)
 			}
 			return OK{true}, nil
 		}),
@@ -302,13 +289,13 @@ func newMux(n *Node) *control.Mux {
 				s.Allow = []identity.DeviceID{}
 			}
 			if err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) { return c.SetService(s), nil }); err != nil {
-				return config.ServiceConfig{}, invalid(err)
+				return config.ServiceConfig{}, fail(err, control.ReasonInvalid)
 			}
 			return s, nil
 		}),
 		control.Typed("v1.services.unexpose", "Stop exposing a service; open connections to it are closed.", func(ctx context.Context, p ServiceNameParams) (OK, error) {
 			if err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) { return c.RemoveService(p.Name) }); err != nil {
-				return OK{}, invalid(err)
+				return OK{}, fail(err, control.ReasonInvalid)
 			}
 			return OK{true}, nil
 		}),
@@ -333,10 +320,6 @@ func newMux(n *Node) *control.Mux {
 	m.Register(peerMethods(n)...)
 	m.Register(exitMethods(n)...)
 	return m
-}
-
-func invalid(err error) error {
-	return &control.Error{Code: control.CodeInvalidParams, Message: err.Error()}
 }
 
 func (n *Node) status() Status {

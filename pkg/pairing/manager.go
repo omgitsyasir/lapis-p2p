@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/internal/errtag"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
@@ -41,6 +42,9 @@ var (
 	ErrNoAddresses   = errors.New("pairing: this device has no reachable addresses for an invite")
 	ErrInvalidCode   = errors.New("pairing: invalid code or invite")
 	ErrAlreadyPaired = errors.New("pairing: already paired with this device")
+	ErrInvalidMode   = errors.New("pairing: unknown mode")
+	ErrSessionOpen   = errors.New("pairing: a code session is already open")
+	ErrUnreachable   = errors.New("pairing: host not reachable")
 )
 
 func invalidCode(err error) error {
@@ -147,14 +151,14 @@ func (m *Manager) Start(mode string, ttl time.Duration) (Info, error) {
 		inv := Invite{DeviceID: m.opts.Self, SessionID: s.info.SessionID, Secret: randomToken(inviteSecret), Name: m.opts.Name(), Addresses: addrs}
 		s.info.URI, s.tag, s.pw = inv.URI(), inv.SessionID, inv.password()
 	default:
-		return Info{}, fmt.Errorf("pairing: unknown mode %q", mode)
+		return Info{}, errtag.Tag(fmt.Errorf("pairing: unknown mode %q", mode), ErrInvalidMode)
 	}
 	m.mu.Lock()
 	if mode == ModeCode {
 		for _, o := range m.sessions {
 			if o.info.Mode == ModeCode {
 				m.mu.Unlock()
-				return Info{}, errors.New("pairing: a code session is already open; cancel it first")
+				return Info{}, errtag.Tag(errors.New("pairing: a code session is already open; cancel it first"), ErrSessionOpen)
 			}
 		}
 	}
@@ -423,7 +427,7 @@ func (m *Manager) acceptOne(ctx context.Context, cand Candidate, mode, tag strin
 		errs = append(errs, err.Error())
 	}
 	if c == nil {
-		return config.PeerConfig{}, fmt.Errorf("pairing: could not reach %s: %s", cand.DeviceID.Short(), strings.Join(errs, "; "))
+		return config.PeerConfig{}, errtag.Tag(fmt.Errorf("pairing: could not reach %s: %s", cand.DeviceID.Short(), strings.Join(errs, "; ")), ErrUnreachable)
 	}
 	if err := runAcceptor(ctx, c, m.opts.Self, mode, tag, pw); err != nil {
 		c.Close("pairing failed")

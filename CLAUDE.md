@@ -12,7 +12,7 @@ same change.
   is the complete source of truth. A new session needs no earlier conversation: read it end to end, run the §10
   checklist to confirm a green tree, then pick up the next milestone in §14.
 - **State as of 2026-12-11:** every milestone below is implemented and tested on Linux + Windows CI.
-  v0.2.0 work is in progress on `dev`; item A1 (peer feature negotiation, §8.6) is implemented.
+  v0.2.0 work is in progress on `dev`; items A1 (peer feature negotiation, §8.6) and A7 (typed error reasons, §9) are implemented.
   1. Foundation: identity, config/profiles, events, JSON-RPC control socket + HTTP API, capabilities, CLI.
   2. Transport (QUIC + TLS/TCP/yamux) and LAN discovery, peer manager.
   3. WAN: STUN / NAT-PMP / UPnP, hole punching, global discovery client, relay fallback.
@@ -166,7 +166,7 @@ pkg/version/            build metadata; ALPN "lapis-p2p/1", ControlAPI "v1", Eve
 pkg/identity/           Ed25519 cert, DeviceID (SHA-256 of cert DER, Base32+Luhn), HKDF subkeys
 pkg/config/             versioned config, defaults, validation, atomic store, migrations, profile paths, get/set
 pkg/events/             event envelope + type registry, non-blocking bus, NDJSON encoder, JSON Schema
-pkg/control/            JSON-RPC 2.0/NDJSON server+client, Unix socket / named pipe, loopback HTTP API
+pkg/control/            JSON-RPC 2.0/NDJSON server+client, Unix socket / named pipe, loopback HTTP API; reasons.go = error reason catalogue
 pkg/capabilities/       compiled-feature report and tier; tag_*.go register tagged features
 pkg/mesh/               addressing, PacketLink (all tiers); gVisor netstack + Pump (mesh tag) + stubs
 pkg/transport/          QUIC + TLS-over-TCP (yamux), DeviceID-pinned mTLS, stream classes, datagrams + flows, shared UDP socket
@@ -183,10 +183,12 @@ pkg/proxy/              loopback SOCKS5 + HTTP proxy to <peer>.lapis / mesh only
 pkg/transfer/           FastCDC chunker, BLAKE3 manifests, offers/consent/shares, resumable receive, bulk-stream serving
 pkg/node/               composition root for one profile: Init, Open, Run, RPC methods, RPCSchema;
                         access.go (roles, admin), host.go (offers, rendezvous, introductions), circuit.go, exit.go,
-                        features.go (wire-feature registry, requirePeerFeature)
+                        features.go (wire-feature registry, requirePeerFeature), errors.go (sentinel -> reason table, `fail`)
 pkg/lapis/              in-process embedding API over pkg/node (Open(profileDir, opts...), typed methods, Call)
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
+internal/netutil/       IsAddrInUse (EADDRINUSE / WSAEADDRINUSE; _unix.go and _windows.go)
+internal/errtag/        Tag(err, sentinel): attach a sentinel without changing the message
 internal/docscheck/     tests: every RPC method, event type and top-level config key is named in docs/
 scripts/build.sh        release builds
 scripts/verify.sh       what CI runs, locally (`just verify`); scripts/check-test-names.sh (new tests ran by name)
@@ -478,7 +480,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   transfer support". Registry: `wireFeatures` in `pkg/node/features.go` (each new peer-to-peer feature adds one
   entry there and one capabilities entry, checked by `TestWireFeaturesAreCapabilities`). Helpers:
   `Conn.Features/HasFeature`, `peers.Manager.HasFeature/RequireFeature` (`*peers.UnsupportedError`),
-  `Node.requirePeerFeature` (-32003 `peer does not support <feature>`; A7 attaches `data.reason` there). Test
+  `Node.requirePeerFeature` (returns `error`: -32003 `peer does not support <feature>` with reason
+  `peer-unsupported` + `data.feature`, `peer-not-connected`, or `unknown-peer`). Test
   hook: `Node.testDropFeatures` / `daemonOpts.dropFeatures`. Nothing secret may become a feature name (the hello
   also goes to devices that are pairing).
 - **Transport rank** (Phase 3): QUIC 2 > TCP 1 > relay 0. **Duplicate connections** resolve without
@@ -629,6 +632,20 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Error codes: the JSON-RPC standard set plus `-32001` notCompiled, `-32002` conflict, `-32003` unavailable,
   `-32004` authFailed (pairing; the CLI maps it to exit code 5), `-32005` forbidden (e.g. a remote admin
   changing admin roles; exit code 5, kind `forbidden`).
+- **Error reasons (v0.2.0, A7).** Every error a method returns has `error.data = {reason, ...extra}`; clients branch on
+  code + reason, never on message text. The catalogue (`reason -> code`, one code per reason) is `pkg/control/reasons.go`
+  (`ReasonXxx` constants, `Reasons()`, `ReasonError(reason, fmt, ...)`, `WithData`, `ReasonOf`, `DetailOf`, `ToError`),
+  published as `x-errorReasons` in `schema rpc` and as a table in `docs/cli-reference.md` (checked by
+  `TestDocsNameEveryErrorReason`). Parse, invalid-request and method-not-found errors stay reason-less. Reasons are
+  never renamed; to add one: constant + catalogue row + docs row + test. Lower packages expose sentinels
+  (`internal/errtag` adds one without changing the text); `pkg/node/errors.go` `mapError`/`fail` is the only
+  sentinel-to-reason table. `v1.services.connect` returns `address-in-use` (-32002) for a busy port;
+  `ForwardStatus.errorReason` (`address-in-use`/`bind-failed`) reports persisted forwards that cannot bind. Reasons of later
+  items are not declared until built (A2: `no-ack`, `no-receiver`, `topic-not-available`, `rate-limited`, `queue-full`;
+  A6: `version-mismatch`, `exists`; B1: `intent-mismatch`; `share-not-available`). Code changes: two former -32603 user mistakes are
+  now -32602 `invalid` (`transfer.send` of an unsupported name/non-regular file, and a config edit failing validation);
+  a `config.replace` save I/O failure went -32602 -> -32603 `internal`; `services.connect` with networking down went
+  -32002 -> -32003 `not-running`. Saving a paired peer in `pair.accept` stays -32004 `pairing-failed`.
 - Events: after `v1.events.subscribe {types?, buffer?}` the server pushes
   `{"jsonrpc":"2.0","method":"v1.event","params":<Event>}`. Notifications may arrive before the subscribe response.
 - Methods (the authoritative list with JSON Schemas is `lapis-p2p schema rpc` / `v1.methods`):
@@ -730,7 +747,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `config set`). Don't add stub commands before they work.
 - `--json`: stdout carries **only** machine output, either one JSON object or NDJSON for streams (`daemon --json`
   streams every event, `events --json`). Logs go to stderr (JSON-formatted in `--json` mode). Errors in `--json`
-  mode are `{"error":{"kind","exitCode","message"}}` on stdout, even for parse errors.
+  mode are `{"error":{"kind","exitCode","message","reason"?}}` on stdout, even for parse errors; `reason` is the
+  daemon's `data.reason` and is absent for errors that never crossed RPC.
 - **Exit codes (stable):** 0 ok, 1 error, 2 usage, 3 daemon not running, 4 not compiled in, 5 auth/pairing failed,
   6 profile not initialized, 7 daemon already running, 8 invalid config/params. Pinned by
   `cmd/lapis-p2p/main_test.go`.
@@ -801,6 +819,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Tests needing **fixed or adjacent ports** must use `reserveUDPPorts` (or the same pattern): hold every port
   bound at once, release right before the code under test binds, and pick from [20000, 32000), below the OS
   ephemeral ranges. Never pick `:0` and assume `port+1` is free (§12).
+- RPC handlers return `control.ReasonError` / `fail(err, fallback)`, never `control.Errorf` (guarded by
+  `TestNodeUsesReasonErrors`), and no function returns `*control.Error` as its result type (typed-nil trap; return `error`).
 - Commits follow Conventional Commits, with no `Co-Authored-By` trailers. Commit only through the workflow below
   (or when the maintainer asks).
 

@@ -66,8 +66,21 @@ starts networking and returns once the node is running (`daemon.started`). No co
 | transfers | `Send`, `Pull`, `PullFrom`, `AddSources`, `Transfers`, `ApproveTransfer`, `CancelTransfer`, `WaitTransfer` |
 | exit | `UseExit`, `DialExit` |
 
-Everything else is available through `n.Call(ctx, "v1.…", params, &result)`; failures are `*lapis.RPCError`
-with a `control.Code*` code.
+Everything else is available through `n.Call(ctx, "v1.…", params, &result)`.
+
+**Errors.** Methods that map to an RPC call (`Call` and the typed wrappers around it, such as `Status`, `AddPeer`,
+`Connect`, `Send`, `CancelTransfer`) return `*lapis.RPCError` (use `errors.As`); `UpdateConfig`, `WaitConnected`,
+`DialService`, `DialExit` and `WaitTransfer` return plain errors. For an `RPCError`: `Code` is a
+`control.Code*` value and `lapis.ReasonOf(err)` returns the machine-readable `data.reason` (catalogue in the
+[CLI reference](cli-reference.md#error-reasons); `control.DetailOf(err, "feature")` reads extras). In-process calls
+return the same shape as the socket, and `errors.Is` still reaches lower-level sentinels such as
+`transfer.ErrNotFound`.
+
+```go
+if _, err := n.Connect(ctx, lapis.ConnectOptions{Peer: peer, Service: "web", Listen: "127.0.0.1:8080"}); lapis.ReasonOf(err) == "address-in-use" {
+	// pick another port and retry
+}
+```
 
 **Lower level** (`n.Node()` or `pkg/node` directly):
 
@@ -101,6 +114,8 @@ JSON object per line:
 Notifications arrive as `{"jsonrpc":"2.0","method":"v1.event","params":{seq,time,type,data}}`, possibly before
 the subscribe response. The method list, params and results are in `lapis-p2p schema rpc`; events in
 `lapis-p2p schema events`. See the [CLI reference](cli-reference.md#control-api-json-rpc) for error codes.
+Errors look like `{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"...","data":{"reason":"address-in-use"}}}`;
+branch on `code` and `data.reason` (see [error reasons](cli-reference.md#error-reasons)), never on `message`.
 
 The optional loopback HTTP API exposes the same methods at `POST /v1/rpc` and events at `GET /v1/events`, with
 the bearer token from the profile's `api-token` file.
@@ -116,4 +131,7 @@ config is accepted but logged and ignored.
 - RPC methods are versioned (`v1.<area>.<verb>`), events carry `version.EventsSchema`, config carries
   `"version": 1`. Fields are added, never renamed or removed within a version.
 - Exit codes are stable (see the CLI reference).
+- Error reasons (`error.data.reason`) are additive-only: existing ones keep their name and code. Methods you register
+  with `Mux()` should return `control.ReasonError(...)` for catalogue reasons, or `control.Errorf(...).WithReason("myapp-thing")`
+  with an app-prefixed reason that is not in the catalogue.
 - Your own data belongs in `config.extensions["com.example.app"]`; unknown top-level fields are rejected.

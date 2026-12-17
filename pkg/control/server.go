@@ -203,6 +203,7 @@ func (s *Server) Handle(ctx context.Context, req *Request) *Response {
 	if meth, ok := s.mux.Lookup(req.Method); ok {
 		result, err = meth.Handler(ctx, req.Params)
 	} else {
+		// reasonless: protocol-level
 		err = Errorf(CodeMethodNotFound, "method not found: %s", req.Method)
 	}
 	if len(req.ID) == 0 {
@@ -210,7 +211,7 @@ func (s *Server) Handle(ctx context.Context, req *Request) *Response {
 	}
 	resp := &Response{JSONRPC: JSONRPCVersion, ID: req.ID}
 	if err != nil {
-		resp.Error = toRPCError(err)
+		resp.Error = ToError(err)
 		return resp
 	}
 	b, merr := json.Marshal(result)
@@ -225,15 +226,15 @@ func (s *Server) Handle(ctx context.Context, req *Request) *Response {
 func (s *Server) subscribe(ctx context.Context, p SubscribeParams) (SubscribeResult, error) {
 	st, ok := ctx.Value(connStateKey{}).(*connState)
 	if !ok {
-		return SubscribeResult{}, Errorf(CodeUnavailable, "subscriptions need a persistent connection; use GET /v1/events over HTTP")
+		return SubscribeResult{}, ReasonError(ReasonUnsupportedTransport, "subscriptions need a persistent connection; use GET /v1/events over HTTP")
 	}
 	if s.bus == nil {
-		return SubscribeResult{}, Errorf(CodeUnavailable, "events are not available")
+		return SubscribeResult{}, ReasonError(ReasonUnsupportedTransport, "events are not available")
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.sub != nil {
-		return SubscribeResult{}, Errorf(CodeConflict, "already subscribed on this connection")
+		return SubscribeResult{}, ReasonError(ReasonAlreadySubscribed, "already subscribed on this connection")
 	}
 	buf := p.Buffer
 	if buf <= 0 {
@@ -254,7 +255,7 @@ func (s *Server) subscribe(ctx context.Context, p SubscribeParams) (SubscribeRes
 func (s *Server) unsubscribe(ctx context.Context, _ struct{}) (SubscribeResult, error) {
 	st, ok := ctx.Value(connStateKey{}).(*connState)
 	if !ok {
-		return SubscribeResult{}, Errorf(CodeUnavailable, "no subscription on this transport")
+		return SubscribeResult{}, ReasonError(ReasonUnsupportedTransport, "no subscription on this transport")
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()

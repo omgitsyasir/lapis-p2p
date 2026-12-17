@@ -9,11 +9,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
+	"github.com/omgitsyasir/lapis-p2p/pkg/lapis"
 )
 
 // TestExitCodes pins the CLI's exit-code and JSON-output contract.
@@ -74,5 +77,75 @@ func TestClassifyAuthFailed(t *testing.T) {
 	}
 	if code, _ := classify(control.Errorf(control.CodeInvalidParams, "x")); code != ExitInvalidConfig {
 		t.Fatalf("invalid params → %d", code)
+	}
+}
+
+func TestJSONErrorReason(t *testing.T) {
+	run := func(jsonMode bool, err error) (int, string, string) {
+		var out, errOut bytes.Buffer
+		a := &App{Globals: &Globals{JSON: jsonMode}, stdout: &out, stderr: &errOut}
+		return a.fail(err), out.String(), errOut.String()
+	}
+
+	code, out, _ := run(true, control.ReasonError(control.ReasonWrongCode, "pairing: wrong code"))
+	var v struct {
+		Error map[string]any `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(out), &v); err != nil {
+		t.Fatalf("not JSON: %q", out)
+	}
+	if code != ExitAuth || v.Error["kind"] != "auth_failed" || v.Error["reason"] != "wrong-code" ||
+		v.Error["message"] != "rpc error -32004: pairing: wrong code" || v.Error["exitCode"] != float64(ExitAuth) {
+		t.Fatalf("code %d, error %v", code, v.Error)
+	}
+
+	for _, err := range []error{errors.New("plain"), control.Errorf(control.CodeConflict, "no reason")} {
+		_, out, _ := run(true, err)
+		if strings.Contains(out, `"reason"`) {
+			t.Errorf("unexpected reason for %v: %s", err, out)
+		}
+	}
+
+	code, out, errOut := run(false, control.ReasonError(control.ReasonWrongCode, "pairing: wrong code"))
+	if code != ExitAuth || out != "" || errOut != "lapis-p2p: rpc error -32004: pairing: wrong code\n" {
+		t.Fatalf("plain mode: code %d stdout %q stderr %q", code, out, errOut)
+	}
+}
+
+func TestJSONErrorReasonFromDaemon(t *testing.T) {
+	home, err := os.MkdirTemp("", "lp2p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	t.Setenv("LAPIS_P2P_HOME", home)
+	t.Setenv("LAPIS_P2P_PROFILE", "")
+
+	n, err := lapis.Open(filepath.Join(home, "default"), lapis.WithControlSocket(true), lapis.WithConfig(func(c *lapis.Config) error {
+		c.Listen.Addresses = []string{"quic://127.0.0.1:0", "tcp://127.0.0.1:0"}
+		c.Discovery.Local.Enabled = false
+		c.NAT.UPnP, c.NAT.NATPMP = false, false
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close() })
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"approve", "nope", "--json"}, &out, &errOut); code != ExitInvalidConfig {
+		t.Fatalf("approve: exit %d, stdout %q stderr %q", code, out.String(), errOut.String())
+	}
+	var v struct {
+		Error map[string]any `json:"error"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v.Error["kind"] != "invalid" || v.Error["reason"] != "not-found" {
+		t.Fatalf("approve: %q (%v)", out.String(), err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"transfers", "--json"}, &out, &errOut); code != ExitOK || strings.Contains(out.String(), `"error"`) {
+		t.Fatalf("transfers: exit %d, stdout %q stderr %q", code, out.String(), errOut.String())
 	}
 }

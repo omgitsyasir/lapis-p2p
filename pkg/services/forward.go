@@ -19,7 +19,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/internal/netutil"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
+	"github.com/omgitsyasir/lapis-p2p/pkg/control"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
 )
@@ -34,6 +36,7 @@ type ForwardStatus struct {
 	Persisted         bool     `json:"persisted" desc:"Stored in config.json and restored at start."`
 	ActiveConnections int64    `json:"activeConnections" desc:"Open TCP connections and UDP sessions."`
 	Error             string   `json:"error,omitempty" desc:"Why a persisted forward is not bound (retried every 30s)."`
+	ErrorReason       string   `json:"errorReason,omitempty" desc:"Machine-readable reason for error: address-in-use or bind-failed."`
 	Mode              string   `json:"mode,omitempty" enum:"stream,datagram" desc:"Configured UDP delivery; empty follows the service's announcement."`
 }
 
@@ -46,6 +49,7 @@ type forward struct {
 	key       string // canonical cfg, for persisted reconciliation
 	id        string
 	err       string
+	errReason string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -73,7 +77,7 @@ func (f *forward) status() ForwardStatus {
 	}
 	return ForwardStatus{
 		ID: f.id, Peer: f.cfg.Peer.String(), Service: f.cfg.Service, Protocols: slices.Clone(f.cfg.Protocols),
-		Listen: listen, Persisted: f.persisted, ActiveConnections: f.active.Load(), Error: f.err, Mode: f.cfg.Mode,
+		Listen: listen, Persisted: f.persisted, ActiveConnections: f.active.Load(), Error: f.err, ErrorReason: f.errReason, Mode: f.cfg.Mode,
 	}
 }
 
@@ -223,6 +227,7 @@ func (m *Manager) reconcile() {
 		f := &forward{cfg: c, persisted: true, key: key}
 		if err := m.bind(f); err != nil {
 			f.err, f.id = err.Error(), "failed:"+c.Listen
+			f.errReason = BindFailureReason(err)
 			m.opts.Logger.Warn("persisted forward not bound; will retry", "listen", c.Listen, "err", err)
 			m.mu.Lock()
 			if !m.stopped {
@@ -470,4 +475,13 @@ func (m *Manager) runUDPSession(f *forward, pc *net.UDPConn, src netip.AddrPort,
 			return
 		}
 	}
+}
+
+// BindFailureReason classifies a failed loopback bind: address-in-use when
+// the port is taken, bind-failed for anything else.
+func BindFailureReason(err error) string {
+	if netutil.IsAddrInUse(err) {
+		return control.ReasonAddressInUse
+	}
+	return control.ReasonBindFailed
 }

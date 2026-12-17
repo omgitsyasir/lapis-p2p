@@ -10,7 +10,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -48,7 +47,7 @@ func remoteCaller(ctx context.Context) (identity.DeviceID, bool) {
 }
 
 func errAdminLocalOnly(caller identity.DeviceID) error {
-	return control.Errorf(control.CodeForbidden, "admin roles can only be granted or revoked through this device's local control socket (request from remote admin %s)", caller.Short())
+	return control.ReasonError(control.ReasonAdminChangeForbidden, "admin roles can only be granted or revoked through this device's local control socket (request from remote admin %s)", caller.Short())
 }
 
 // PeerRoleParams sets a peer's role.
@@ -82,7 +81,7 @@ type PeerCallParams struct {
 func (n *Node) peerRef(ref string) (identity.DeviceID, error) {
 	id, ok := n.resolvePeer(ref)
 	if !ok {
-		return id, control.Errorf(control.CodeInvalidParams, "unknown or ambiguous peer %q", ref)
+		return id, errUnknownPeer(ref)
 	}
 	return id, nil
 }
@@ -95,7 +94,7 @@ func peerMethods(n *Node) []control.Method {
 				return peers.Status{}, err
 			}
 			if !slices.Contains(config.Roles, p.Role) {
-				return peers.Status{}, control.Errorf(control.CodeInvalidParams, "role must be one of %v", config.Roles)
+				return peers.Status{}, errInvalid("role must be one of %v", config.Roles)
 			}
 			if caller, remote := remoteCaller(ctx); remote && (p.Role == config.RoleAdmin || n.perms(id).Admin) {
 				return peers.Status{}, errAdminLocalOnly(caller)
@@ -108,7 +107,7 @@ func peerMethods(n *Node) []control.Method {
 				})
 			})
 			if err != nil {
-				return peers.Status{}, rpcErr(err)
+				return peers.Status{}, fail(err, control.ReasonInvalid)
 			}
 			return n.peerStatus(id), nil
 		}),
@@ -143,7 +142,7 @@ func peerMethods(n *Node) []control.Method {
 				})
 			})
 			if err != nil {
-				return peers.Status{}, rpcErr(err)
+				return peers.Status{}, fail(err, control.ReasonInvalid)
 			}
 			return n.peerStatus(id), nil
 		}),
@@ -156,18 +155,18 @@ func peerMethods(n *Node) []control.Method {
 		}),
 		control.Typed("v1.peer.call", "Run a control method on a peer that made this device an admin, over the peer connection.", func(ctx context.Context, p PeerCallParams) (json.RawMessage, error) {
 			if caller, remote := remoteCaller(ctx); remote {
-				return nil, control.Errorf(control.CodeForbidden, "remote admin %s may not chain calls to other peers", caller.Short())
+				return nil, control.ReasonError(control.ReasonForbidden, "remote admin %s may not chain calls to other peers", caller.Short())
 			}
 			id, err := n.peerRef(p.Peer)
 			if err != nil {
 				return nil, err
 			}
 			if p.Method == "" {
-				return nil, control.Errorf(control.CodeInvalidParams, "method is required")
+				return nil, errInvalid("method is required")
 			}
 			cl, err := n.RemoteClient(ctx, id)
 			if err != nil {
-				return nil, control.Errorf(control.CodeUnavailable, "%v", err)
+				return nil, fail(err, control.ReasonPeerNotConnected)
 			}
 			defer cl.Close()
 			var params any
@@ -186,15 +185,6 @@ func peerMethods(n *Node) []control.Method {
 	}
 }
 
-// rpcErr keeps *control.Error values and reports anything else as invalid params.
-func rpcErr(err error) error {
-	var re *control.Error
-	if errors.As(err, &re) {
-		return re
-	}
-	return invalid(err)
-}
-
 // ---- remote administration ----
 
 // RemoteClient opens a JSON-RPC session with a peer that made this device an
@@ -203,17 +193,18 @@ func rpcErr(err error) error {
 func (n *Node) RemoteClient(ctx context.Context, id identity.DeviceID) (*control.Client, error) {
 	m := n.Peers()
 	if m == nil {
-		return nil, errors.New("networking is not running")
+		return nil, errNotRunning()
 	}
 	wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	c, err := m.WaitConn(wctx, id)
 	cancel()
 	if err != nil {
-		return nil, err
+		// Includes a peer removed meanwhile: still -32003, as before.
+		return nil, control.ReasonError(control.ReasonPeerNotConnected, "%v", err).WithCause(err)
 	}
 	st, err := c.OpenStream(ctx, transport.ClassAdmin)
 	if err != nil {
-		return nil, err
+		return nil, control.ReasonError(control.ReasonPeerNotConnected, "%v", err).WithCause(err)
 	}
 	return control.NewClient(transport.NetConn(st, "admin://"+id.String())), nil
 }
@@ -245,7 +236,7 @@ func (a *admin) server() *control.Server {
 			m.Handler = func(ctx context.Context, raw json.RawMessage) (any, error) {
 				id, _ := remoteCaller(ctx)
 				if !a.n.perms(id).Admin {
-					err := control.Errorf(control.CodeForbidden, "%s is not an admin of this device", id.Short())
+					err := control.ReasonError(control.ReasonNotAdmin, "%s is not an admin of this device", id.Short())
 					a.n.bus.Publish(events.AdminRequest, events.AdminRequestData{DeviceID: id.String(), Method: name, Error: err.Message})
 					return nil, err
 				}
@@ -264,7 +255,7 @@ func (a *admin) serve(ctx context.Context, c *transport.Conn, st transport.Strea
 	id := c.RemoteID()
 	if !a.n.perms(id).Admin {
 		a.n.bus.Publish(events.HostDenied, events.HostDeniedData{DeviceID: id.String(), Module: "admin", Reason: "not an admin"})
-		refuseRPC(st, control.Errorf(control.CodeForbidden, "%s is not an admin of this device", id.Short()))
+		refuseRPC(st, control.ReasonError(control.ReasonNotAdmin, "%s is not an admin of this device", id.Short()))
 		return
 	}
 	a.mu.Lock()

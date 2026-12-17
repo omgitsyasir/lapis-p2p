@@ -13,10 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
+	"github.com/omgitsyasir/lapis-p2p/pkg/control"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/node"
 )
@@ -76,5 +78,28 @@ func TestDocsNameEveryConfigKey(t *testing.T) {
 		if !strings.Contains(docs, "`"+k) && !strings.Contains(docs, `"`+k+`"`) {
 			t.Errorf("config key %s is not documented in docs/configuration.md", k)
 		}
+	}
+}
+
+func TestDocsNameEveryErrorReason(t *testing.T) {
+	cli, err := os.ReadFile(filepath.Join("..", "..", "docs", "cli-reference.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	emb, err := os.ReadFile(filepath.Join("..", "..", "docs", "embedding.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range control.Reasons() {
+		row := "| `" + r.Reason + "` | " + strconv.Itoa(r.Code) + " |"
+		if !strings.Contains(string(cli), row) {
+			t.Errorf("error reason %s (code %d) is not documented in docs/cli-reference.md as %q", r.Reason, r.Code, row)
+		}
+	}
+	if !strings.Contains(string(cli), "x-errorReasons") {
+		t.Error("docs/cli-reference.md does not mention x-errorReasons")
+	}
+	if !strings.Contains(string(emb), "ReasonOf") {
+		t.Error("docs/embedding.md does not mention ReasonOf")
 	}
 }

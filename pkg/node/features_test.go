@@ -7,6 +7,7 @@
 package node
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -108,8 +109,12 @@ func TestPeerFeatures(t *testing.T) {
 
 	start := time.Now()
 	err := alice.n.requirePeerFeature(carol.id(), "transfer")
-	if err == nil || err.Code != control.CodeUnavailable || err.Message != "peer does not support transfer" {
+	var re *control.Error
+	if !errors.As(err, &re) || re.Code != control.CodeUnavailable || re.Message != "peer does not support transfer" || re.Reason() != control.ReasonPeerUnsupported {
 		t.Fatalf("requirePeerFeature(carol) = %v", err)
+	}
+	if feat, _ := re.Detail("feature"); feat != "transfer" {
+		t.Fatalf("data.feature = %v", feat)
 	}
 	if time.Since(start) >= time.Second {
 		t.Fatal("requirePeerFeature was not immediate")
@@ -124,7 +129,7 @@ func TestPeerFeatures(t *testing.T) {
 		t.Fatalf("HasFeature after stop = %v, %v", conn, has)
 	}
 	err = alice.n.requirePeerFeature(bob.id(), "transfer")
-	if err == nil || err.Code != control.CodeUnavailable || err.Message != "peer is not connected" {
+	if !errors.As(err, &re) || re.Code != control.CodeUnavailable || re.Message != "peer is not connected" || re.Reason() != control.ReasonPeerNotConnected {
 		t.Fatalf("requirePeerFeature(stopped bob) = %v", err)
 	}
 }

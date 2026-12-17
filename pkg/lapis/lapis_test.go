@@ -21,9 +21,11 @@ import (
 	"time"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
+	"github.com/omgitsyasir/lapis-p2p/pkg/control"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/lapis"
 	"github.com/omgitsyasir/lapis-p2p/pkg/node"
+	"github.com/omgitsyasir/lapis-p2p/pkg/transfer"
 )
 
 // loopbackOnly keeps test nodes off the network: loopback listeners, no LAN
@@ -197,5 +199,37 @@ func TestOpenRejectsBadProfileName(t *testing.T) {
 	}
 	if _, err := lapis.Open(filepath.Join(t.TempDir(), "missing"), lapis.WithCreate(false)); !errors.Is(err, node.ErrNotInitialized) {
 		t.Fatalf("WithCreate(false): %v", err)
+	}
+}
+
+func TestReasonOfInProcess(t *testing.T) {
+	n := open(t, t.TempDir(), "solo")
+	ctx := t.Context()
+
+	err := n.CancelTransfer(ctx, "nope")
+	var rpcErr *lapis.RPCError
+	if lapis.ReasonOf(err) != "not-found" || !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+		t.Fatalf("CancelTransfer(nope) = %v (reason %q)", err, lapis.ReasonOf(err))
+	}
+	if !errors.Is(err, transfer.ErrNotFound) {
+		t.Fatalf("original sentinel lost: %v", err)
+	}
+
+	err = n.Call(ctx, "v1.nope", nil, nil)
+	if err == nil || lapis.ReasonOf(err) != "" {
+		t.Fatalf("method not found must carry no reason: %v", err)
+	}
+
+	if _, err := n.ApproveTransfer(ctx, "x", "relative/dir"); lapis.ReasonOf(err) != "invalid" {
+		t.Fatalf("relative directory: %v", err)
+	}
+
+	boom := errors.New("boom")
+	n.Node().Mux().Register(control.Typed("v1.test.boom", "fails", func(context.Context, struct{}) (any, error) {
+		return nil, boom
+	}))
+	err = n.Call(ctx, "v1.test.boom", nil, nil)
+	if lapis.ReasonOf(err) != "internal" || !errors.Is(err, boom) {
+		t.Fatalf("plain handler error: %v (reason %q)", err, lapis.ReasonOf(err))
 	}
 }

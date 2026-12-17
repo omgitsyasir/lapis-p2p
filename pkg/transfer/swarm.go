@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/internal/errtag"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
@@ -99,7 +100,7 @@ func (m *Manager) checkSources(primary string, in []Source) ([]Source, error) {
 	for _, s := range in {
 		id, err := identity.ParseDeviceID(s.Peer)
 		if err != nil {
-			return nil, fmt.Errorf("transfer: invalid source %q", s.Peer)
+			return nil, errtag.Tag(fmt.Errorf("transfer: invalid source %q", s.Peer), ErrInvalid)
 		}
 		if !m.opts.Peers.IsTrusted(id) {
 			return nil, fmt.Errorf("%w: source %s", ErrUnknownPeer, id.Short())
@@ -108,7 +109,7 @@ func (m *Manager) checkSources(primary string, in []Source) ([]Source, error) {
 			continue // already the transfer's own peer
 		}
 		if s.Share != "" && !ValidShareRef(s.Share) {
-			return nil, fmt.Errorf("transfer: invalid share reference %q", s.Share)
+			return nil, errtag.Tag(fmt.Errorf("transfer: invalid share reference %q", s.Share), ErrInvalid)
 		}
 		src := Source{Peer: id.String(), Share: s.Share}
 		if i := slices.IndexFunc(out, func(o Source) bool { return o.Peer == src.Peer }); i >= 0 {
@@ -118,7 +119,7 @@ func (m *Manager) checkSources(primary string, in []Source) ([]Source, error) {
 		}
 	}
 	if len(out) > MaxSources {
-		return nil, fmt.Errorf("transfer: at most %d sources", MaxSources)
+		return nil, errtag.Tag(fmt.Errorf("transfer: at most %d sources", MaxSources), ErrInvalid)
 	}
 	return out, nil
 }

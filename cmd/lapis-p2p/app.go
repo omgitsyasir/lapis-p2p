@@ -143,7 +143,11 @@ func classify(err error) (int, string) {
 func (a *App) fail(err error) int {
 	code, kind := classify(err)
 	if a.JSON {
-		b, _ := json.Marshal(map[string]any{"error": map[string]any{"kind": kind, "exitCode": code, "message": err.Error()}})
+		obj := map[string]any{"kind": kind, "exitCode": code, "message": err.Error()}
+		if r := control.ReasonOf(err); r != "" {
+			obj["reason"] = r
+		}
+		b, _ := json.Marshal(map[string]any{"error": obj})
 		fmt.Fprintf(a.stdout, "%s\n", b)
 	} else {
 		fmt.Fprintln(a.stderr, "lapis-p2p:", err)

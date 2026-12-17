@@ -7,12 +7,10 @@
 package node
 
 import (
-	"errors"
 	"slices"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
-	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
 	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
 )
 
@@ -50,25 +48,13 @@ func (n *Node) localFeatures() []string {
 }
 
 // requirePeerFeature fails at once, instead of timing out, when a peer-to-peer
-// RPC targets a peer that is offline or did not announce the feature.
-func (n *Node) requirePeerFeature(id identity.DeviceID, feature string) *control.Error {
+// RPC targets a peer that is offline or did not announce the feature. The
+// error carries reason unknown-peer, peer-not-connected or peer-unsupported
+// (with data.feature). It returns the error interface so success is a true nil.
+func (n *Node) requirePeerFeature(id identity.DeviceID, feature string) error {
 	m := n.Peers()
 	if m == nil {
-		return control.Errorf(control.CodeUnavailable, "networking is not running")
+		return errNotRunning()
 	}
-	err := m.RequireFeature(id, feature)
-	var unsupported *peers.UnsupportedError
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, peers.ErrNotTrusted):
-		return control.Errorf(control.CodeInvalidParams, "%v", err)
-	case errors.Is(err, peers.ErrNotConnected):
-		return control.Errorf(control.CodeUnavailable, "%v", err)
-	case errors.As(err, &unsupported):
-		// A7 hook: attach error data {reason: "peer-unsupported", feature: name} here
-		// (and "peer-not-connected" above). Do not add reasons in A1.
-		return control.Errorf(control.CodeUnavailable, "%v", err)
-	}
-	return control.Errorf(control.CodeUnavailable, "%v", err)
+	return fail(m.RequireFeature(id, feature), control.ReasonPeerNotConnected)
 }

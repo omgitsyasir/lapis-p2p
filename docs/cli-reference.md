@@ -94,6 +94,9 @@ and exits 5 if pairing fails.
 | `exit use <peer\|off>` | Send proxy traffic outside the mesh through this peer |
 | `exit [status]` | Selected exit peer, whether it offers an exit, whether it is connected |
 
+A `--persist` forward whose port cannot be bound is saved and retried every 30 seconds; `services` shows it with `error` and
+`errorReason` (`address-in-use` or `bind-failed`, see [error reasons](#error-reasons)).
+
 ### Transfers
 
 | Command | Purpose |
@@ -201,8 +204,9 @@ wrapper) use the same proxy port and exit.
 ## Machine output and exit codes
 
 With `--json`, stdout carries only JSON: one object, or NDJSON for streams (`daemon --json`, `events --json`).
-Logs go to stderr (JSON-formatted). Errors are `{"error":{"kind","exitCode","message"}}` on stdout, even for
-parse errors.
+Logs go to stderr (JSON-formatted). Errors are `{"error":{"kind","exitCode","message","reason"?}}` on stdout, even for
+parse errors. `reason` is the daemon's machine-readable [error reason](#error-reasons); it is present only when the
+daemon returned one (never for usage errors, offline config errors or "daemon not running").
 
 | Code | Meaning |
 |---|---|
@@ -248,6 +252,52 @@ peer-to-peer functionality on it, not on `remoteVersion`.
 Error codes: `-32700` parse, `-32600` invalid request, `-32601` method not found, `-32602` invalid params,
 `-32603` internal, `-32001` not compiled, `-32002` conflict, `-32003` unavailable, `-32004` auth failed,
 `-32005` forbidden.
+
+### Error reasons
+
+Every error a method returns carries `error.data = {"reason": "<kebab-case>", ...extra}`, for example
+`{"code":-32002,"message":"...","data":{"reason":"address-in-use"}}`. Clients branch on **code + reason**, never
+on the message text (messages are for humans and may change). Each reason always comes with the same code. New
+reasons are added over time and existing ones are never renamed, so treat an unknown reason as opaque and fall back
+to the code. Parse, invalid-request and method-not-found errors happen before a method runs and carry no `data`.
+`lapis-p2p schema rpc` lists the same catalogue machine-readably under `x-errorReasons`.
+
+| Reason | Code | Meaning |
+|---|---|---|
+| `invalid` | -32602 | A parameter or value is malformed or not acceptable (also strict-decoding failures). |
+| `unknown-peer` | -32602 | The peer reference (DeviceID, short ID or name) matches no trusted peer, or matches several. |
+| `not-found` | -32602 | The named transfer, forward, service, peer entry, pairing session, config path or file does not exist. |
+| `peer-exists` | -32602 | `v1.peers.add` for a peer that is already configured. |
+| `session-open` | -32602 | `v1.pair.start` in `code` mode while a code session is already open; cancel it first. |
+| `not-running` | -32003 | Networking is not running on this daemon. |
+| `peer-not-connected` | -32003 | The peer is trusted but has no live connection (after any connect wait). |
+| `peer-unsupported` | -32003 | The connected peer did not announce the wire feature; `data.feature` names it. |
+| `lan-disabled` | -32003 | LAN discovery is off, so short codes cannot be used; use an invite. |
+| `no-addresses` | -32003 | This device has no reachable address to put in an invite. |
+| `unsupported-transport` | -32003 | The method needs a persistent connection (event subscriptions over `POST /v1/rpc`) or an event bus. |
+| `address-in-use` | -32002 | A socket could not be bound because the address or port is in use (EADDRINUSE on Unix, WSAEADDRINUSE on Windows). |
+| `bind-failed` | -32002 | A socket could not be bound for another reason (permission, address not available). |
+| `wrong-state` | -32002 | The object exists but its current state does not allow the operation (for example approving a finished transfer). |
+| `already-paired` | -32002 | This device already trusts the device that issued the invite. |
+| `already-subscribed` | -32002 | The connection already has an event subscription. |
+| `wrong-code` | -32004 | The pairing code or invite secret is wrong. |
+| `host-not-found` | -32004 | No device on the LAN advertises this pairing code. |
+| `host-unreachable` | -32004 | No address of the pairing host could be reached (offline, or the invite was already used). |
+| `pairing-failed` | -32004 | The pairing handshake or confirmation failed, or the peer could not be saved. |
+| `not-admin` | -32005 | The calling peer is not (or no longer) an admin of this device. |
+| `admin-change-forbidden` | -32005 | Admin roles can only be granted or revoked through the local control socket. |
+| `forbidden` | -32005 | The caller may not do this (for example a remote admin chaining `v1.peer.call`). |
+| `not-compiled` | -32001 | The feature is not compiled into this build tier. |
+| `internal` | -32603 | Unexpected failure (I/O or an unclassified error). |
+
+`address-in-use` is what `v1.services.connect` returns when the requested loopback port is taken, so a client can
+retry with another port without parsing text. A persisted forward that could not bind is saved and retried every
+30 seconds; `v1.services.list` reports it with `error` and `errorReason` (`address-in-use` or `bind-failed`).
+
+Code changes: two cases that used to be `-32603` are now `-32602 invalid` (`v1.transfer.send` of a path with an
+unsupported name or that is not a regular file or directory, and a config edit that fails validation); a
+`v1.config.replace` save failure (I/O) went from `-32602` to `-32603 internal`; and `v1.services.connect` while
+networking is not running went from `-32002` to `-32003 not-running`.
 
 The optional **HTTP API** (`control.http.enabled`) serves `POST /v1/rpc` and an NDJSON `GET /v1/events?types=…`
 on loopback, with `Authorization: Bearer <api-token>`; any `Origin` header is refused and `Host` must be the

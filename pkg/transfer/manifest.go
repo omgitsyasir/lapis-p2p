@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/omgitsyasir/lapis-p2p/internal/errtag"
 )
 
 // ManifestVersion is the manifest format (and chunking parameters) version.
@@ -166,7 +168,7 @@ func Build(root string) (*Manifest, string, error) {
 	base := filepath.Dir(root)
 	m := &Manifest{Version: ManifestVersion, Name: filepath.Base(root), Files: []FileEntry{}}
 	if !ValidPath(m.Name) {
-		return nil, "", fmt.Errorf("transfer: cannot send %q: unsupported name", root)
+		return nil, "", errtag.Tag(fmt.Errorf("transfer: cannot send %q: unsupported name", root), ErrInvalid)
 	}
 	add := func(p string, fi fs.FileInfo) error {
 		rel, err := filepath.Rel(base, p)
@@ -175,7 +177,7 @@ func Build(root string) (*Manifest, string, error) {
 		}
 		rel = filepath.ToSlash(rel)
 		if !ValidPath(rel) {
-			return fmt.Errorf("transfer: cannot send %q: unsupported file name", p)
+			return errtag.Tag(fmt.Errorf("transfer: cannot send %q: unsupported file name", p), ErrInvalid)
 		}
 		fe, err := chunkFile(p)
 		if err != nil {
@@ -192,7 +194,7 @@ func Build(root string) (*Manifest, string, error) {
 		return m, base, nil
 	}
 	if !fi.IsDir() {
-		return nil, "", fmt.Errorf("transfer: %s is not a regular file or directory", root)
+		return nil, "", errtag.Tag(fmt.Errorf("transfer: %s is not a regular file or directory", root), ErrInvalid)
 	}
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {

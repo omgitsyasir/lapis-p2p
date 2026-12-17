@@ -7,8 +7,8 @@
 package node
 
 import (
+	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -42,9 +42,9 @@ func (n *Node) editRPC(ctx context.Context, f func(*config.Config) (*config.Conf
 		return next, err
 	})
 	if editErr != nil {
-		return invalid(editErr)
+		return fail(editErr, control.ReasonInvalid)
 	}
-	return err
+	return fail(err, "")
 }
 
 func (n *Node) servicesList() ServicesList {
@@ -71,11 +71,11 @@ func (n *Node) servicesList() ServicesList {
 func (n *Node) connectForward(ctx context.Context, p ConnectParams) (services.ForwardStatus, error) {
 	nw := n.network()
 	if nw == nil {
-		return services.ForwardStatus{}, control.Errorf(control.CodeUnavailable, "networking is not running")
+		return services.ForwardStatus{}, errNotRunning()
 	}
 	id, ok := n.resolvePeer(p.Peer)
 	if !ok {
-		return services.ForwardStatus{}, control.Errorf(control.CodeInvalidParams, "unknown or ambiguous peer %q", p.Peer)
+		return services.ForwardStatus{}, errUnknownPeer(p.Peer)
 	}
 	f := config.ForwardConfig{Peer: id, Service: p.Service, Protocols: p.Protocols, Listen: p.Listen, ConnectTimeoutSeconds: p.ConnectTimeoutSeconds, Mode: p.Mode}
 	var entry *events.ServiceEntry
@@ -92,7 +92,7 @@ func (n *Node) connectForward(ctx context.Context, p ConnectParams) (services.Fo
 	}
 	if f.Listen == "" {
 		if entry == nil {
-			return services.ForwardStatus{}, control.Errorf(control.CodeInvalidParams, "%s has not announced service %q to this device (yet); pass listen explicitly", id.Short(), p.Service)
+			return services.ForwardStatus{}, errInvalid("%s has not announced service %q to this device (yet); pass listen explicitly", id.Short(), p.Service)
 		}
 		f.Listen = fmt.Sprintf("127.0.0.1:%d", entry.Port)
 		if entry.Count > 1 {
@@ -102,31 +102,31 @@ func (n *Node) connectForward(ctx context.Context, p ConnectParams) (services.Fo
 	probe := config.Default()
 	probe.Forwards = []config.ForwardConfig{f}
 	if err := probe.Validate(); err != nil {
-		return services.ForwardStatus{}, invalid(err)
+		return services.ForwardStatus{}, fail(err, control.ReasonInvalid)
 	}
 	if !p.Persist {
 		st, err := nw.services.Connect(f)
 		if err != nil {
-			return st, control.Errorf(control.CodeConflict, "%v", err)
+			return st, fail(err, services.BindFailureReason(err))
 		}
 		return st, nil
 	}
 	if _, first, _, _ := config.ParsePortRange(f.Listen); first == 0 {
-		return services.ForwardStatus{}, control.Errorf(control.CodeInvalidParams, "persisted forwards need a fixed port")
+		return services.ForwardStatus{}, errInvalid("persisted forwards need a fixed port")
 	}
 	if err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
 		c = c.Clone()
 		c.Forwards = append(c.Forwards, f)
 		return c, nil
 	}); err != nil {
-		return services.ForwardStatus{}, invalid(err)
+		return services.ForwardStatus{}, fail(err, control.ReasonInvalid)
 	}
 	st, ok := nw.services.PersistedStatus(f)
 	if !ok {
-		return st, errors.New("forward saved but not found")
+		return st, control.ReasonError(control.ReasonInternal, "forward saved but not found")
 	}
 	if st.Error != "" {
-		return st, control.Errorf(control.CodeConflict, "saved, but not bound yet (retried every 30s): %s", st.Error)
+		return st, control.ReasonError(cmp.Or(st.ErrorReason, control.ReasonBindFailed), "saved, but not bound yet (retried every 30s): %s", st.Error)
 	}
 	return st, nil
 }
@@ -134,7 +134,7 @@ func (n *Node) connectForward(ctx context.Context, p ConnectParams) (services.Fo
 func (n *Node) disconnectForward(ctx context.Context, id string) (OK, error) {
 	nw := n.network()
 	if nw == nil {
-		return OK{}, control.Errorf(control.CodeUnavailable, "networking is not running")
+		return OK{}, errNotRunning()
 	}
 	if cfg, persisted, ok := nw.services.Lookup(id); ok && persisted {
 		err := n.editConfig(ctx, "rpc", func(c *config.Config) (*config.Config, error) {
@@ -142,10 +142,10 @@ func (n *Node) disconnectForward(ctx context.Context, id string) (OK, error) {
 			c.Forwards = slices.DeleteFunc(c.Forwards, func(f config.ForwardConfig) bool { return services.SameForward(f, cfg) })
 			return c, nil
 		})
-		return OK{err == nil}, err
+		return OK{err == nil}, fail(err, "")
 	}
 	if _, _, err := nw.services.Disconnect(id); err != nil {
-		return OK{}, control.Errorf(control.CodeInvalidParams, "%v", err)
+		return OK{}, fail(err, control.ReasonNotFound)
 	}
 	return OK{true}, nil
 }

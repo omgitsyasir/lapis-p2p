@@ -7,10 +7,15 @@
 package transfer
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 )
 
 // TestBatches: batches cover every missing chunk exactly once, in order,
@@ -96,4 +101,48 @@ func TestValidShareRef(t *testing.T) {
 			t.Errorf("ValidShareRef(%q) = %v", ref, !ok)
 		}
 	}
+}
+
+type trustAll struct {
+	Peers   // only IsTrusted is used
+	trusted map[identity.DeviceID]bool
+}
+
+func (p trustAll) IsTrusted(id identity.DeviceID) bool { return p.trusted[id] }
+
+func TestBuildRejectsUnsupportedNamesWithErrInvalid(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "x"+TempSuffix)
+	if err := os.WriteFile(bad, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := Build(bad)
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "unsupported name") {
+		t.Fatalf("unsupported name: %v", err)
+	}
+	if _, _, err := Build(filepath.Join(dir, "missing")); !errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrInvalid) {
+		t.Fatalf("missing path: %v", err)
+	}
+
+	// checkSources only consults the trusted-peer set.
+	a, b := mustID(t), mustID(t)
+	m := &Manager{opts: Options{Peers: trustAll{trusted: map[identity.DeviceID]bool{a: true}}}}
+	if _, err := m.checkSources("primary", []Source{{Peer: "not-an-id"}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("bad source id: %v", err)
+	}
+	if _, err := m.checkSources("primary", []Source{{Peer: a.String(), Share: "Bad Share"}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("bad share ref: %v", err)
+	}
+	if _, err := m.checkSources("primary", []Source{{Peer: b.String()}}); !errors.Is(err, ErrUnknownPeer) || errors.Is(err, ErrInvalid) {
+		t.Fatalf("untrusted source: %v", err)
+	}
+}
+
+func mustID(t *testing.T) identity.DeviceID {
+	t.Helper()
+	id, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id.DeviceID()
 }

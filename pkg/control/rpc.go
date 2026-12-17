@@ -14,14 +14,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/omgitsyasir/lapis-p2p/internal/jsonschema"
-	"github.com/omgitsyasir/lapis-p2p/pkg/capabilities"
 )
 
 // JSONRPCVersion is the only accepted "jsonrpc" value.
@@ -73,6 +71,8 @@ type Error struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 	Data    any    `json:"data,omitempty"`
+
+	cause error // in-process only, never serialized
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message) }
@@ -80,19 +80,6 @@ func (e *Error) Error() string { return fmt.Sprintf("rpc error %d: %s", e.Code, 
 // Errorf returns an *Error with a formatted message.
 func Errorf(code int, format string, args ...any) *Error {
 	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
-}
-
-// toRPCError maps a handler error to a JSON-RPC error.
-func toRPCError(err error) *Error {
-	var re *Error
-	switch {
-	case errors.As(err, &re):
-		return re
-	case errors.Is(err, capabilities.ErrNotCompiled):
-		return &Error{Code: CodeNotCompiled, Message: err.Error()}
-	default:
-		return &Error{Code: CodeInternalError, Message: err.Error()}
-	}
 }
 
 // Handler serves one method. Params is the raw "params" value (may be nil).
@@ -126,7 +113,7 @@ func Typed[P, R any](name, description string, fn func(ctx context.Context, p P)
 				dec := json.NewDecoder(bytes.NewReader(raw))
 				dec.DisallowUnknownFields()
 				if err := dec.Decode(&p); err != nil {
-					return nil, Errorf(CodeInvalidParams, "invalid params: %v", err)
+					return nil, ReasonError(ReasonInvalid, "invalid params: %v", err)
 				}
 			}
 			return fn(ctx, p)
@@ -186,11 +173,25 @@ func (m *Mux) JSONSchema() map[string]any {
 		methods[meth.Name] = entry
 	}
 	return map[string]any{
-		"$schema":      jsonschema.Draft,
-		"$id":          SchemaID,
-		"title":        "lapis-p2p control API",
-		"x-transport":  "JSON-RPC 2.0, one JSON object per line; event notifications use method " + EventNotification,
-		"x-methods":    methods,
-		"x-errorCodes": map[string]int{"parseError": CodeParseError, "invalidRequest": CodeInvalidRequest, "methodNotFound": CodeMethodNotFound, "invalidParams": CodeInvalidParams, "internalError": CodeInternalError, "notCompiled": CodeNotCompiled, "conflict": CodeConflict, "unavailable": CodeUnavailable, "authFailed": CodeAuthFailed, "forbidden": CodeForbidden},
+		"$schema":        jsonschema.Draft,
+		"$id":            SchemaID,
+		"title":          "lapis-p2p control API",
+		"x-transport":    "JSON-RPC 2.0, one JSON object per line; event notifications use method " + EventNotification,
+		"x-methods":      methods,
+		"x-errorCodes":   map[string]int{"parseError": CodeParseError, "invalidRequest": CodeInvalidRequest, "methodNotFound": CodeMethodNotFound, "invalidParams": CodeInvalidParams, "internalError": CodeInternalError, "notCompiled": CodeNotCompiled, "conflict": CodeConflict, "unavailable": CodeUnavailable, "authFailed": CodeAuthFailed, "forbidden": CodeForbidden},
+		"x-errorData":    "error.data is an object {reason, ...extra}: reason is a stable machine-readable string (see x-errorReasons), extra keys are listed per reason; parse, invalid-request and method-not-found errors carry no data.",
+		"x-errorReasons": errorReasonsSchema(),
 	}
+}
+
+func errorReasonsSchema() map[string]any {
+	out := map[string]any{}
+	for _, r := range Reasons() {
+		e := map[string]any{"code": r.Code, "description": r.Description}
+		if len(r.Data) > 0 {
+			e["data"] = r.Data
+		}
+		out[r.Reason] = e
+	}
+	return out
 }

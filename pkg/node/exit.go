@@ -182,7 +182,7 @@ func exitMethods(n *Node) []control.Method {
 				return out, out.Validate()
 			})
 			if err != nil {
-				return ExitStatus{}, rpcErr(err)
+				return ExitStatus{}, fail(err, control.ReasonInvalid)
 			}
 			return n.exitStatus(), nil
 		}),

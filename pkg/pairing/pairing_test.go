@@ -347,3 +347,37 @@ func TestChannelBindingDiffersPerConnection(t *testing.T) {
 		t.Fatal("role not bound")
 	}
 }
+
+func TestStartAndAcceptErrorSentinels(t *testing.T) {
+	host, acc := newNode(t, "host", newLAN()), newNode(t, "acceptor", newLAN())
+
+	_, err := host.m.Start("bogus", time.Minute)
+	if !errors.Is(err, ErrInvalidMode) || err.Error() != `pairing: unknown mode "bogus"` {
+		t.Fatalf("bogus mode: %v", err)
+	}
+
+	if _, err := host.m.Start(ModeCode, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	_, err = host.m.Start(ModeCode, time.Minute)
+	if !errors.Is(err, ErrSessionOpen) || err.Error() != "pairing: a code session is already open; cancel it first" {
+		t.Fatalf("second code session: %v", err)
+	}
+
+	info, err := host.m.Start(ModeInvite, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, _ := ParseInvite(info.URI)
+	inv.Secret = randomToken(inviteSecret)
+	if _, err := acc.m.Accept(t.Context(), inv.URI(), ""); !errors.Is(err, ErrWrongCode) {
+		t.Fatalf("tampered secret: %v", err)
+	}
+
+	inv, _ = ParseInvite(info.URI)
+	inv.Addresses = []string{"tcp://127.0.0.1:1"}
+	_, err = acc.m.Accept(t.Context(), inv.URI(), "")
+	if !errors.Is(err, ErrUnreachable) || !strings.Contains(err.Error(), "pairing: could not reach ") {
+		t.Fatalf("unreachable host: %v", err)
+	}
+}

@@ -65,7 +65,11 @@ type (
 	EventType      = events.Type
 	ExitStatus     = node.ExitStatus
 	// RPCError is the error type returned for control-method failures; its
-	// Code is one of the control.Code* constants.
+	// Code is one of the control.Code* constants and Reason() (or ReasonOf)
+	// the machine-readable data.reason. Call and the typed methods that go through
+	// it return an RPCError (errors.As); UpdateConfig, WaitConnected, DialService,
+	// DialExit and WaitTransfer return plain errors. The original error stays
+	// reachable with errors.Is.
 	RPCError = control.Error
 )
 
@@ -480,3 +484,8 @@ func (l *Node) UseExit(ctx context.Context, peer string) (ExitStatus, error) {
 func (l *Node) DialExit(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	return l.n.DialExit(ctx, host, port)
 }
+
+// ReasonOf returns the error.data.reason of an RPC error (see
+// control.Reasons for the catalogue), or "" when err has none. Use
+// control.DetailOf for extra data such as "feature".
+func ReasonOf(err error) string { return control.ReasonOf(err) }

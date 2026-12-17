@@ -285,6 +285,7 @@ func (n *Node) Call(ctx context.Context, method string, params, result any) erro
 	n.controlServer()
 	meth, ok := n.mux.Lookup(method)
 	if !ok {
+		// reasonless: protocol-level
 		return control.Errorf(control.CodeMethodNotFound, "method not found: %s", method)
 	}
 	var raw json.RawMessage
@@ -297,11 +298,7 @@ func (n *Node) Call(ctx context.Context, method string, params, result any) erro
 	}
 	v, err := meth.Handler(ctx, raw)
 	if err != nil {
-		var re *control.Error
-		if errors.As(err, &re) {
-			return re
-		}
-		return err
+		return control.ToError(err)
 	}
 	if result == nil {
 		return nil

@@ -34,6 +34,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/internal/errtag"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
@@ -139,6 +140,7 @@ var (
 	ErrState       = errors.New("transfer: not possible in the transfer's current state")
 	ErrUnknownPeer = errors.New("transfer: not a trusted peer")
 	ErrNotRunning  = errors.New("transfer: not running")
+	ErrInvalid     = errors.New("transfer: invalid request") // bad share reference, bad source, too many sources, unsendable name or file type
 )
 
 // permanentError ends a transfer instead of waiting for the peer to return.
@@ -582,7 +584,7 @@ func (m *Manager) PullFrom(peer identity.DeviceID, ref, dir string, sources []So
 	}
 	share, _, _ := strings.Cut(ref, "/")
 	if !ValidShareRef(ref) {
-		return Status{}, fmt.Errorf("transfer: invalid share reference %q", ref)
+		return Status{}, errtag.Tag(fmt.Errorf("transfer: invalid share reference %q", ref), ErrInvalid)
 	}
 	srcs, err := m.checkSources(peer.String(), sources)
 	if err != nil {
