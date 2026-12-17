@@ -10,10 +10,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +38,11 @@ type node struct {
 
 func newNode(t *testing.T, name string, listen ...string) *node {
 	t.Helper()
+	return newNodeFeatures(t, name, nil, listen...)
+}
+
+func newNodeFeatures(t *testing.T, name string, features []string, listen ...string) *node {
+	t.Helper()
 	id, err := identity.Generate()
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +60,7 @@ func newNode(t *testing.T, name string, listen ...string) *node {
 			return nil
 		},
 		OnReject:         func(peer identity.DeviceID, inbound bool, _ string) { n.rejected <- peer },
-		Hello:            func() Hello { return Hello{DeviceName: name, Version: "test"} },
+		Hello:            func() Hello { return Hello{DeviceName: name, Version: "test", Features: features} },
 		HandshakeTimeout: 5 * time.Second,
 	})
 	if err != nil {
@@ -447,5 +455,88 @@ func TestRelayedStream(t *testing.T) {
 	go b.tr.AcceptRelayed(t.Context(), rb2)
 	if _, err := a.tr.DialRelayed(t.Context(), ra2, a.id.DeviceID()); err == nil {
 		t.Fatal("relayed dial accepted the wrong device")
+	}
+}
+
+func TestHelloFeatures(t *testing.T) {
+	for _, scheme := range []string{SchemeQUIC, SchemeTCP} {
+		t.Run(scheme, func(t *testing.T) {
+			// Raw, unsorted, duplicated and partly invalid: the receiver sanitizes.
+			a := newNodeFeatures(t, "alice", []string{"transfer", "app.messages", "transfer", "Bad Name"}, loopback()...)
+			b := newNode(t, "bob", loopback()...)
+			out, in := connect(t, a, b, scheme)
+			// in is bob's end and sees alice's hello; out is alice's end and sees bob's.
+			want := []string{"app.messages", "transfer"}
+			if got := in.Features(); !slices.Equal(got, want) {
+				t.Fatalf("features = %v, want %v", got, want)
+			}
+			if !in.HasFeature("transfer") || !in.HasFeature("app.messages") || in.HasFeature("nope") {
+				t.Fatal("HasFeature wrong")
+			}
+			got := in.Features()
+			got[0] = "zzz"
+			if !in.HasFeature("app.messages") || in.HasFeature("zzz") {
+				t.Fatal("Features did not return a clone")
+			}
+			if out.Features() != nil || out.HasFeature("transfer") {
+				t.Fatalf("peer without features reports %v", out.Features())
+			}
+		})
+	}
+}
+
+func TestHelloWithoutFeaturesIsNone(t *testing.T) {
+	var old Hello
+	if err := json.Unmarshal([]byte(`{"deviceName":"old","version":"v0.1.0","tier":"core"}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.Features != nil {
+		t.Fatalf("features = %v", old.Features)
+	}
+	var fwd Hello
+	if err := json.Unmarshal([]byte(`{"deviceName":"new","version":"v0.2.0","features":["transfer"],"future":1}`), &fwd); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(fwd.Features, []string{"transfer"}) {
+		t.Fatalf("features = %v", fwd.Features)
+	}
+	b, err := json.Marshal(Hello{DeviceName: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "features") {
+		t.Fatalf("hello without features marshals %s", b)
+	}
+}
+
+func TestCleanFeatures(t *testing.T) {
+	many := make([]string, 0, 70)
+	for i := range 70 {
+		many = append(many, fmt.Sprintf("f%02d", i))
+	}
+	tests := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{"nil", nil, nil},
+		{"empty", []string{}, nil},
+		{"dupes and order", []string{"b", "a", "b", "a"}, []string{"a", "b"}},
+		{"invalid dropped", []string{"", "Upper", "has space", ".lead", "-lead", strings.Repeat("a", 65), "caf\u00e9", "ctl\x01", "ok"}, []string{"ok"}},
+		{"max length kept", []string{strings.Repeat("a", 64)}, []string{strings.Repeat("a", 64)}},
+		{"valid examples", []string{"transfer.tag", "share.index", "pair.intent", "app.messages"}, []string{"app.messages", "pair.intent", "share.index", "transfer.tag"}},
+		{"cap", many, many[:64]},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			orig := slices.Clone(tt.in)
+			got := CleanFeatures(tt.in)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+			if !reflect.DeepEqual(tt.in, orig) {
+				t.Fatal("input was modified")
+			}
+		})
 	}
 }

@@ -79,6 +79,11 @@ Go API.
 - **Datagrams.** Mesh IP packets and datagram-mode UDP flows share the connection's QUIC datagrams; the first
   byte tells them apart (IP version nibble `4`/`6` vs flow type `0x01`/`0x02`). Over TCP and relays, or when a
   packet exceeds the datagram limit, the same payloads fall back to framed streams.
+- **Hello and peer features.** The first message on the control stream is `{deviceName, version, tier, features}`.
+  `features` is a sorted list of the names (as in `v1.capabilities`) of the wire features the peer implements
+  (today `transfer`, `transfer.multisource`). A peer that sends none (v0.1.0) has none: callers treat that as
+  v0.1.0 behaviour, and the absence of `transfer` is not proof that such a peer lacks transfer support. New
+  peer-to-peer RPCs fail at once with `-32003` `peer does not support <feature>` instead of timing out.
 - **Ranking and duplicates.** QUIC (2) > TCP (1) > relay (0). When both sides dial at once, the higher rank wins;
   at equal rank the connection dialed by the smaller DeviceID wins. Both ends compute the same answer, and the
   loser is retired after a 2 s grace period. A replaced connection stays open while it still carries service or

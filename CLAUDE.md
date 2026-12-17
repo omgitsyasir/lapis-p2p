@@ -12,6 +12,7 @@ same change.
   is the complete source of truth. A new session needs no earlier conversation: read it end to end, run the §10
   checklist to confirm a green tree, then pick up the next milestone in §14.
 - **State as of 2026-12-11:** every milestone below is implemented and tested on Linux + Windows CI.
+  v0.2.0 work is in progress on `dev`; item A1 (peer feature negotiation, §8.6) is implemented.
   1. Foundation: identity, config/profiles, events, JSON-RPC control socket + HTTP API, capabilities, CLI.
   2. Transport (QUIC + TLS/TCP/yamux) and LAN discovery, peer manager.
   3. WAN: STUN / NAT-PMP / UPnP, hole punching, global discovery client, relay fallback.
@@ -181,7 +182,8 @@ pkg/bridge/             UDP broadcast/multicast discovery bridge (capture, injec
 pkg/proxy/              loopback SOCKS5 + HTTP proxy to <peer>.lapis / mesh only (proxy tag; stub otherwise)
 pkg/transfer/           FastCDC chunker, BLAKE3 manifests, offers/consent/shares, resumable receive, bulk-stream serving
 pkg/node/               composition root for one profile: Init, Open, Run, RPC methods, RPCSchema;
-                        access.go (roles, admin), host.go (offers, rendezvous, introductions), circuit.go, exit.go
+                        access.go (roles, admin), host.go (offers, rendezvous, introductions), circuit.go, exit.go,
+                        features.go (wire-feature registry, requirePeerFeature)
 pkg/lapis/              in-process embedding API over pkg/node (Open(profileDir, opts...), typed methods, Call)
 internal/jsonschema/    reflection-based JSON Schema generator (desc:"" and enum:"" struct tags)
 internal/lockfile/      per-profile exclusive lock (flock / LockFileEx)
@@ -466,8 +468,19 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
 - Stream classes: control `1`, packets `2`, bulk `3`, service `4`, circuit `5`, exit `6`, admin `7`
   (`Conn.OpenStream/AcceptStream` for 5–7; QUIC urgency 2 like services; all count in `ActiveStreams`).
 - Connection setup: the dialer opens the control stream and both sides exchange a JSON `hello`
-  (`deviceName`, `version`, `tier`) with a 10s handshake timeout. Control messages are uint32-length-prefixed
+  (`deviceName`, `version`, `tier`, `features?`) with a 10s handshake timeout. Control messages are uint32-length-prefixed
   JSON `{type, id, data}` (max 1 MiB). Packet-stream frames are uint16-length-prefixed.
+- **Peer features (v0.2.0, A1).** The hello carries `features`: sorted wire-feature names, the same names as
+  `v1.capabilities` features. There is **no separate features control message**: they are known the moment the
+  connection attaches. The receiver sanitizes them (`transport.CleanFeatures`: names `[a-z0-9][a-z0-9.-]{0,63}`,
+  deduplicated, sorted, at most 64). Baseline: `transfer` + `transfer.multisource`. v0.1.0 peers send none, so
+  absence is only meaningful for features introduced in v0.2.0 or later; never read a missing `transfer` as "no
+  transfer support". Registry: `wireFeatures` in `pkg/node/features.go` (each new peer-to-peer feature adds one
+  entry there and one capabilities entry, checked by `TestWireFeaturesAreCapabilities`). Helpers:
+  `Conn.Features/HasFeature`, `peers.Manager.HasFeature/RequireFeature` (`*peers.UnsupportedError`),
+  `Node.requirePeerFeature` (-32003 `peer does not support <feature>`; A7 attaches `data.reason` there). Test
+  hook: `Node.testDropFeatures` / `daemonOpts.dropFeatures`. Nothing secret may become a feature name (the hello
+  also goes to devices that are pairing).
 - **Transport rank** (Phase 3): QUIC 2 > TCP 1 > relay 0. **Duplicate connections** resolve without
   negotiation: the higher rank wins; on equal rank keep the connection *dialed by the smaller DeviceID*. Both
   ends see the same transport, so they agree. When both were dialed by the **same** device (a regular dial
@@ -665,6 +678,9 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   bytes, error?}]` and `autoSources?`. `v1.config.set/unset`, `v1.peers.add/remove` now edit through
   `editConfig` (serialized read-modify-write; no lost updates under concurrent callers).
 
+  v0.2.0 adds (A1): `peers.Status` gained `features?` (wire features from the peer's hello, absent while
+  disconnected or for v0.1.0 peers); `peer.connected` gained `features?`. Additive; no schema version bump.
+
   Embedders may add methods via `Node.Mux()` in their own `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
@@ -687,7 +703,8 @@ Copy and adapt (keep the MPL headers). Do not import. ✅ = done.
   `mesh`, manifest entries gained `mode`; milestone 7: `peer.introduced`, `host.denied {deviceId, module
   (discovery/relay/exit/admin), reason, target?}`, `admin.request {deviceId, method, allowed, error?}`,
   `circuit.opened`, `circuit.closed {from, to, bytes?}`; milestone 8: `transfer.source {id, deviceId, share?,
-  state, reason?}`, `peer.unintroduced` (payload of `peer.introduced`). Types and fields are a
+  state, reason?}`, `peer.unintroduced` (payload of `peer.introduced`); v0.2.0: `peer.connected` gained
+  `features?`. Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI

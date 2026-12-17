@@ -10,6 +10,8 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -112,5 +114,48 @@ func TestSchemaCoversAllTypes(t *testing.T) {
 	}
 	if _, err := json.Marshal(s); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPeerConnectedSchemaHasFeatures(t *testing.T) {
+	raw, err := json.Marshal(JSONSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s map[string]any
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	var data map[string]any
+	for _, v := range s["oneOf"].([]any) {
+		props := v.(map[string]any)["properties"].(map[string]any)
+		if props["type"].(map[string]any)["const"] == string(PeerConnected) {
+			data = props["data"].(map[string]any)
+		}
+	}
+	if data == nil {
+		t.Fatal("no peer.connected variant")
+	}
+	f, ok := data["properties"].(map[string]any)["features"].(map[string]any)
+	if !ok {
+		t.Fatal("peer.connected data has no features property")
+	}
+	if f["type"] != "array" || f["items"].(map[string]any)["type"] != "string" {
+		t.Fatalf("features schema = %v", f)
+	}
+	if d, _ := f["description"].(string); d == "" {
+		t.Fatal("features has no description")
+	}
+	if req, _ := data["required"].([]any); slices.Contains(req, any("features")) {
+		t.Fatal("features must be optional")
+	}
+
+	without, _ := json.Marshal(PeerConnectedData{DeviceID: "x"})
+	if strings.Contains(string(without), "features") {
+		t.Fatalf("empty features marshalled: %s", without)
+	}
+	with, _ := json.Marshal(PeerConnectedData{DeviceID: "x", Features: []string{"transfer"}})
+	if !strings.Contains(string(with), `"features":["transfer"]`) {
+		t.Fatalf("features missing: %s", with)
 	}
 }

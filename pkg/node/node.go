@@ -78,6 +78,9 @@ type Node struct {
 	// testTransferRate caps received chunk data (bytes/s) so tests can
 	// interrupt a transfer midway. Never set outside tests.
 	testTransferRate int64
+	// testDropFeatures removes these names from the hello this node sends, so
+	// tests can emulate an older peer. Never set outside tests.
+	testDropFeatures []string
 
 	shutdown     chan string
 	shutdownOnce sync.Once

@@ -46,6 +46,8 @@ type daemonOpts struct {
 	mod      func(*config.Config)
 	paths    *config.Paths // already initialized (initProfile); skips init
 	rate     int64         // transfer receive rate limit (bytes/s)
+	// dropFeatures are removed from this node's outgoing hello (emulates an older peer).
+	dropFeatures []string
 	// resolver replaces DNS for exit-node destinations.
 	resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 }
@@ -96,6 +98,7 @@ func startDaemonWith(t *testing.T, name string, o daemonOpts) *daemon {
 	}
 	n.testLoopback = o.loopback
 	n.testTransferRate = o.rate
+	n.testDropFeatures = o.dropFeatures
 	n.testResolver = o.resolver
 	d := &daemon{n: n, sub: n.Events().Subscribe(1024)}
 	started := n.Events().Subscribe(4, string(events.DaemonStarted))

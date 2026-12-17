@@ -124,13 +124,14 @@ type PeerLostData struct {
 
 // PeerConnectedData is the payload of PeerConnected.
 type PeerConnectedData struct {
-	DeviceID      string `json:"deviceId"`
-	Name          string `json:"name,omitempty" desc:"Name the peer announced in its hello."`
-	State         string `json:"state" enum:"connected-lan,connected-wan,relayed"`
-	Transport     string `json:"transport" enum:"quic,tcp,relay"`
-	RemoteAddress string `json:"remoteAddress" desc:"For relayed connections, the relay's address."`
-	Outbound      bool   `json:"outbound"`
-	Upgrade       bool   `json:"upgrade,omitempty" desc:"This connection replaced a live one on a worse transport (relay→tcp→quic)."`
+	DeviceID      string   `json:"deviceId"`
+	Name          string   `json:"name,omitempty" desc:"Name the peer announced in its hello."`
+	State         string   `json:"state" enum:"connected-lan,connected-wan,relayed"`
+	Transport     string   `json:"transport" enum:"quic,tcp,relay"`
+	RemoteAddress string   `json:"remoteAddress" desc:"For relayed connections, the relay's address."`
+	Outbound      bool     `json:"outbound"`
+	Upgrade       bool     `json:"upgrade,omitempty" desc:"This connection replaced a live one on a worse transport (relay→tcp→quic)."`
+	Features      []string `json:"features,omitempty" desc:"Wire features the peer announced in its hello; absent for peers that sent none (v0.1.0)."`
 }
 
 // PeerDisconnectedData is the payload of PeerDisconnected.

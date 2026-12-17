@@ -69,7 +69,7 @@ Paths are dotted (`mesh.enabled`, `peers.0.name`, `bridges.-` appends) or JSON P
 
 | Command | Purpose |
 |---|---|
-| `peers [list]` | Trusted peers with state, transport, remote address, RTT |
+| `peers [list]` | Trusted peers with state, transport, remote address, RTT; `--json` also lists the peer's wire `features` |
 | `peers add <device-id> [--name] [--addr URL …] [--no-discovery] [--auto-accept]` | Trust a peer (both sides must add each other) |
 | `peers remove <device-id>` | Stop trusting a peer |
 | `pair [--invite] [--ttl 10m] [--no-wait]` | Open a pairing session: LAN short code, or invite URI with `--invite` |
@@ -241,6 +241,10 @@ autoSources?}` and `v1.transfer.sources {id, sources?, autoSources?}` (at most 1
 transfer is not incoming or already finished). `transfer.Status` reports `sources: [{peer, share, auto?, state
 (active/unavailable/mismatch/refused/failed), bytes, error?}]` and `autoSources`.
 
+**Peer features.** `peers.Status.features` (results of `v1.peers.list`, `v1.peers.add`, `v1.pair.accept`) lists the
+names announced in the peer's hello; it is absent while the peer is disconnected or for v0.1.0 peers. Gate new
+peer-to-peer functionality on it, not on `remoteVersion`.
+
 Error codes: `-32700` parse, `-32600` invalid request, `-32601` method not found, `-32602` invalid params,
 `-32603` internal, `-32001` not compiled, `-32002` conflict, `-32003` unavailable, `-32004` auth failed,
 `-32005` forbidden.
@@ -266,3 +270,6 @@ Envelope `{seq, time, type, data}`; `seq` grows by one per event, and a slow sub
 
 `transfer.source {id, deviceId, share?, state, reason?}` reports each change of a source's state;
 `peer.unintroduced` (same payload as `peer.introduced`) reports a peer removed because its introducer dropped it.
+
+`peer.connected {deviceId, name?, state, transport, remoteAddress, outbound, upgrade?, features?}`: `features` is the
+list of wire features the peer announced (absent for v0.1.0 peers). Additive; the events schema version is unchanged.

@@ -57,6 +57,12 @@ var ErrNotTrusted = errors.New("device is not a trusted peer")
 // ErrNotConnected is returned when an operation needs a live connection.
 var ErrNotConnected = errors.New("peer is not connected")
 
+// UnsupportedError is returned by RequireFeature when the peer is connected
+// but did not announce the feature.
+type UnsupportedError struct{ Feature string }
+
+func (e *UnsupportedError) Error() string { return "peer does not support " + e.Feature }
+
 // Dialer opens pinned connections to quic://, tcp:// and relay:// addresses.
 type Dialer interface {
 	Dial(ctx context.Context, addr string, expect identity.DeviceID) (*transport.Conn, error)
@@ -121,6 +127,7 @@ type Status struct {
 	ConnectedAt         *time.Time            `json:"connectedAt,omitempty"`
 	RemoteName          string                `json:"remoteName,omitempty" desc:"Device name from the peer's hello."`
 	RemoteVersion       string                `json:"remoteVersion,omitempty"`
+	Features            []string              `json:"features,omitempty" desc:"Wire features the peer announced in its hello (names as in v1.capabilities). Absent when disconnected or when the peer sent none (v0.1.0)."`
 	DiscoveredAddresses []string              `json:"discoveredAddresses,omitempty"`
 	LastError           string                `json:"lastError,omitempty"`
 	NextDialAt          *time.Time            `json:"nextDialAt,omitempty"`
@@ -558,7 +565,7 @@ func (m *Manager) Attach(c *transport.Conn) {
 	m.opts.Bus.Publish(events.PeerConnected, events.PeerConnectedData{
 		DeviceID: id.String(), Name: c.Hello().DeviceName, State: string(state),
 		Transport: c.Transport(), RemoteAddress: c.RemoteAddr().String(), Outbound: c.Outbound(),
-		Upgrade: upgraded,
+		Upgrade: upgraded, Features: c.Features(),
 	})
 	if m.opts.OnConnected != nil {
 		m.opts.OnConnected(c)
@@ -814,6 +821,47 @@ func (m *Manager) Get(id identity.DeviceID) (Status, bool) {
 	return m.status(p), true
 }
 
+// connFor returns the live current connection of a trusted peer.
+func (m *Manager) connFor(id identity.DeviceID) (c *transport.Conn, trusted bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.peers[id]
+	if !ok {
+		return nil, false
+	}
+	if p.conn != nil && p.conn.Err() == nil {
+		c = p.conn
+	}
+	return c, true
+}
+
+// HasFeature reports whether the peer is connected (live connection) and
+// whether it announced the named wire feature.
+func (m *Manager) HasFeature(id identity.DeviceID, name string) (connected, has bool) {
+	c, _ := m.connFor(id)
+	if c == nil {
+		return false, false
+	}
+	return true, c.HasFeature(name)
+}
+
+// RequireFeature returns nil when the peer is connected and announced the
+// feature, ErrNotTrusted for an unknown device, ErrNotConnected when there is
+// no live connection and *UnsupportedError otherwise.
+func (m *Manager) RequireFeature(id identity.DeviceID, name string) error {
+	c, trusted := m.connFor(id)
+	if !trusted {
+		return ErrNotTrusted
+	}
+	if c == nil {
+		return ErrNotConnected
+	}
+	if !c.HasFeature(name) {
+		return &UnsupportedError{Feature: name}
+	}
+	return nil
+}
+
 // status snapshots p. Caller holds m.mu.
 func (m *Manager) status(p *peer) Status {
 	s := StatusFromConfig(p.cfg)
@@ -833,6 +881,7 @@ func (m *Manager) status(p *peer) Status {
 		s.Outbound = c.Outbound()
 		s.RemoteName = c.Hello().DeviceName
 		s.RemoteVersion = c.Hello().Version
+		s.Features = c.Features()
 		if p.rttOK {
 			ms := float64(p.rtt.Microseconds()) / 1000
 			s.RTTMillis = &ms

@@ -156,7 +156,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		},
 		OnReject: nw.peers.OnReject,
 		Hello: func() transport.Hello {
-			return transport.Hello{DeviceName: n.snap.Load().Device.Name, Version: version.Version, Tier: capabilities.Get().Tier}
+			return transport.Hello{DeviceName: n.snap.Load().Device.Name, Version: version.Version, Tier: capabilities.Get().Tier, Features: n.localFeatures()}
 		},
 		Logger: n.logger.With("component", "transport"),
 	})

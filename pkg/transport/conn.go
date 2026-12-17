@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,6 +68,52 @@ type Hello struct {
 	DeviceName string `json:"deviceName"`
 	Version    string `json:"version"`
 	Tier       string `json:"tier,omitempty"`
+	// Features are the sorted, deduplicated wire-feature names the sender
+	// implements (names match v1.capabilities). Absent in v0.1.0 hellos.
+	Features []string `json:"features,omitempty"`
+}
+
+// Limits for announced feature names.
+const (
+	maxFeatures       = 64
+	maxFeatureNameLen = 64
+)
+
+func validFeatureName(s string) bool {
+	if len(s) == 0 || len(s) > maxFeatureNameLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case ch >= 'a' && ch <= 'z', ch >= '0' && ch <= '9':
+		case (ch == '.' || ch == '-') && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// CleanFeatures keeps only valid feature names ([a-z0-9][a-z0-9.-]{0,63}),
+// removes duplicates, sorts, and caps the result at 64 entries. It returns
+// nil for an empty result and never modifies its input.
+func CleanFeatures(in []string) []string {
+	var out []string
+	for _, f := range in {
+		if validFeatureName(f) {
+			out = append(out, f)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) > maxFeatures {
+		out = out[:maxFeatures]
+	}
+	return out
 }
 
 // Conn is an authenticated, multiplexed connection to one peer.
@@ -170,7 +217,11 @@ func (c *Conn) handshake(ctx context.Context, local Hello, timeout time.Duration
 		if m.Type != "hello" {
 			return fmt.Errorf("transport: expected hello, got %q", m.Type)
 		}
-		return json.Unmarshal(m.Data, &c.hello)
+		if err := json.Unmarshal(m.Data, &c.hello); err != nil {
+			return err
+		}
+		c.hello.Features = CleanFeatures(c.hello.Features)
+		return nil
 	}
 	if c.outbound {
 		err = errors.Join(sendHello(), recvHello())
@@ -192,6 +243,16 @@ func (c *Conn) RemoteID() identity.DeviceID { return c.remoteID }
 
 // Hello is what the peer sent in its hello.
 func (c *Conn) Hello() Hello { return c.hello }
+
+// Features returns a copy of the wire features the peer announced (nil when
+// it announced none, e.g. a v0.1.0 peer).
+func (c *Conn) Features() []string { return slices.Clone(c.hello.Features) }
+
+// HasFeature reports whether the peer announced the named wire feature.
+func (c *Conn) HasFeature(name string) bool {
+	_, ok := slices.BinarySearch(c.hello.Features, name)
+	return ok
+}
 
 // Outbound reports whether we dialed this connection.
 func (c *Conn) Outbound() bool { return c.outbound }

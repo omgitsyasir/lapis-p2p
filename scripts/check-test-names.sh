@@ -10,7 +10,7 @@ names="$( { git diff "$base" -U0 -- '*_test.go'; git ls-files --others --exclude
 [ -z "$names" ] && { echo "no new tests"; exit 0; }
 missing=0
 for n in $names; do
-  if ! cat "$@" | grep -qE -- "--- PASS: $n( |$)"; then echo "new test did not PASS in any log: $n" >&2; missing=1; fi
+  if ! grep -qE -- "--- PASS: $n( |$)" "$@"; then echo "new test did not PASS in any log: $n" >&2; missing=1; fi
 done
 [ $missing -eq 0 ] && echo "$(echo "$names" | wc -l) new test(s) passed by name"
 exit $missing

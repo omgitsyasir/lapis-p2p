@@ -9,6 +9,7 @@ package peers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"strings"
@@ -284,5 +285,24 @@ func TestBackoffGrows(t *testing.T) {
 	}
 	if s, _ := a.m.Get(ghost.DeviceID()); s.LastError == "" || s.State != StateDisconnected {
 		t.Fatalf("status after failures: %+v", s)
+	}
+}
+
+func TestPeerStatusFeaturesJSON(t *testing.T) {
+	b, _ := json.Marshal(Status{})
+	if strings.Contains(string(b), "features") {
+		t.Fatalf("empty status marshals features: %s", b)
+	}
+	b, _ = json.Marshal(Status{Features: []string{"transfer"}})
+	if !strings.Contains(string(b), `"features":["transfer"]`) {
+		t.Fatalf("status = %s", b)
+	}
+	if StatusFromConfig(config.PeerConfig{}).Features != nil {
+		t.Fatal("offline status has features")
+	}
+	var err error = &UnsupportedError{Feature: "app.messages"}
+	var u *UnsupportedError
+	if !errors.As(err, &u) || err.Error() != "peer does not support app.messages" {
+		t.Fatalf("error = %v", err)
 	}
 }
