@@ -72,9 +72,10 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   | `v1.services.connect` | `{peer, service, protocols?, listen?, persist?, connectTimeoutSeconds?}` | `ForwardStatus {id, peer, service, protocols, listen, persisted, activeConnections, error?}`; `-32002` if the port is busy |
   | `v1.services.disconnect` | `{id}` (= the forward's listen address) | also removes a persisted forward from config |
   | `v1.bridges.list` | – | `[{name, port, active, error?, sent, received}]` |
-  | `v1.transfer.send` | `{peer, path}` (absolute) | `transfer.Status`; chunks and hashes first, offer delivered when connected |
-  | `v1.transfer.pull` | `{peer, share ("<share>[/<path>]"), directory?}` | `transfer.Status` (state `requested`) |
-  | `v1.transfer.list` | – | `[transfer.Status]` both directions, finished ones for 7 days |
+  | `v1.transfer.send` | `{peer, path, tag?}` (path absolute) | `transfer.Status`; chunks and hashes first, offer delivered when connected |
+  | `v1.transfer.pull` | `{peer, share ("<share>[/<path>]"), directory?, tag?}` | `transfer.Status` (state `requested`) |
+  | `v1.transfer.list` | `{since?, peer?, state?, direction?, tag?, limit?, cursor?}` | `[transfer.Status]` both directions, oldest first, finished ones for `transfer.keepFinishedHours` |
+  | `v1.transfer.get` | `{id}` | `transfer.Status`; unknown id `not-found` |
   | `v1.transfer.approve` | `{id, directory?}` | pending → active; `-32002` in another state |
   | `v1.transfer.reject` / `v1.transfer.cancel` | `{id}` | `-32002` if not possible in the current state |
 
@@ -138,6 +139,24 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   `lapis.Node.Shares/AddShare/RemoveShare/AllowShare/AllowService`, `config.AddShare/RemoveShare/EditShareAllow/
   EditServiceAllow`, `ErrShareExists`, `ErrShareNotFound`. Additive.
 
+  v0.2.0 adds (A5, §8.13): `tag?` (`^[a-z0-9][a-z0-9._-]{0,63}$`, else `invalid`) on `v1.transfer.send/pull` and on
+  `transfer.Status`; peer wire feature and capability `transfer.tag`; `v1.transfer.get {id}`; `v1.transfer.list`
+  parameters `since?` (RFC 3339, on `updatedAt`), `peer?` (DeviceID, short ID or name; else `unknown-peer`),
+  `state?: [..]`, `direction?` (`in`/`out`), `tag?`, `limit?` (1-1000; absent or 0 = all), `cursor?` (id of the last
+  item; unknown = `invalid`); no parameters = the full list. `v1.transfer.routes.set {tag, directory, autoAccept?,
+  fromPeers?, allowAllTrusted?, ifVersion?}` -> route + `configVersion` (upsert; `invalid` for a bad tag, a relative,
+  `..` or profile directory, or neither `fromPeers` nor `allowAllTrusted`), `v1.transfer.routes.remove {tag,
+  ifVersion?}` -> `{ok, configVersion}` (`not-found`), `v1.transfer.routes.list` -> `[route]`. Events: `tag?` on
+  `transfer.offered/accepted/progress/completed/failed/source`, `directory?` (incoming) on the first five, `share?`
+  on `accepted/progress/completed/failed`. CLI: `send|pull --tag`, `transfers [list]` filters, `transfers get`,
+  `transfers routes [list]|set|remove`. Go: `lapis.TransferRoute/TransferFilter/SendOptions/PullOptions`,
+  `lapis.Node.GetTransfer/ListTransfers/SendWith/PullWith/TransferRoutes/SetTransferRoute/RemoveTransferRoute`
+  (`WaitTransfer` now fails with `not-found` for an unknown id), `node.TransferListParams/TransferRouteSetParams/
+  TransferRouteRemoveParams/TransferRouteEditResult/CheckTransferRoute`, `transfer.Filter`,
+  `transfer.Manager.SendTagged/PullTagged/Query/Unfinished`, `config.TransferRouteConfig/ValidTransferTag/
+  SetTransferRoute/RemoveTransferRoute/MatchTransferRoute/ErrTransferRouteNotFound`, `config.Paths.ProtectedDirectory`.
+  Additive.
+
   Embedders may add methods via `Node.Mux()` in their own `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
@@ -192,7 +211,11 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   (singular) is per-peer management; `peers` stays the list/add/remove command.
   Transfers (need the daemon): `send <peer> <path> [--wait]`, `pull <peer> <share>[/<path>] [--dir]
   [--sources spec,…] [--auto-sources] [--wait]`, `sources <id> [spec…] [--auto]`, `transfers`, `approve <id> [--dir]`, `reject <id>`, `cancel <id>`. Incoming-offer approval is `approve`,
-  because `accept` is the pairing verb.
+  because `accept` is the pairing verb. A5: `send|pull` gained `--tag`; `transfers [list] [--peer] [--state a,b]
+  [--direction in|out] [--tag] [--since RFC3339] [--limit] [--cursor]` (bare `transfers` unchanged, table gained a
+  TAG column), `transfers get <id>`; `transfers routes [list]` (daemon or config file) and `transfers routes
+  set <tag> <dir> [--auto-accept] [--from id ...] [--all-trusted] [--if-version V]` / `remove <tag>
+  [--if-version V]` (daemon-or-offline, same checks, reasons and exit codes as A6).
   App messages (A2a): `app send <peer> <topic> <json> [--timeout 30s]` (daemon only; `--timeout 0` = do not wait),
   `app topics [list]` (daemon or config file), `app topics set <topic> [--allow id ...] [--role r,...] [--all-trusted]`
   and `app topics remove <topic>` (daemon-or-offline like `peers`), `events --topic t,p.*`. A2b: `app send` gained
@@ -253,6 +276,8 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   | `forwards[]` | `{peer, service, protocols, listen: "127.0.0.1:port[-last]", connectTimeoutSeconds, mode?}` |
   | `shares[]` | `{name, path (absolute), allow: [DeviceID], allowAllTrusted}` (default `[]`) |
   | `transfer.directory` | `""` = `<state dir>/received` (absolute when set) |
+  | `transfer.routes[]` | `{tag (^[a-z0-9][a-z0-9._-]{0,63}$, unique), directory (absolute, no `..`), autoAccept?, fromPeers: [DeviceID], allowAllTrusted?}` (default `[]`); applies only to a new tagged push from a trusted peer |
+  | `transfer.keepFinishedHours`, `transfer.maxFinished` | `168` (0-87600, 0 = 168), `10000` (0-1000000, 0 = 10000): retention of final transfer records |
   | `app.topics[]`, `app.rateLimitPerPeer` | `[]`, `50`: `{topic, allow: [DeviceID], allowAllTrusted?, roles?: ["restricted"|"full"|"admin"]}` (§8.10) |
   | `app.queue` | `{maxMessagesPerPeer: 256, maxBytesPerPeer: 4194304}` (sender side; 1-10000, 64 KiB-256 MiB) |
   | `bridges[]` | `{name, port, group?, inject?, peers: [DeviceID]}` (empty peers = all connected trusted) |

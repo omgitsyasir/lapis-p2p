@@ -35,6 +35,7 @@ var wireFeatures = []wireFeature{
 	{"app.messages", always},
 	{"transfer", always},
 	{"transfer.multisource", always},
+	{"transfer.tag", always},
 }
 
 // localFeatures is the feature list for this node's outgoing hello.

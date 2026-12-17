@@ -96,7 +96,7 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   the offer it approved (`manifest does not match the offer`). `modTime` is UTC truncated to the microsecond
   (NTFS keeps 100 ns, ext4 ns), so copies of a tree on different filesystems build the same manifest hash,
   which multi-source depends on.
-- **Wire:** control messages `transfer.offer {id, name, files, bytes, manifest, share?}`, `transfer.accept`,
+- **Wire:** control messages `transfer.offer {id, name, files, bytes, manifest, share?, tag?}`, `transfer.accept`,
   `transfer.reject`, `transfer.cancel`, `transfer.done` (all `{id, reason?}`), `transfer.pull {id, share,
   path?}`. The **manifest goes over a bulk stream**, not control (deviation from the brief, for a reason: a
   large tree's manifest exceeds the 1 MiB control-message cap and would hold up pings at urgency 0). Bulk
@@ -112,11 +112,15 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   verified-chunk bitmaps, saved ≤1/s and per file) + `<id>.manifest.json`. Incoming `active` becomes `waiting`
   on load and on transient errors; `OnConnected` (or a new connection during a run: `kick`) resumes it.
   Errors are transient (connection) or permanent (`permanentError`: bad manifest/hash, source changed, disk
-  errors) → `failed`. Finished records are kept 7 days. Staging files are removed on cancel/reject/failure.
+  errors) → `failed`. Final records are swept (§8.13). Staging files are removed on cancel/reject/failure.
 - **Consent:** offers are `pending` until `v1.transfer.approve`, unless the sender has `autoAccept` in our peer
   list or we pulled it (`requested` → auto). Shares (`config.shares`) say what peers may pull; unknown and
   forbidden shares get the same `share not available`, and resolved paths must stay inside the share after
-  `EvalSymlinks`.
+  `EvalSymlinks`. A `transfer.pull` can arrive twice (a pull created before the connection was up is sent on delivery
+  and on connect, possibly on two connections) and is prepared once; the check and the in-progress mark are one locked
+  step. A duplicate during preparation is ignored (rejecting it would fail the puller's transfer), and the offer or
+  refusal is sent over the peer's connection current when it is ready. A duplicate of an already offered transfer gets
+  the offer again, since the first may have been lost with its connection; receivers ignore a repeated offer.
 - **Multi-source (milestone 8, `pkg/transfer/swarm.go`):** an *incoming* transfer may have up to 16 extra
   sources (`v1.transfer.pull {sources, autoSources}`, `v1.transfer.sources {id, sources, autoSources}`;
   spec `<peer>` = the pull's own share reference, or `<peer>=<share>[/<path>]`). A source is reached with a
@@ -485,3 +489,26 @@ order removed, added, updated, at most one per peer; reordering the list is noth
 addresses (order matters), autoAccept, effective role, overrides, introducer, introducedBy. A new `PeerConfig`
 field must be added to the diff (`peerevents.go`). `peer.connected`/`peer.disconnected` are not ordered against
 them: `commit` applies the config to the network before publishing.
+
+### 8.13 Transfer tags, routes and retention (A5)
+A tag (`^[a-z0-9][a-z0-9._-]{0,63}$`) is sender-chosen metadata: stored in the record, carried by a push in
+`transfer.offer.tag` (omitted when empty, so untagged offers are byte-identical to v0.1.0's), never used in a path
+or as a permission beyond selecting a route. An invalid received tag is dropped. A pull keeps its tag locally (the
+pull message is unchanged), and an offer's tag never overwrites it. A tagged send to a peer without the
+`transfer.tag` feature is not refused: it gets today's handling; consumers that need routing check the feature.
+
+`transfer.routes` are the receiver's. A route applies only to a new incoming push (no record for the id), from a
+peer trusted at that moment and listed in `fromPeers` or covered by `allowAllTrusted`; it is evaluated once and
+stored as the record's directory, so later edits, re-offers and pulls are not re-routed. It grants only the
+directory and, with `autoAccept`, auto-accept; `overrides.autoAcceptTransfers: false` still denies auto-accept
+(the directory is still chosen). `Paths.ProtectedDirectory` keeps routes out of the profile (except below
+`<state>/received`), at set time and again at match time; a protected route written through `config.set` or the file
+is skipped with a warning and never fails a commit or start. Symlinks already inside a destination directory are
+followed when writing, as for `transfer.directory`; a containment check is scheduled with R1b B7.
+
+`v1.transfer.list` without `limit` returns everything; the cursor is the id of the last item, ordered by
+`(createdAt, id)`, and an id no longer known is `invalid`. Only `completed`, `failed`, `cancelled` and `rejected`
+records without a running worker are swept (at start and every 10 minutes): older than `keepFinishedHours`, then the
+oldest beyond `maxFinished`. An incoming completed, rejected or cancelled record whose sender has not been told
+(`notified` unset: the report was not sent, and the peer did not end it) expires by age only and does not count
+against the maximum, so a later re-offer of the same id is still answered from the record.

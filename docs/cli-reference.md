@@ -132,10 +132,14 @@ A `--persist` forward whose port cannot be bound is saved and retried every 30 s
 | `shares add <name> <path> [--allow ID …] [--all-trusted] [--replace] [--if-version V]` | Share an absolute path; an existing name fails (exit 1, reason `exists`) without `--replace` |
 | `shares remove <name> [--if-version V]` | Stop sharing (an unknown name exits 8, reason `not-found`) |
 | `shares allow <name> [--add ID …] [--remove ID …] [--if-version V]` | Edit a share's allow list |
-| `send <peer> <path> [--wait]` | Offer a file or directory |
-| `pull <peer> <share>[/<path>] [--dir DIR] [--sources SPEC,…] [--auto-sources] [--wait]` | Fetch from a peer's share, optionally from several sources at once |
+| `send <peer> <path> [--tag T] [--wait]` | Offer a file or directory, optionally tagged for the receiver's routes |
+| `pull <peer> <share>[/<path>] [--dir DIR] [--sources SPEC,…] [--auto-sources] [--tag T] [--wait]` | Fetch from a peer's share, optionally from several sources at once |
 | `sources <id> [SPEC …] [--auto]` | Add sources to an incoming transfer (pushed or pulled) |
-| `transfers` | Transfers in both directions (finished ones for 7 days); `(+N)` shows extra sources |
+| `transfers [list] [--peer P] [--state S,…] [--direction in\|out] [--tag T] [--since TIME] [--limit N] [--cursor ID]` | Transfers in both directions, oldest first (finished ones as long as `transfer.keepFinishedHours`, default a week); `(+N)` shows extra sources; `--since` is RFC 3339 |
+| `transfers get <id>` | One transfer (an unknown or forgotten id exits 8, reason `not-found`) |
+| `transfers routes [list]` | Receiver routes of tagged offers (daemon or config file) |
+| `transfers routes set <tag> <dir> [--auto-accept] [--from ID …] [--all-trusted] [--if-version V]` | Save offers with this tag from these peers in an absolute directory; replaces the tag's route. Needs `--from` or `--all-trusted` |
+| `transfers routes remove <tag> [--if-version V]` | Remove a route (an unknown tag exits 8, reason `not-found`) |
 | `approve <id> [--dir DIR]` / `reject <id>` | Accept or refuse an incoming offer |
 | `cancel <id>` | Stop a transfer on both sides |
 
@@ -143,6 +147,10 @@ A source `SPEC` is `<peer>` (the same share reference as the pull) or `<peer>=<s
 pushed transfers, or when the other peer shares the content under another name). `--auto-sources` / `--auto`
 probes every connected trusted peer for the pull's share reference. Sources that turn out not to have the
 identical content, or that refuse, are reported per source and never used.
+
+A tag is chosen by the sender and is visible to the other side (a pull's `--tag` stays on the puller): treat it as
+an untrusted label. A route only picks the directory, and with `--auto-accept` skips approval, for the peers it
+names; see [Transfers in the configuration guide](configuration.md#transfers).
 
 ### App messages
 
@@ -163,10 +171,10 @@ the peer received it, so a peer that allows the topic but is not listening answe
 
 ### Which commands need the daemon
 
-- **Daemon only:** `connect`, `disconnect`, `exit`, `peer call`, `pair`, `accept`, every transfer command, `app send`,
+- **Daemon only:** `connect`, `disconnect`, `exit`, `peer call`, `pair`, `accept`, every transfer command except `transfers routes`, `app send`,
   `app pending`, `app cancel`, `events`, `status`.
 - **Either:** `config set/unset`, `peers add/remove`, `peer role/set`, `expose/unexpose`, `services allow`, `shares` (list, add, remove, allow),
-  `app topics` (list, set, remove) edit `config.json`
+  `app topics` (list, set, remove), `transfers routes` (list, set, remove) edit `config.json`
   directly when the daemon is stopped, and go through the daemon when it is running so the change applies (and
   is announced) at once.
 - **Offline:** `init`, `capabilities`, `schema`, `version`, `config show/get/path/validate`.
@@ -288,13 +296,32 @@ authoritative list with schemas.
 | services | `v1.services.list`, `v1.services.expose`, `v1.services.unexpose`, `v1.services.allow`, `v1.services.connect`, `v1.services.disconnect`, `v1.bridges.list` |
 | shares | `v1.shares.list`, `v1.shares.add`, `v1.shares.remove`, `v1.shares.allow` |
 | exit | `v1.exit.use`, `v1.exit.status` |
-| transfers | `v1.transfer.send`, `v1.transfer.pull`, `v1.transfer.sources`, `v1.transfer.list`, `v1.transfer.approve`, `v1.transfer.reject`, `v1.transfer.cancel` |
+| transfers | `v1.transfer.send`, `v1.transfer.pull`, `v1.transfer.sources`, `v1.transfer.list`, `v1.transfer.get`, `v1.transfer.approve`, `v1.transfer.reject`, `v1.transfer.cancel`, `v1.transfer.routes.set`, `v1.transfer.routes.remove`, `v1.transfer.routes.list` |
 | app messages | `v1.app.send`, `v1.app.pending`, `v1.app.cancel`, `v1.app.topics.set`, `v1.app.topics.remove`, `v1.app.topics.list` |
 
 Multi-source parameters: `v1.transfer.pull {peer, share, directory?, sources?: ["<peer>" | "<peer>=<share>[/<path>]"],
 autoSources?}` and `v1.transfer.sources {id, sources?, autoSources?}` (at most 16 sources; `-32002` when the
 transfer is not incoming or already finished). `transfer.Status` reports `sources: [{peer, share, auto?, state
 (active/unavailable/mismatch/refused/failed), bytes, error?}]` and `autoSources`.
+
+**Tags, lookup and filters.** `v1.transfer.send` and `v1.transfer.pull` take an optional `tag` (`a-z`, `0-9`,
+`.`, `_`, `-`, starting with a letter or digit, at most 64; otherwise `-32602` `invalid`), reported as
+`transfer.Status.tag`. A pushed offer carries it to the receiver; a pull keeps it on the puller only. Tags are
+chosen by the sender: treat them as untrusted labels. A receiver without the `transfer.tag` peer feature ignores
+them. `v1.transfer.get {id}` returns one transfer (`not-found` for an unknown or forgotten id).
+`v1.transfer.list {since?, peer?, state?: [..], direction?: "in" | "out", tag?, limit?, cursor?}` filters
+(no parameters: the full list, oldest first). `since` is RFC 3339 and compares `updatedAt`; `peer` is a DeviceID
+(also of a removed peer), short ID or name (`unknown-peer`); `limit` is 1-1000 (absent or 0: no limit); `cursor`
+is the id of the previous page's last transfer, and an unknown or meanwhile forgotten one is `invalid` (start
+again with `since`).
+
+**Receiver routes.** `v1.transfer.routes.set {tag, directory, autoAccept?, fromPeers?, allowAllTrusted?,
+ifVersion?}` adds or replaces the route of a tag and returns it with `configVersion`: a tagged offer from a
+matching trusted peer is saved in `directory`, and accepted without asking with `autoAccept` (unless the peer's
+`autoAcceptTransfers` override is `false`). `directory` must be absolute, without `..` and outside the profile's
+own files, and one of `fromPeers` or `allowAllTrusted` is required (`invalid`). `v1.transfer.routes.remove {tag,
+ifVersion?}` returns `{ok, configVersion}` (`not-found` for an unknown tag); `v1.transfer.routes.list` returns
+the routes. A remote admin can call them through `v1.peer.call`.
 
 App message parameters: `v1.app.send {peer, topic, data, connectTimeoutSeconds?, queue?, ttlSeconds?}` →
 `{id, state: "delivered" | "queued"}`
@@ -416,7 +443,9 @@ Envelope `{seq, time, type, data}`; `seq` grows by one per event, and a slow sub
 `daemon.started` carries `listenAddresses` (the bound listeners) and, when any listener could not bind as
 configured, `listenErrors` (same shape as in `v1.status`: `{address, reason, message, fallback?}`).
 
-`transfer.source {id, deviceId, share?, state, reason?}` reports each change of a source's state;
+The transfer events carry `tag?` (untrusted), `share?` and, for incoming transfers, `directory?` (the
+destination; on `transfer.offered`, the one chosen so far).
+`transfer.source {id, deviceId, share?, state, reason?, tag?}` reports each change of a source's state;
 `peer.unintroduced` (same payload as `peer.introduced`) reports a peer removed because its introducer dropped it.
 
 `peer.added {deviceId, name, role, source}`, `peer.removed {deviceId, name, source}` and `peer.updated {deviceId,

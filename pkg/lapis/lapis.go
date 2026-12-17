@@ -62,12 +62,20 @@ type (
 	Forward        = services.ForwardStatus
 	ConnectOptions = node.ConnectParams
 	Transfer       = transfer.Status
-	Event          = events.Event
-	EventType      = events.Type
-	ExitStatus     = node.ExitStatus
-	AppSendResult  = node.AppSendResult
-	AppTopic       = config.AppTopicConfig
-	AppMessage     = events.AppMessageData
+	// TransferRoute saves tagged offers of peers in a directory
+	// (SetTransferRoute).
+	TransferRoute = config.TransferRouteConfig
+	// TransferFilter selects transfers in ListTransfers; zero matches all.
+	TransferFilter = node.TransferListParams
+	// SendOptions and PullOptions are the parameters of SendWith and PullWith.
+	SendOptions   = node.TransferSendParams
+	PullOptions   = node.TransferPullParams
+	Event         = events.Event
+	EventType     = events.Type
+	ExitStatus    = node.ExitStatus
+	AppSendResult = node.AppSendResult
+	AppTopic      = config.AppTopicConfig
+	AppMessage    = events.AppMessageData
 
 	AppPendingMessage = node.AppPendingMessage
 	// RPCError is the error type returned for control-method failures; its
@@ -481,6 +489,55 @@ func (l *Node) Transfers(ctx context.Context) ([]Transfer, error) {
 	return out, l.Call(ctx, "v1.transfer.list", nil, &out)
 }
 
+// SendWith is Send with options (Tag).
+func (l *Node) SendWith(ctx context.Context, o SendOptions) (Transfer, error) {
+	var t Transfer
+	return t, l.Call(ctx, "v1.transfer.send", o, &t)
+}
+
+// PullWith is Pull and PullFrom with options (Tag, kept on this device only).
+func (l *Node) PullWith(ctx context.Context, o PullOptions) (Transfer, error) {
+	var t Transfer
+	return t, l.Call(ctx, "v1.transfer.pull", o, &t)
+}
+
+// GetTransfer returns one transfer; an unknown (or already pruned) ID is an
+// error with reason not-found.
+func (l *Node) GetTransfer(ctx context.Context, id string) (Transfer, error) {
+	var t Transfer
+	return t, l.Call(ctx, "v1.transfer.get", node.TransferIDParams{ID: id}, &t)
+}
+
+// ListTransfers lists the transfers f matches, oldest first.
+func (l *Node) ListTransfers(ctx context.Context, f TransferFilter) ([]Transfer, error) {
+	var out []Transfer
+	return out, l.Call(ctx, "v1.transfer.list", f, &out)
+}
+
+// TransferRoutes lists the receiver routes of tagged offers.
+func (l *Node) TransferRoutes(ctx context.Context) ([]TransferRoute, error) {
+	var out []TransferRoute
+	return out, l.Call(ctx, "v1.transfer.routes.list", nil, &out)
+}
+
+// SetTransferRoute adds the route of r.Tag, or replaces it, and returns the
+// stored route. Offer tags are chosen by the sender: a route only selects the
+// directory (and, with AutoAccept, accepts without asking) for the peers it
+// names.
+func (l *Node) SetTransferRoute(ctx context.Context, r TransferRoute) (TransferRoute, error) {
+	var res node.TransferRouteEditResult
+	err := l.Call(ctx, "v1.transfer.routes.set", node.TransferRouteSetParams{
+		Tag: r.Tag, Directory: r.Directory, AutoAccept: r.AutoAccept,
+		FromPeers: r.FromPeers, AllowAllTrusted: r.AllowAllTrusted,
+	}, &res)
+	return res.TransferRouteConfig, err
+}
+
+// RemoveTransferRoute removes the route of tag.
+func (l *Node) RemoveTransferRoute(ctx context.Context, tag string) error {
+	return l.Call(ctx, "v1.transfer.routes.remove", node.TransferRouteRemoveParams{Tag: tag}, nil)
+}
+
 // ApproveTransfer accepts a pending incoming transfer into dir ("" = default).
 func (l *Node) ApproveTransfer(ctx context.Context, id, dir string) (Transfer, error) {
 	var t Transfer
@@ -493,26 +550,21 @@ func (l *Node) CancelTransfer(ctx context.Context, id string) error {
 }
 
 // WaitTransfer waits until a transfer is completed, failed, cancelled or
-// rejected and returns its final status (an error unless completed).
+// rejected and returns its final status (an error unless completed). An
+// unknown (or already pruned) ID is an error with reason not-found.
 func (l *Node) WaitTransfer(ctx context.Context, id string) (Transfer, error) {
 	evs := l.Events(ctx, "transfer.*")
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
-		list, err := l.Transfers(ctx)
-		if err != nil {
+		t, err := l.GetTransfer(ctx, id)
+		switch {
+		case err != nil && ReasonOf(err) != control.ReasonNotRunning: // still starting: wait
 			return Transfer{}, err
-		}
-		for _, t := range list {
-			if t.ID != id {
-				continue
-			}
-			switch t.State {
-			case "completed":
-				return t, nil
-			case "failed", "cancelled", "rejected":
-				return t, fmt.Errorf("lapis: transfer %s %s: %s", id, t.State, t.Error)
-			}
+		case t.State == "completed":
+			return t, nil
+		case t.State == "failed" || t.State == "cancelled" || t.State == "rejected":
+			return t, fmt.Errorf("lapis: transfer %s %s: %s", id, t.State, t.Error)
 		}
 		select {
 		case <-ctx.Done():

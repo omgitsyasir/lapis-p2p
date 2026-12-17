@@ -91,7 +91,8 @@ func mapError(err error) *control.Error {
 		reason = control.ReasonNotFound
 	case errors.Is(err, config.ErrPeerExists):
 		reason = control.ReasonPeerExists
-	case errors.Is(err, config.ErrPeerNotFound), errors.Is(err, config.ErrServiceNotFound), errors.Is(err, config.ErrPathNotFound):
+	case errors.Is(err, config.ErrPeerNotFound), errors.Is(err, config.ErrServiceNotFound), errors.Is(err, config.ErrPathNotFound),
+		errors.Is(err, config.ErrTransferRouteNotFound):
 		reason = control.ReasonNotFound
 	case errors.As(err, &stale):
 		return control.ReasonError(control.ReasonVersionMismatch, "%v", err).WithData("currentVersion", stale.Current).WithCause(err)

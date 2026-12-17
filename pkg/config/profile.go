@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 )
 
 // DefaultProfile is used when no --profile is given.
@@ -92,6 +93,53 @@ func (p *Paths) EnsureDirs() error {
 		}
 	}
 	return nil
+}
+
+// ProtectedDirectory reports whether dir must not receive routed transfers:
+// a relative path, the profile's config or state directory, a parent of
+// either, or a path inside them other than below <state>/received. Both the
+// written and the symlink-resolved forms are checked; either one protects.
+func (p *Paths) ProtectedDirectory(dir string) bool {
+	if !filepath.IsAbs(dir) {
+		return true
+	}
+	return protectedForm(filepath.Clean(dir), p.ConfigDir, p.StateDir) ||
+		protectedForm(resolveExisting(dir), resolveExisting(p.ConfigDir), resolveExisting(p.StateDir))
+}
+
+func protectedForm(dir, configDir, stateDir string) bool {
+	switch {
+	case within(configDir, dir) || within(stateDir, dir):
+		return true
+	case within(dir, filepath.Join(stateDir, "received")):
+		return false // the default destination, even below ConfigDir (--home)
+	}
+	return within(dir, configDir) || within(dir, stateDir)
+}
+
+// within reports whether p is base or lies below it.
+func within(p, base string) bool {
+	k, b := pathKey(p), pathKey(base)
+	sep := string(filepath.Separator)
+	return k == b || strings.HasPrefix(k, strings.TrimSuffix(b, sep)+sep)
+}
+
+// resolveExisting resolves symlinks in the longest existing part of p; the
+// rest (a directory not created yet) is appended unchanged.
+func resolveExisting(p string) string {
+	p = filepath.Clean(p)
+	rest := ""
+	for q := p; ; {
+		if r, err := filepath.EvalSymlinks(q); err == nil {
+			return filepath.Join(r, rest)
+		}
+		parent := filepath.Dir(q)
+		if parent == q {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(q), rest)
+		q = parent
+	}
 }
 
 func isWindows() bool { return runtime.GOOS == "windows" }

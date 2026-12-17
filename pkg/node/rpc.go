@@ -435,13 +435,7 @@ func (n *Node) status() Status {
 			st.ProxyAddress = nw.proxy.Addr()
 		}
 		st.Forwards = len(nw.services.Forwards())
-		for _, t := range nw.transfers.List() {
-			switch t.State {
-			case "completed", "failed", "cancelled", "rejected":
-			default:
-				st.Transfers++
-			}
-		}
+		st.Transfers = nw.transfers.Unfinished()
 	}
 	for _, p := range n.peerList() {
 		st.PeersTotal++

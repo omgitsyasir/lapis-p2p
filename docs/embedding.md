@@ -66,14 +66,25 @@ A listener that cannot bind does not fail `Open`: `Status.Listen` has the bound 
 | pairing | `StartPairing`, `AcceptPairing` |
 | services | `Expose`, `Unexpose`, `AllowService`, `Connect`, `Disconnect`, `DialService` |
 | shares | `Shares`, `AddShare`, `RemoveShare`, `AllowShare` |
-| transfers | `Send`, `Pull`, `PullFrom`, `AddSources`, `Transfers`, `ApproveTransfer`, `CancelTransfer`, `WaitTransfer` |
+| transfers | `Send`, `SendWith`, `Pull`, `PullFrom`, `PullWith`, `AddSources`, `Transfers`, `ListTransfers`, `GetTransfer`, `ApproveTransfer`, `CancelTransfer`, `WaitTransfer`, `TransferRoutes`, `SetTransferRoute`, `RemoveTransferRoute` |
 | exit | `UseExit`, `DialExit` |
 
 Everything else is available through `n.Call(ctx, "v1.…", params, &result)`.
 
+**Tags and routes.** `SendWith(ctx, lapis.SendOptions{Peer, Path, Tag})` tags a transfer and `SetTransferRoute` on the
+receiver sends offers with that tag to their own directory (see
+[Transfers](configuration.md#transfers)). A receiver without the feature ignores the tag and handles the offer as
+usual; the send is not refused. If your application depends on routing, check that the peer's `Status.features`
+(from `Peers`) contains `transfer.tag` first. Tags are chosen by the sender: never derive a path or a permission
+from one yourself.
+
+`WaitTransfer` returns an error with reason `not-found` for an unknown id, or for one already forgotten by the
+retention sweep.
+
 **Errors.** Methods that map to an RPC call (`Call` and the typed wrappers around it, such as `Status`, `AddPeer`,
 `Connect`, `Send`, `CancelTransfer`) return `*lapis.RPCError` (use `errors.As`); `EditConfig`, `UpdateConfig`, `WaitConnected`,
-`DialService`, `DialExit` and `WaitTransfer` return plain errors. For an `RPCError`: `Code` is a
+`DialService` and `DialExit` return plain errors. `WaitTransfer` returns a `*lapis.RPCError` when the transfer cannot
+be read (such as `not-found`) and a plain error when it ends failed, cancelled or rejected. For an `RPCError`: `Code` is a
 `control.Code*` value and `lapis.ReasonOf(err)` returns the machine-readable `data.reason` (catalogue in the
 [CLI reference](cli-reference.md#error-reasons); `control.DetailOf(err, "feature")` reads extras). In-process calls
 return the same shape as the socket, and `errors.Is` still reaches lower-level sentinels such as

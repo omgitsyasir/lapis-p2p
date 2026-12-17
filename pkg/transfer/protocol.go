@@ -31,6 +31,7 @@ type offerMsg struct {
 	Bytes    int64  `json:"bytes"`
 	Manifest Hash   `json:"manifest"` // BLAKE3 of the manifest bytes
 	Share    string `json:"share,omitempty"`
+	Tag      string `json:"tag,omitempty"` // sender-chosen; older receivers ignore it
 }
 
 type idMsg struct {

@@ -346,11 +346,11 @@ func (sw *swarm) setSource(peer, ref string, auto bool, state string, err error)
 	if changed {
 		m.persist(r)
 	}
-	id := r.ID
+	id, tag := r.ID, r.Tag
 	m.mu.Unlock()
 	if changed {
 		m.opts.Bus.Publish(events.TransferSource, events.TransferSourceData{
-			ID: id, DeviceID: peer, Share: ref, State: state, Reason: msg,
+			ID: id, DeviceID: peer, Share: ref, State: state, Reason: msg, Tag: tag,
 		})
 	}
 }

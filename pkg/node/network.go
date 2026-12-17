@@ -155,6 +155,12 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		FullAccess: func(id identity.DeviceID) bool { return n.perms(id).AllServices },
 		Shares:     func() []config.ShareConfig { return n.snap.Load().Shares },
 		RateLimit:  n.testTransferRate,
+		Route:      n.transferRoute,
+		KeepFinished: func() time.Duration {
+			return cmp.Or(n.testTransferKeep, n.snap.Load().Transfer.KeepFinished())
+		},
+		MaxFinished:   func() int { return n.snap.Load().Transfer.MaxFinishedRecords() },
+		SweepInterval: n.testTransferSweep,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("transfer: %w", err)
@@ -526,6 +532,22 @@ func (n *Node) receiveDirectory() string {
 		return d
 	}
 	return filepath.Join(n.paths.StateDir, "received")
+}
+
+// transferRoute applies the receiver routes to a tagged offer. A route whose
+// directory lies in the profile (written by config.set or a file edit) is
+// skipped, so the offer is handled as if it had no route.
+func (n *Node) transferRoute(peer identity.DeviceID, tag string) (dir string, autoAccept, ok bool) {
+	route, autoAccept, ok := n.snap.Load().MatchTransferRoute(tag, peer)
+	if !ok {
+		return "", false, false
+	}
+	dir = filepath.Clean(route.Directory)
+	if n.paths.ProtectedDirectory(dir) {
+		n.logger.Warn("transfer route ignored: directory inside the profile", "tag", route.Tag, "directory", dir)
+		return "", false, false
+	}
+	return dir, autoAccept, true
 }
 
 // Transfers returns the transfer manager of a running node, or nil.

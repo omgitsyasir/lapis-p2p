@@ -29,6 +29,16 @@ func defaultDirs(profile string) (configDir, stateDir string, err error) {
 	return filepath.Join(roaming, "lapis-p2p", profile), filepath.Join(local, "lapis-p2p", profile), nil
 }
 
+// pathKey is the form of a path used for comparisons: Windows ignores case,
+// the \\?\ prefix and trailing dots and spaces of a name.
+func pathKey(p string) string {
+	parts := strings.Split(strings.TrimPrefix(filepath.Clean(p), `\\?\`), `\`)
+	for i, s := range parts {
+		parts[i] = strings.TrimRight(s, ". ")
+	}
+	return strings.ToLower(strings.Join(parts, `\`))
+}
+
 // controlAddress returns a named pipe path. Pipe names are machine-global, so
 // the name includes a hash of the (per-user) profile directory; the pipe's
 // security descriptor, not its name, is what restricts access.

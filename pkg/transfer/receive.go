@@ -56,6 +56,13 @@ func (m *Manager) runWorker(ctx context.Context, id string, w *worker) {
 	for {
 		m.mu.Lock()
 		r := m.recs[id]
+		if r == nil { // a sweep skips records with a worker; defence only
+			if m.workers[id] == w {
+				delete(m.workers, id)
+			}
+			m.mu.Unlock()
+			return
+		}
 		peer, _ := identity.ParseDeviceID(r.Peer)
 		w.kick = false
 		m.mu.Unlock()
@@ -178,7 +185,7 @@ func (m *Manager) receive(ctx context.Context, c *transport.Conn, id string) err
 	name, received, reused := r.Name, r.BytesReceived, r.BytesReused
 	m.mu.Unlock()
 	m.opts.Logger.Info("transfer complete", "id", id, "name", name, "directory", dir, "received", received, "reused", reused)
-	m.notifyDone(c.RemoteID(), id)
+	m.tell(c.RemoteID(), msgDone, idMsg{ID: id})
 	return nil
 }
 

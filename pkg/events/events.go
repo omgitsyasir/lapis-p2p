@@ -399,7 +399,9 @@ type TransferOfferedData struct {
 	Files      int    `json:"files"`
 	Bytes      int64  `json:"bytes"`
 	Share      string `json:"share,omitempty" desc:"Set when this device pulled from that share."`
-	AutoAccept bool   `json:"autoAccept,omitempty" desc:"Accepted without asking (the peer has autoAccept, or this device pulled it)."`
+	AutoAccept bool   `json:"autoAccept,omitempty" desc:"Accepted without asking (the peer has autoAccept, a transfer route does, or this device pulled it)."`
+	Tag        string `json:"tag,omitempty" desc:"Sender-chosen tag (untrusted metadata)."`
+	Directory  string `json:"directory,omitempty" desc:"Destination directory chosen so far."`
 }
 
 // TransferData is the payload of TransferAccepted, TransferProgress and TransferCompleted.
@@ -412,6 +414,9 @@ type TransferData struct {
 	BytesDone     int64  `json:"bytesDone" desc:"Receiving: verified bytes in place. Sending: chunk bytes sent."`
 	BytesReceived int64  `json:"bytesReceived,omitempty" desc:"Chunk bytes read from the network."`
 	BytesReused   int64  `json:"bytesReused,omitempty" desc:"Bytes taken from local files with the same content instead of the network."`
+	Tag           string `json:"tag,omitempty" desc:"Sender-chosen tag (untrusted metadata)."`
+	Directory     string `json:"directory,omitempty" desc:"Destination directory (incoming)."`
+	Share         string `json:"share,omitempty" desc:"Share the transfer was pulled from."`
 }
 
 // TransferFailedData is the payload of TransferFailed.
@@ -422,6 +427,9 @@ type TransferFailedData struct {
 	Name      string `json:"name,omitempty"`
 	State     string `json:"state" enum:"failed,cancelled,rejected"`
 	Reason    string `json:"reason,omitempty"`
+	Tag       string `json:"tag,omitempty" desc:"Sender-chosen tag (untrusted metadata)."`
+	Directory string `json:"directory,omitempty" desc:"Destination directory (incoming)."`
+	Share     string `json:"share,omitempty" desc:"Share the transfer was pulled from."`
 }
 
 // TransferSourceData is the payload of TransferSource.
@@ -431,6 +439,7 @@ type TransferSourceData struct {
 	Share    string `json:"share,omitempty" desc:"Share reference used on the source."`
 	State    string `json:"state" enum:"active,unavailable,mismatch,refused,failed"`
 	Reason   string `json:"reason,omitempty"`
+	Tag      string `json:"tag,omitempty" desc:"Sender-chosen tag of the transfer."`
 }
 
 // PeerIntroducedData is the payload of PeerIntroduced and PeerUnintroduced.

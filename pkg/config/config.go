@@ -9,6 +9,7 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
@@ -164,6 +165,16 @@ func (c *Config) normalize() {
 		}
 	}
 	c.normalizeApp()
+	if c.Transfer.Routes == nil {
+		c.Transfer.Routes = []TransferRouteConfig{}
+	}
+	for i := range c.Transfer.Routes {
+		if c.Transfer.Routes[i].FromPeers == nil {
+			c.Transfer.Routes[i].FromPeers = []identity.DeviceID{}
+		}
+	}
+	c.Transfer.KeepFinishedHours = cmp.Or(c.Transfer.KeepFinishedHours, DefaultKeepFinishedHours)
+	c.Transfer.MaxFinished = cmp.Or(c.Transfer.MaxFinished, DefaultMaxFinished)
 	for i := range c.Peers {
 		if c.Peers[i].Addresses == nil {
 			c.Peers[i].Addresses = []string{}

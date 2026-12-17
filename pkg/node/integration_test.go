@@ -46,6 +46,9 @@ type daemonOpts struct {
 	mod      func(*config.Config)
 	paths    *config.Paths // already initialized (initProfile); skips init
 	rate     int64         // transfer receive rate limit (bytes/s)
+	// transferKeep and transferSweep shorten the retention of finished
+	// transfers and the interval of its sweep.
+	transferKeep, transferSweep time.Duration
 	// dropFeatures are removed from this node's outgoing hello (emulates an older peer).
 	dropFeatures []string
 	// resolver replaces DNS for exit-node destinations.
@@ -105,6 +108,7 @@ func startDaemonWith(t *testing.T, name string, o daemonOpts) *daemon {
 	}
 	n.testLoopback = o.loopback
 	n.testTransferRate = o.rate
+	n.testTransferKeep, n.testTransferSweep = o.transferKeep, o.transferSweep
 	n.testDropFeatures = o.dropFeatures
 	n.testResolver = o.resolver
 	n.testListenHook = o.listenHook

@@ -20,7 +20,7 @@ import (
 )
 
 func TestPeerFeatures(t *testing.T) {
-	both := []string{"app.messages", "transfer", "transfer.multisource"}
+	both := []string{"app.messages", "transfer", "transfer.multisource", "transfer.tag"}
 	alice := startDaemonWith(t, "alice", daemonOpts{loopback: true})
 	bob := startDaemonWith(t, "bob", daemonOpts{loopback: true, dropFeatures: []string{"transfer.multisource"}})
 	carol := startDaemonWith(t, "carol", daemonOpts{loopback: true, dropFeatures: both})
@@ -37,7 +37,7 @@ func TestPeerFeatures(t *testing.T) {
 		return connected(bob, alice) && connected(carol, alice)
 	})
 
-	if got := alice.peer(t, bob).Features; !slices.Equal(got, []string{"app.messages", "transfer"}) {
+	if got := alice.peer(t, bob).Features; !slices.Equal(got, []string{"app.messages", "transfer", "transfer.tag"}) {
 		t.Fatalf("alice sees bob features %v", got)
 	}
 	if got := alice.peer(t, carol).Features; len(got) != 0 {
@@ -80,7 +80,7 @@ func TestPeerFeatures(t *testing.T) {
 		d := ev.Data.(events.PeerConnectedData)
 		seen[d.DeviceID] = d.Features
 	}
-	if got := seen[bob.id().String()]; !slices.Equal(got, []string{"app.messages", "transfer"}) {
+	if got := seen[bob.id().String()]; !slices.Equal(got, []string{"app.messages", "transfer", "transfer.tag"}) {
 		t.Fatalf("peer.connected bob features %v", got)
 	}
 	if got := seen[carol.id().String()]; len(got) != 0 {

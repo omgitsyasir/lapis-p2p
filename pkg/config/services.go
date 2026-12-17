@@ -7,6 +7,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 )
@@ -85,7 +87,91 @@ func (s ShareConfig) Allows(id identity.DeviceID) bool {
 
 // TransferConfig configures file transfers.
 type TransferConfig struct {
-	Directory string `json:"directory,omitempty" desc:"Where received transfers are written; default <state dir>/received."`
+	Directory         string                `json:"directory,omitempty" desc:"Where received transfers are written; default <state dir>/received."`
+	Routes            []TransferRouteConfig `json:"routes" desc:"Receiver routes: a tagged offer from an admitted trusted peer is saved in the route directory (and accepted without asking with autoAccept). Tags are chosen by the sender; a route only selects a directory."`
+	KeepFinishedHours int                   `json:"keepFinishedHours" desc:"How long finished, failed, cancelled and rejected transfers are remembered, in hours (0-87600; 0: 168)."`
+	MaxFinished       int                   `json:"maxFinished" desc:"Most finished transfers remembered; the oldest are forgotten first (0-1000000; 0: 10000)."`
+}
+
+// Retention defaults and limits of finished transfer records.
+const (
+	DefaultKeepFinishedHours = 168
+	MaxKeepFinishedHours     = 87600
+	DefaultMaxFinished       = 10000
+	MaxMaxFinished           = 1000000
+)
+
+// KeepFinished is how long finished transfer records are kept.
+func (t TransferConfig) KeepFinished() time.Duration {
+	return time.Duration(cmp.Or(t.KeepFinishedHours, DefaultKeepFinishedHours)) * time.Hour
+}
+
+// MaxFinishedRecords is the most finished transfer records kept.
+func (t TransferConfig) MaxFinishedRecords() int { return cmp.Or(t.MaxFinished, DefaultMaxFinished) }
+
+// TransferRouteConfig saves tagged offers of the listed peers in one
+// directory. It grants nothing else.
+type TransferRouteConfig struct {
+	Tag             string              `json:"tag" desc:"Offer tag this route applies to (a-z, 0-9, '.', '_', '-', max 64); unique."`
+	Directory       string              `json:"directory" desc:"Absolute destination directory, without '..' elements and outside the profile's own files."`
+	AutoAccept      bool                `json:"autoAccept,omitempty" desc:"Accept matching offers without asking, unless the peer's overrides.autoAcceptTransfers is false."`
+	FromPeers       []identity.DeviceID `json:"fromPeers" desc:"Trusted peers the route applies to."`
+	AllowAllTrusted bool                `json:"allowAllTrusted,omitempty" desc:"Apply to every trusted peer, restricted and introduced ones included (overrides fromPeers)."`
+}
+
+var transferTagRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// ValidTransferTag reports whether s can tag a transfer.
+func ValidTransferTag(s string) bool { return transferTagRe.MatchString(s) }
+
+// ErrTransferRouteNotFound is returned when removing a route that does not exist.
+var ErrTransferRouteNotFound = errors.New("no such transfer route")
+
+func (c *Config) transferRouteIndex(tag string) int {
+	return slices.IndexFunc(c.Transfer.Routes, func(r TransferRouteConfig) bool { return r.Tag == tag })
+}
+
+// SetTransferRoute adds r, or replaces in place the route with r.Tag; it
+// returns a copy.
+func (c *Config) SetTransferRoute(r TransferRouteConfig) *Config {
+	r.FromPeers = append([]identity.DeviceID{}, r.FromPeers...)
+	out := c.Clone()
+	if i := out.transferRouteIndex(r.Tag); i >= 0 {
+		out.Transfer.Routes[i] = r
+	} else {
+		out.Transfer.Routes = append(out.Transfer.Routes, r)
+	}
+	return out
+}
+
+// RemoveTransferRoute removes a route by tag; it returns a copy.
+func (c *Config) RemoveTransferRoute(tag string) (*Config, error) {
+	out := c.Clone()
+	i := out.transferRouteIndex(tag)
+	if i < 0 {
+		return nil, fmt.Errorf("%w: %q", ErrTransferRouteNotFound, tag)
+	}
+	out.Transfer.Routes = slices.Delete(out.Transfer.Routes, i, i+1)
+	return out, nil
+}
+
+// MatchTransferRoute returns the route for an offer tagged tag from id. ok
+// requires a trusted id that the route admits; autoAccept is false when the
+// peer's overrides deny auto-accept.
+func (c *Config) MatchTransferRoute(tag string, id identity.DeviceID) (route TransferRouteConfig, autoAccept, ok bool) {
+	i := c.transferRouteIndex(tag)
+	if tag == "" || i < 0 || !c.Permissions(id).Trusted {
+		return TransferRouteConfig{}, false, false
+	}
+	route = c.Transfer.Routes[i]
+	if !route.AllowAllTrusted && !slices.Contains(route.FromPeers, id) {
+		return TransferRouteConfig{}, false, false
+	}
+	autoAccept = route.AutoAccept
+	if p, found := c.Peer(id); found && p.Overrides != nil && p.Overrides.AutoAcceptTransfers != nil && !*p.Overrides.AutoAcceptTransfers {
+		autoAccept = false
+	}
+	return route, autoAccept, true
 }
 
 // DefaultProxyAddress is below the transport's random port range [20000,60000).
@@ -263,9 +349,7 @@ func (v *validator) services(c *Config) {
 			}
 		}
 	}
-	if d := c.Transfer.Directory; d != "" && !filepath.IsAbs(d) {
-		v.add("transfer.directory", "must be an absolute path")
-	}
+	v.transfer(c.Transfer)
 
 	if c.Proxy.Address == "" {
 		return // normalized to DefaultProxyAddress
@@ -276,6 +360,39 @@ func (v *validator) services(c *Config) {
 		v.add("proxy.address", "%v", err)
 	case !isLoopbackHost(host):
 		v.add("proxy.address", "must be a loopback address, got %q", host)
+	}
+}
+
+func (v *validator) transfer(t TransferConfig) {
+	if t.Directory != "" && !filepath.IsAbs(t.Directory) {
+		v.add("transfer.directory", "must be an absolute path")
+	}
+	tags := map[string]bool{}
+	for i, r := range t.Routes {
+		path := fmt.Sprintf("transfer.routes[%d]", i)
+		if !ValidTransferTag(r.Tag) {
+			v.add(path+".tag", "must be a-z, 0-9, '.', '_' or '-', starting with a letter or digit, max 64")
+		} else if tags[r.Tag] {
+			v.add(path+".tag", "duplicate route %q", r.Tag)
+		}
+		tags[r.Tag] = true
+		switch {
+		case !filepath.IsAbs(r.Directory):
+			v.add(path+".directory", "must be an absolute path")
+		case slices.Contains(strings.Split(filepath.ToSlash(r.Directory), "/"), ".."):
+			v.add(path+".directory", "must not contain '..'")
+		}
+		for j, id := range r.FromPeers {
+			if id.IsEmpty() {
+				v.add(fmt.Sprintf("%s.fromPeers[%d]", path, j), "empty device ID")
+			}
+		}
+	}
+	if t.KeepFinishedHours < 0 || t.KeepFinishedHours > MaxKeepFinishedHours {
+		v.add("transfer.keepFinishedHours", "must be between 0 and %d", MaxKeepFinishedHours)
+	}
+	if t.MaxFinished < 0 || t.MaxFinished > MaxMaxFinished {
+		v.add("transfer.maxFinished", "must be between 0 and %d", MaxMaxFinished)
 	}
 }
 

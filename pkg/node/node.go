@@ -83,6 +83,11 @@ type Node struct {
 	// testTransferRate caps received chunk data (bytes/s) so tests can
 	// interrupt a transfer midway. Never set outside tests.
 	testTransferRate int64
+	// testTransferKeep and testTransferSweep shorten how long finished
+	// transfers are kept and how often they are swept. Never set outside
+	// tests.
+	testTransferKeep  time.Duration
+	testTransferSweep time.Duration
 	// testDropFeatures removes these names from the hello this node sends, so
 	// tests can emulate an older peer. Never set outside tests.
 	testDropFeatures []string

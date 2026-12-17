@@ -11,9 +11,13 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/control"
+	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/transfer"
 )
 
@@ -21,6 +25,7 @@ import (
 type TransferSendParams struct {
 	Peer string `json:"peer" desc:"Peer DeviceID, short ID or name."`
 	Path string `json:"path" desc:"Absolute path of a file or directory on this device."`
+	Tag  string `json:"tag,omitempty" desc:"Label the receiver may route by (a-z, 0-9, '.', '_', '-', max 64); visible to the receiver."`
 }
 
 // TransferPullParams asks a peer to send something from one of its shares.
@@ -31,6 +36,7 @@ type TransferPullParams struct {
 	// Sources and AutoSources make it a multi-source transfer.
 	Sources     []string `json:"sources,omitempty" desc:"Additional peers holding identical content (same manifest hash): \"<peer>\" (same share reference) or \"<peer>=<share>[/<path>]\"."`
 	AutoSources bool     `json:"autoSources,omitempty" desc:"Also probe every connected trusted peer for the same share reference and use those with identical content."`
+	Tag         string   `json:"tag,omitempty" desc:"Label kept on this device's record of the pull; not sent to the sharer."`
 }
 
 // TransferSourcesParams adds sources to an incoming transfer.
@@ -44,6 +50,54 @@ type TransferSourcesParams struct {
 type TransferApproveParams struct {
 	ID        string `json:"id"`
 	Directory string `json:"directory,omitempty" desc:"Absolute destination directory; default transfer.directory."`
+}
+
+// TransferListParams filters v1.transfer.list; absent fields match everything.
+type TransferListParams struct {
+	Since     time.Time `json:"since,omitzero" desc:"Updated at or after this time (RFC 3339)."`
+	Peer      string    `json:"peer,omitempty" desc:"Peer DeviceID (also of a removed peer), short ID or name."`
+	State     []string  `json:"state,omitempty" desc:"Any of requested, offered, pending, active, waiting, completed, failed, cancelled, rejected."`
+	Direction string    `json:"direction,omitempty" enum:"in,out"`
+	Tag       string    `json:"tag,omitempty"`
+	Limit     int       `json:"limit,omitempty" desc:"Page size, 1-1000; absent or 0: no limit."`
+	Cursor    string    `json:"cursor,omitempty" desc:"ID of the previous page's last transfer."`
+}
+
+// maxListLimit is the largest page of v1.transfer.list.
+const maxListLimit = 1000
+
+var transferStates = []string{
+	transfer.StateRequested, transfer.StateOffered, transfer.StatePending, transfer.StateActive, transfer.StateWaiting,
+	transfer.StateCompleted, transfer.StateFailed, transfer.StateCancelled, transfer.StateRejected,
+}
+
+// transferFilter validates p and resolves its peer.
+func (n *Node) transferFilter(p TransferListParams) (transfer.Filter, error) {
+	f := transfer.Filter{Since: p.Since, States: p.State, Direction: p.Direction, Tag: p.Tag, Limit: p.Limit, Cursor: p.Cursor}
+	for _, s := range p.State {
+		if !slices.Contains(transferStates, s) {
+			return f, errInvalid("unknown state %q", s)
+		}
+	}
+	switch {
+	case p.Direction != "" && p.Direction != "in" && p.Direction != "out":
+		return f, errInvalid("direction must be in or out")
+	case p.Tag != "" && !config.ValidTransferTag(p.Tag):
+		return f, errInvalid("invalid tag %q", p.Tag)
+	case p.Limit < 0 || p.Limit > maxListLimit:
+		return f, errInvalid("limit must be between 1 and %d", maxListLimit)
+	}
+	if p.Peer != "" {
+		id, err := identity.ParseDeviceID(p.Peer)
+		if err != nil {
+			var ok bool
+			if id, ok = n.resolvePeer(p.Peer); !ok {
+				return f, errUnknownPeer(p.Peer)
+			}
+		}
+		f.Peer = id.String()
+	}
+	return f, nil
 }
 
 // TransferIDParams names a transfer.
@@ -95,7 +149,7 @@ func absDir(d string) error {
 }
 
 func transferMethods(n *Node) []control.Method {
-	return []control.Method{
+	return append(routeMethods(n), []control.Method{
 		control.Typed("v1.transfer.send", "Offer a file or directory to a peer; it is chunked and hashed first, and the offer is delivered when the peer is connected.", func(ctx context.Context, p TransferSendParams) (transfer.Status, error) {
 			m, err := n.transferManager()
 			if err != nil {
@@ -108,7 +162,7 @@ func transferMethods(n *Node) []control.Method {
 			if !filepath.IsAbs(p.Path) {
 				return transfer.Status{}, errInvalid("path must be absolute")
 			}
-			st, err := m.Send(id, p.Path)
+			st, err := m.SendTagged(id, p.Path, p.Tag)
 			return st, transferErr(err)
 		}),
 		control.Typed("v1.transfer.pull", "Ask a peer to send a file or directory from one of its shares; accepted automatically when it arrives.", func(ctx context.Context, p TransferPullParams) (transfer.Status, error) {
@@ -127,7 +181,7 @@ func transferMethods(n *Node) []control.Method {
 			if err != nil {
 				return transfer.Status{}, err
 			}
-			st, err := m.PullFrom(id, p.Share, p.Directory, srcs, p.AutoSources)
+			st, err := m.PullTagged(id, p.Share, p.Directory, srcs, p.AutoSources, p.Tag)
 			if err != nil {
 				return st, fail(err, control.ReasonInvalid)
 			}
@@ -148,11 +202,28 @@ func transferMethods(n *Node) []control.Method {
 			}
 			return st, nil
 		}),
-		control.Typed("v1.transfer.list", "Transfers in both directions, including finished ones (kept for a week).", func(context.Context, struct{}) ([]transfer.Status, error) {
-			if m := n.Transfers(); m != nil {
-				return m.List(), nil
+		control.Typed("v1.transfer.list", "Transfers in both directions, oldest first, including finished ones (kept for transfer.keepFinishedHours, default a week).", func(_ context.Context, p TransferListParams) ([]transfer.Status, error) {
+			f, err := n.transferFilter(p)
+			if err != nil {
+				return nil, err
 			}
-			return []transfer.Status{}, nil
+			m := n.Transfers()
+			if m == nil {
+				return []transfer.Status{}, nil
+			}
+			l, err := m.Query(f)
+			return l, transferErr(err)
+		}),
+		control.Typed("v1.transfer.get", "One transfer by ID.", func(_ context.Context, p TransferIDParams) (transfer.Status, error) {
+			m, err := n.transferManager()
+			if err != nil {
+				return transfer.Status{}, err
+			}
+			st, ok := m.Get(p.ID)
+			if !ok {
+				return st, transferErr(transfer.ErrNotFound)
+			}
+			return st, nil
 		}),
 		control.Typed("v1.transfer.approve", "Accept a pending incoming transfer.", func(ctx context.Context, p TransferApproveParams) (transfer.Status, error) {
 			m, err := n.transferManager()
@@ -181,5 +252,5 @@ func transferMethods(n *Node) []control.Method {
 			st, err := m.Cancel(p.ID)
 			return st, transferErr(err)
 		}),
-	}
+	}...)
 }

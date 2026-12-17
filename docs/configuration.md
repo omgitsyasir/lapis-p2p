@@ -138,6 +138,29 @@ Names are DNS labels, ranges span at most 256 ports, and `mode: "datagram"` requ
 |---|---|
 | `shares[]` | `{name, path (absolute), allow: [DeviceID], allowAllTrusted}`: what peers may pull, and what this device serves as a multi-source seed |
 | `transfer.directory` | `""` = `<state dir>/received`; absolute when set |
+| `transfer.routes[]` | `{tag, directory (absolute, no `..`), autoAccept?, fromPeers: [DeviceID], allowAllTrusted?}` (default `[]`): a tagged offer from one of these trusted peers is saved in `directory`. The sender chooses the tag; a route only selects the directory and, with `autoAccept`, skips approval (not for a peer with `overrides.autoAcceptTransfers: false`). `allowAllTrusted` with `autoAccept` also admits restricted, introduced peers. A directory in the profile's own files is ignored |
+| `transfer.keepFinishedHours` | `168` (1-87600; 0 = default): how long completed, failed, cancelled and rejected transfers are remembered |
+| `transfer.maxFinished` | `10000` (1-1000000; 0 = default): most finished transfers remembered, oldest forgotten first. A received transfer that was completed, rejected or cancelled and whose sender has not been told yet expires by age only and is not counted |
+
+**Tags and routes.** A sender may tag a transfer. The tag is its own claim, not a permission: any trusted peer can
+send any tag. A route applies only to a new pushed offer whose tag it names, from a peer that is trusted and listed
+in `fromPeers` (or any trusted peer with `allowAllTrusted`). It is evaluated once, when the offer arrives: editing
+or removing a route does not move offers already pending, and pulls are never routed. Without `autoAccept` the offer
+waits for approval and `approve` without `--dir` saves it in the route directory; an explicit `--dir` wins. A peer
+with `overrides.autoAcceptTransfers: false` is never auto-accepted by a route. `allowAllTrusted` together with
+`autoAccept` lets every trusted peer, restricted peers added by an introducer included, write into the directory
+without asking.
+
+A route directory may not be, contain or lie inside the profile's config or state directory (except below
+`<state dir>/received`). `v1.transfer.routes.set` and `transfers routes set` refuse it; a route written another way
+(`config set`, editing the file) is ignored with a warning and the offer is handled as if there were no route. As with
+`transfer.directory`, symbolic links (and Windows junctions) that already exist inside a route directory are followed
+when files are written: do not point a route at a directory that holds links you would not want written through.
+
+**Retention.** Completed, failed, cancelled and rejected transfers are forgotten after `transfer.keepFinishedHours`,
+and the oldest ones beyond `transfer.maxFinished` earlier. The sweep runs at start and every 10 minutes, without a
+restart. Unfinished transfers are never removed, and received files stay where they are. A forgotten transfer is
+`not-found` to `transfers get`, and its id can no longer be used as a list cursor.
 
 ### App messages
 
