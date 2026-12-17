@@ -116,6 +116,7 @@ func (c *PeersAddCmd) Run(app *App) error {
 
 type PeersRemoveCmd struct {
 	DeviceID string `arg:"" name:"device-id"`
+	IfRole   string `name:"if-role" help:"Remove only if the peer has this role (restricted, full or admin)."`
 }
 
 func (c *PeersRemoveCmd) Run(app *App) error {
@@ -123,8 +124,9 @@ func (c *PeersRemoveCmd) Run(app *App) error {
 	if err != nil {
 		return err
 	}
-	err = peersEdit(app, "v1.peers.remove", node.PeerParams{DeviceID: id}, nil, func(cfg *config.Config) (*config.Config, error) {
-		return cfg.RemovePeer(id)
+	params := node.PeerRemoveParams{DeviceID: id, IfRole: c.IfRole}
+	err = peersEdit(app, "v1.peers.remove", params, nil, func(cfg *config.Config) (*config.Config, error) {
+		return cfg.RemovePeerIfRole(id, c.IfRole)
 	})
 	if err != nil {
 		return err
@@ -154,9 +156,14 @@ func selfID(app *App) identity.DeviceID {
 }
 
 // peersEdit is editProfile with a typed RPC result and every rejected offline
-// edit reported as invalid input (exit code 8).
+// edit reported as invalid input (exit code 8), except a role mismatch, which
+// is reported as the daemon does.
 func peersEdit(app *App, method string, params, result any, edit func(*config.Config) (*config.Config, error)) error {
 	_, err := editProfile(app, method, params, result, "", func(err error) error {
+		var role *config.RoleMismatchError
+		if errors.As(err, &role) {
+			return node.EditError(err, "")
+		}
 		return &exitErr{code: ExitInvalidConfig, kind: "invalid", err: err}
 	}, edit)
 	return err

@@ -280,13 +280,17 @@ func (n *Node) commit(ctx context.Context, c *config.Config, source string) (str
 	old := n.cfg.Peers // n.cfg is replaced, never modified in place
 	n.cfg, n.cfgVersion = c.Clone(), version
 	n.snap.Store(n.cfg)
+	dropQueued := func() {}
 	if n.net != nil {
 		n.net.apply(n.cfg)
+		// After apply: the peers are untrusted, so no new message can queue.
+		dropQueued = n.net.appmsg.DropPeers(removedPeers(old, n.cfg.Peers))
 	}
 	n.bus.Publish(events.ConfigChanged, events.ConfigChangedData{Source: source, Version: version})
 	for _, e := range peerChanges(old, n.cfg.Peers, source) {
 		n.bus.Publish(e.typ, e.data)
 	}
+	dropQueued()
 	return version, nil
 }
 

@@ -58,7 +58,7 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   | `v1.events.subscribe` / `unsubscribe` | `{types?, buffer?}` | then `v1.event` notifications |
   | `v1.peers.list` / `add` / `remove` / `ping` | `add {deviceId, name?, addresses?, autoAccept?, ifVersion?}`; `remove {deviceId, ifVersion?}`; `ping {deviceId}` | `peers.Status` (`add` + `configVersion`); `remove` `{ok, configVersion}` |
   | `v1.discovery.lan` / `v1.discovery.global` | – | cache / server state |
-  | `v1.pair.start` | `{mode: "code"\|"invite", ttlSeconds?}` | session (code or invite) |
+  | `v1.pair.start` | `{mode: "code"\|"invite", ttlSeconds?, maxBytes?}` | session (code or invite) |
   | `v1.pair.accept` | `{code, name?}` (short code or invite URI) | the new peer's status; `-32004` on wrong code |
   | `v1.pair.list` / `v1.pair.cancel` | – / `{sessionId}` | |
   | `v1.services.list` | – | `{exposed: [ServiceConfig], available: [{deviceId, name?, services: [{name, protocols, port, count}]}], forwards: [ForwardStatus]}` |
@@ -104,6 +104,18 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
 
   v0.2.0 adds (A1): `peers.Status` gained `features?` (wire features from the peer's hello, absent while
   disconnected or for v0.1.0 peers); `peer.connected` gained `features?`. Additive; no schema version bump.
+
+  v0.2.0 adds (A4): `peers.Status` gained `lastSeenAt?` (RFC 3339 UTC; set on connect, every 5 minutes while
+  connected and on disconnect) and `lastAddress?` (`host:port`; relayed: the relay's); `peer.disconnected` gained
+  `lastSeenAt`. State file `<state>/peers-seen.json`. Go: `peers.Options.SeenFile/SeenRefresh`. Additive.
+
+  v0.2.0 adds (A11): queued app messages of a removed peer are dropped with `app.expired` reason `peer removed`
+  (a send under way fails `unknown-peer`); `v1.pair.start` gained `maxBytes?` (invite mode; 0 = no limit);
+  `v1.peers.remove` gained `ifRole?` (`restricted`/`full`/`admin`, checked under the edit lock after
+  `ifVersion`); reasons `role-mismatch` (-32002, `data.currentRole`) and `invite-too-large` (-32003,
+  `data.minBytes`). CLI: `pair --max-bytes`, `peers remove --if-role`. Go: `lapis.StartPairingLimited`,
+  `lapis.RemovePeerIfRole`, `pairing.Manager.StartLimited`, `config.RemovePeerIfRole`, `appmsg.DropPeers`;
+  `appmsg.Peers` gained `IsTrusted`. Additive on the wire and in the RPC.
 
   v0.2.0 adds (A2a, §8.10): `v1.app.send {peer, topic, data, connectTimeoutSeconds?}` -> `{id, state: "delivered"}`;
   `v1.app.topics.set {topic, allow?, allowAllTrusted?, roles?}` -> the stored `config.AppTopicConfig`;

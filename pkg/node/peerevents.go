@@ -51,6 +51,21 @@ func peerChanges(old, next []config.PeerConfig, source string) []peerEvent {
 	return append(out, updated...)
 }
 
+// removedPeers returns the IDs that are in old but no longer in next.
+func removedPeers(old, next []config.PeerConfig) []identity.DeviceID {
+	kept := make(map[identity.DeviceID]bool, len(next))
+	for _, p := range next {
+		kept[p.DeviceID] = true
+	}
+	var out []identity.DeviceID
+	for _, p := range old {
+		if !kept[p.DeviceID] {
+			out = append(out, p.DeviceID)
+		}
+	}
+	return out
+}
+
 // peerUpdate reports how a peer's settings changed. The payload shares no
 // memory with the config, so subscribers cannot modify it.
 func peerUpdate(o, p config.PeerConfig) (events.PeerUpdatedData, bool) {

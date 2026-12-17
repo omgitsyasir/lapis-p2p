@@ -31,6 +31,8 @@ func mapError(err error) *control.Error {
 	var unsupported *peers.UnsupportedError
 	var field *config.FieldError
 	var stale *config.VersionMismatchError
+	var role *config.RoleMismatchError
+	var tooLarge *pairing.InviteTooLargeError
 	reason := ""
 	switch {
 	case errors.Is(err, capabilities.ErrNotCompiled):
@@ -96,6 +98,10 @@ func mapError(err error) *control.Error {
 		reason = control.ReasonNotFound
 	case errors.As(err, &stale):
 		return control.ReasonError(control.ReasonVersionMismatch, "%v", err).WithData("currentVersion", stale.Current).WithCause(err)
+	case errors.As(err, &role):
+		return control.ReasonError(control.ReasonRoleMismatch, "%v", err).WithData("currentRole", role.Current).WithCause(err)
+	case errors.As(err, &tooLarge):
+		return control.ReasonError(control.ReasonInviteTooLarge, "%v", err).WithData("minBytes", tooLarge.MinBytes).WithCause(err)
 	case errors.As(err, &field):
 		reason = control.ReasonInvalid
 	case netutil.IsAddrInUse(err):

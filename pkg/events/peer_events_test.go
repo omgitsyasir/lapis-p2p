@@ -46,6 +46,47 @@ func TestPeerLifecycleSubscriptionFilters(t *testing.T) {
 	}
 }
 
+func TestPeerDisconnectedSchemaHasLastSeenAt(t *testing.T) {
+	raw, err := json.Marshal(JSONSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		OneOf []struct {
+			Properties struct {
+				Type struct {
+					Const Type `json:"const"`
+				} `json:"type"`
+				Data struct {
+					Properties map[string]struct {
+						Format      string `json:"format"`
+						Description string `json:"description"`
+					} `json:"properties"`
+					Required []string `json:"required"`
+				} `json:"data"`
+			} `json:"properties"`
+		} `json:"oneOf"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range schema.OneOf {
+		if v.Properties.Type.Const != PeerDisconnected {
+			continue
+		}
+		data := v.Properties.Data
+		p := data.Properties["lastSeenAt"]
+		if p.Format != "date-time" || !strings.Contains(p.Description, "RFC 3339") {
+			t.Fatalf("lastSeenAt = %+v", p)
+		}
+		if !slices.Contains(data.Required, "lastSeenAt") {
+			t.Fatalf("required = %v", data.Required)
+		}
+		return
+	}
+	t.Fatal("no peer.disconnected variant")
+}
+
 func TestPeerLifecycleSchema(t *testing.T) {
 	raw, err := json.Marshal(JSONSchema())
 	if err != nil {

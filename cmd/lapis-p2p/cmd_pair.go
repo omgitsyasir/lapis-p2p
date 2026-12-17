@@ -27,9 +27,10 @@ import (
 // PairCmd opens a pairing session on this device and, unless --no-wait,
 // waits for the other device to accept it.
 type PairCmd struct {
-	Invite bool          `help:"Create a lapis://pair invite (works across the internet) instead of a LAN short code."`
-	TTL    time.Duration `name:"ttl" default:"10m" help:"How long the code or invite stays valid."`
-	NoWait bool          `help:"Print the code or invite and return; watch pair.* events for the outcome."`
+	Invite   bool          `help:"Create a lapis://pair invite (works across the internet) instead of a LAN short code."`
+	TTL      time.Duration `name:"ttl" default:"10m" help:"How long the code or invite stays valid."`
+	NoWait   bool          `help:"Print the code or invite and return; watch pair.* events for the outcome."`
+	MaxBytes int           `name:"max-bytes" help:"With --invite: longest allowed URI in bytes; addresses are dropped to fit."`
 }
 
 func (c *PairCmd) Run(app *App) error {
@@ -52,7 +53,7 @@ func (c *PairCmd) Run(app *App) error {
 		mode = pairing.ModeInvite
 	}
 	var info pairing.Info
-	if err := cl.Call(ctx, "v1.pair.start", node.PairStartParams{Mode: mode, TTLSeconds: int(c.TTL.Seconds())}, &info); err != nil {
+	if err := cl.Call(ctx, "v1.pair.start", node.PairStartParams{Mode: mode, TTLSeconds: int(c.TTL.Seconds()), MaxBytes: c.MaxBytes}, &info); err != nil {
 		return err
 	}
 	if c.NoWait {

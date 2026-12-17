@@ -106,6 +106,7 @@ type ServicesList struct {
 type PairStartParams struct {
 	Mode       string `json:"mode" enum:"code,invite" desc:"code: short code for the LAN; invite: lapis://pair URI usable anywhere."`
 	TTLSeconds int    `json:"ttlSeconds,omitempty" desc:"Session lifetime; default 600."`
+	MaxBytes   int    `json:"maxBytes,omitempty" desc:"Invite mode: longest allowed URI in bytes; addresses are dropped by priority. 0 = no limit."`
 }
 
 // PairAcceptParams pairs with the device that issued a code or invite.
@@ -197,6 +198,7 @@ type PeerParams struct {
 // PeerRemoveParams are the parameters of v1.peers.remove.
 type PeerRemoveParams struct {
 	DeviceID identity.DeviceID `json:"deviceId"`
+	IfRole   string            `json:"ifRole,omitempty" enum:"restricted,full,admin" desc:"Remove only if the peer's effective role is this."`
 	ConfigCAS
 }
 
@@ -278,7 +280,7 @@ func newMux(n *Node) *control.Mux {
 			return n.peerEdited(p.DeviceID, version), nil
 		}),
 		control.Typed("v1.peers.remove", "Stop trusting a peer and drop its connection.", func(ctx context.Context, p PeerRemoveParams) (EditOK, error) {
-			return n.editOK(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) { return c.RemovePeer(p.DeviceID) })
+			return n.editOK(ctx, p.IfVersion, func(c *config.Config) (*config.Config, error) { return c.RemovePeerIfRole(p.DeviceID, p.IfRole) })
 		}),
 		control.Typed("v1.peers.ping", "Measure round-trip time to a connected peer over its control stream.", func(ctx context.Context, p PeerParams) (PingResult, error) {
 			m := n.Peers()
@@ -305,7 +307,10 @@ func newMux(n *Node) *control.Mux {
 			if p.TTLSeconds < 0 || p.TTLSeconds > 7*24*3600 {
 				return pairing.Info{}, errInvalid("ttlSeconds must be between 0 and 604800")
 			}
-			info, err := m.Start(p.Mode, time.Duration(p.TTLSeconds)*time.Second)
+			if p.MaxBytes < 0 {
+				return pairing.Info{}, errInvalid("maxBytes must not be negative")
+			}
+			info, err := m.StartLimited(p.Mode, time.Duration(p.TTLSeconds)*time.Second, p.MaxBytes)
 			if err != nil {
 				return info, fail(err, control.ReasonInvalid)
 			}

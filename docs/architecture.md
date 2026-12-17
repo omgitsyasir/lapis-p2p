@@ -115,6 +115,13 @@ Every endpoint list is **empty by default**; nothing talks to third-party infras
 Candidates are tried by rank, then LAN before WAN; failures back off from 1 s to 2 min with jitter, and a
 discovery hit resets the backoff.
 
+**Presence.** The daemon records when and where each peer was last seen (on connect, every 5 minutes while
+connected, on disconnect) in `<state dir>/peers-seen.json`, readable by the owner only. The value can therefore lag
+while a peer is connected; the connection state is the liveness signal. The file holds IP addresses, is never sent
+to peers as such, and a peer's record is deleted when the peer is removed (a re-added peer starts with none). The
+values (`lastSeenAt`, `lastAddress`) are part of `v1.peers.list`, so local control clients and remote admins can
+read them. The file is not part of the config, and nothing reads it while no daemon runs.
+
 ## Pairing
 
 Pairing makes two devices trust each other without copying DeviceIDs by hand.
@@ -126,7 +133,11 @@ Pairing makes two devices trust each other without copying DeviceIDs by hand.
 - **LAN short code** `RRRR-XXXX-XXXX`: a 4-digit room plus a 40-bit secret. Only a hash of the room is
   broadcast (the beacon speeds up to 2 s while a session is open).
 - **Invite URI** `lapis://pair?v=1&id=…&k=…&s=…&a=…`: single use, works across the internet with no server; the
-  joining device pins `id` in TLS.
+  joining device pins `id` in TLS. A host can cap the URI length (`maxBytes`, `pair --max-bytes`; a parent that
+  embeds the invite in its own link typically uses 2048). Addresses are then kept by priority, one of each class
+  before a second of any: relay; QUIC public IPv4, private IPv4, public IPv6; TCP public IPv4, private IPv4,
+  public IPv6; other QUIC; other TCP (ULA, CGNAT, link-local, loopback, host names). The device name is dropped
+  only if no address fits with it; the ID, session and secret are never changed.
 - Sessions are single use, expire (default 10 min, max 7 days) and end after 3 wrong attempts. New peers are
   always `restricted`.
 
@@ -303,11 +314,15 @@ without the feature (`peer-unsupported`) are still errors.
   ordered against the queue and can arrive first.
 - **End.** Each queued message ends with exactly one event on the sender: `app.delivered`, or `app.expired` with
   `reason` `expired` (the TTL, `ttlSeconds`, default 24 hours, at most 7 days, ran out), `cancelled`
-  (`v1.app.cancel`) or `topic not available` (the peer refused it; not retried). A message cancelled or expired
-  while it is being sent may still arrive. Removing a peer does not remove its queued messages; cancel them or
-  let them expire. An `invalid message` answer (a receiver with stricter limits) is retried until the TTL and
-  holds back later messages of that topic. If the queue file cannot be written while a message expires or is
-  removed, a restart can report or send it again.
+  (`v1.app.cancel`), `topic not available` (the peer refused it; not retried) or `peer removed`. A message
+  cancelled or expired while it is being sent may still arrive.
+- **Removal.** Removing a peer, by any config edit, deletes its queued messages from memory and disk; a send
+  still under way fails with `unknown-peer` instead of queueing, even if the peer is added again meanwhile. A
+  peer removed by editing the config while the daemon is stopped has its queue deleted at the next start; if it
+  is removed and added again in that time, the daemon sees no change and keeps the queue.
+- **Edge cases.** An `invalid message` answer (a receiver with stricter limits) is retried until the TTL and holds
+  back later messages of that topic. If the queue file cannot be written while a message expires or is removed, a
+  restart can report or send it again.
 - **At least once.** If an acknowledgement is lost, the message is sent again under the same id. The receiver
   drops repeats for 10 minutes (1024 ids per peer, in memory); a later retry or a receiver restart can deliver it
   twice, so receivers should be idempotent.

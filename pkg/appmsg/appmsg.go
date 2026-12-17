@@ -56,6 +56,9 @@ type Peers interface {
 	HandleControl(typ string, h peers.ControlHandler)
 	// Wake resets the peer's dial backoff.
 	Wake(id identity.DeviceID)
+	// IsTrusted reports whether the peer is configured. It is called with the
+	// queue lock held, so it must not call back into this package.
+	IsTrusted(id identity.DeviceID) bool
 }
 
 // Options configures a Manager.
@@ -105,6 +108,10 @@ type Manager struct {
 
 	qmu   sync.Mutex // the queue and its files; see queue.go
 	queue map[identity.DeviceID][]queued
+	// removals counts DropPeers per peer: a send that started before a
+	// removal must not queue afterwards, even if the peer was added again.
+	removals map[identity.DeviceID]uint64
+	orphans  []orphan // loaded for unconfigured peers; the first sweep reports them
 
 	rxMu  sync.Mutex // check + publish + record of a received message is atomic
 	seen  map[identity.DeviceID]*seenSet
@@ -141,6 +148,7 @@ func New(opts Options) *Manager {
 		pending:  map[string]*pendingAck{},
 		flushing: map[identity.DeviceID]bool{},
 		queue:    map[identity.DeviceID][]queued{},
+		removals: map[identity.DeviceID]uint64{},
 		seen:     map[identity.DeviceID]*seenSet{},
 		limit:    newLimiter(opts.Now),
 	}

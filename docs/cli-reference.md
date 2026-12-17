@@ -35,7 +35,7 @@ a lock file).
 | with `--home H` | `H/<profile>/`, state in `state/`, socket `control.sock` | same layout |
 
 Files: `config.json`, `cert.pem`, `key.pem`, `api-token`, `daemon.lock`, `state/app-queue/<DeviceID>.json`
-(queued app messages) and `state/http-address` while the
+(queued app messages), `state/peers-seen.json` (when each peer was last seen) and `state/http-address` while the
 HTTP API runs. `lapis-p2p config path` prints the config location.
 
 ## Commands
@@ -97,8 +97,8 @@ lapis-p2p config set device.name Server --if-version <V> --json
 |---|---|
 | `peers [list]` | Trusted peers with state, transport, remote address, RTT; `--json` also lists the peer's wire `features` |
 | `peers add <device-id> [--name] [--addr URL …] [--no-discovery] [--auto-accept]` | Trust a peer (both sides must add each other) |
-| `peers remove <device-id>` | Stop trusting a peer |
-| `pair [--invite] [--ttl 10m] [--no-wait]` | Open a pairing session: LAN short code, or invite URI with `--invite` |
+| `peers remove <device-id> [--if-role R]` | Stop trusting a peer (with `--if-role`, only if that is its role) and drop its queued app messages |
+| `pair [--invite] [--ttl 10m] [--no-wait] [--max-bytes N]` | Open a pairing session: LAN short code, or invite URI with `--invite` (at most N bytes with `--max-bytes`) |
 | `accept <code-or-invite> [--name NAME]` | Pair with a device that ran `pair` |
 | `peer role <peer> restricted\|full\|admin` | Set a peer's role (admin can only be granted locally) |
 | `peer set <peer> [--name] [--[no-]introducer] [--[no-]auto-accept] [--override NAME=true\|false\|default …]` | Name, introducer flag, auto-accept and overrides (also pins an introduced peer) |
@@ -201,6 +201,12 @@ Paired with Home Server (LB7ITFU-…). It is now a trusted peer.
 
 Across the internet use `lapis-p2p pair --invite --ttl 30m` and pass the `lapis://pair?…` URI over a channel
 you trust.
+
+**Method parameters.** `v1.pair.start` takes `maxBytes?` (invite mode: the longest allowed URI in bytes; 0 or
+absent is no limit, negative is `invalid`). Addresses are dropped by priority until the URI fits; if not even one
+fits, the call fails with `invite-too-large` and no session is opened. `v1.peers.remove` takes `ifRole?`
+(`restricted`, `full` or `admin`): the peer is removed only if that is its effective role, otherwise
+`role-mismatch`.
 
 **Expose and connect:**
 
@@ -363,6 +369,12 @@ topic edits and `v1.exit.use` take the same `ifVersion` and add `configVersion` 
 names announced in the peer's hello; it is absent while the peer is disconnected or for v0.1.0 peers. Gate new
 peer-to-peer functionality on it, not on `remoteVersion`.
 
+**Presence.** The same results carry `lastSeenAt?` (RFC 3339, UTC) and `lastAddress?` (`host:port` of that
+connection; relayed: the relay's address; not a dialable URL). They are recorded on connect, every 5 minutes while
+connected and on disconnect, so they can lag by up to 5 minutes; `state` says whether the peer is connected now.
+Absent if the peer was never seen. They survive restarts, are deleted when the peer is removed, never change the
+config, and are not filled in without a running daemon (offline `peers list`).
+
 Error codes: `-32700` parse, `-32600` invalid request, `-32601` method not found, `-32602` invalid params,
 `-32603` internal, `-32001` not compiled, `-32002` conflict, `-32003` unavailable, `-32004` auth failed,
 `-32005` forbidden.
@@ -387,6 +399,7 @@ to the code. Parse, invalid-request and method-not-found errors happen before a 
 | `peer-not-connected` | -32003 | The peer is trusted but has no live connection (after any connect wait). |
 | `peer-unsupported` | -32003 | The connected peer did not announce the wire feature; `data.feature` names it. |
 | `lan-disabled` | -32003 | LAN discovery is off, so short codes cannot be used; use an invite. |
+| `invite-too-large` | -32003 | Not even one address fits into the invite within `maxBytes`; `data.minBytes` is the smallest limit that works. |
 | `no-addresses` | -32003 | This device has no reachable address to put in an invite. |
 | `unsupported-transport` | -32003 | The method needs a persistent connection (event subscriptions over `POST /v1/rpc`) or an event bus. |
 | `address-in-use` | -32002 | A socket could not be bound because the address or port is in use (EADDRINUSE on Unix, WSAEADDRINUSE on Windows). |
@@ -394,6 +407,7 @@ to the code. Parse, invalid-request and method-not-found errors happen before a 
 | `wrong-state` | -32002 | The object exists but its current state does not allow the operation (for example approving a finished transfer). |
 | `already-paired` | -32002 | This device already trusts the device that issued the invite. |
 | `already-subscribed` | -32002 | The connection already has an event subscription. |
+| `role-mismatch` | -32002 | The peer does not have the role given in `ifRole`; `data.currentRole` is its effective role. |
 | `exists` | -32002 | An object with this name already exists, e.g. `v1.shares.add` without `replace`. |
 | `version-mismatch` | -32002 | The config changed since the version given in `ifVersion`; `data.currentVersion` is the current one. |
 | `wrong-code` | -32004 | The pairing code or invite secret is wrong. |
@@ -440,6 +454,8 @@ Envelope `{seq, time, type, data}`; `seq` grows by one per event, and a slow sub
 | host modules | `host.denied`, `admin.request`, `circuit.opened`, `circuit.closed` |
 | app messages | `app.message`, `app.denied`, `app.delivered`, `app.expired` |
 
+`peer.disconnected {deviceId, reason, lastSeenAt}` carries the time of the disconnect (RFC 3339, UTC).
+
 `daemon.started` carries `listenAddresses` (the bound listeners) and, when any listener could not bind as
 configured, `listenErrors` (same shape as in `v1.status`: `{address, reason, message, fallback?}`).
 
@@ -469,5 +485,5 @@ authenticated connection; `data` is the sender's JSON, compact and uninterpreted
 `app.denied {deviceId, topic}` is a message refused because the topic is unknown or not allowed for that peer.
 `app.delivered {id, deviceId, topic}` reports that a message this device sent was acknowledged.
 `app.expired {id, deviceId, topic, reason}` reports a queued message dropped undelivered (`reason`: `expired`,
-`cancelled` or `topic not available`). All four carry a topic, so `topics` filters on them.
+`cancelled`, `topic not available` or `peer removed`). All four carry a topic, so `topics` filters on them.
 `v1.events.subscribe` / `lapis-p2p events --topic` constrain only these types.

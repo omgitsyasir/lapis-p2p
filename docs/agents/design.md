@@ -78,6 +78,9 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   `pairing.HandleInbound`, never to the peer manager. On success the peer is persisted (`addPairedPeer`,
   merging with an existing entry; addresses `["dynamic", …addresses that worked]`) and the pairing connection
   is handed to the peer manager.
+- **Size cap** (A11): `fitInvite` only drops `a` (by class priority, round robin, original order kept) and, if no
+  single address fits with it, `n`; never `id`, `k` or `s`. It runs before the session is registered.
+  `ifRole` on `v1.peers.remove` is a precondition, not authorization.
 
 ### 8.4 Transfer (milestone 6, `pkg/transfer`, core)
 - **Chunking:** FastCDC with normalized chunking level 2, **64 KiB / 256 KiB / 1 MiB** min/avg/max (the
@@ -157,6 +160,11 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
 - Connection setup: the dialer opens the control stream and both sides exchange a JSON `hello`
   (`deviceName`, `version`, `tier`, `features?`) with a 10s handshake timeout. Control messages are uint32-length-prefixed
   JSON `{type, id, data}` (max 1 MiB). Packet-stream frames are uint16-length-prefixed.
+- **Presence (v0.2.0, A4).** `pkg/peers/seen.go`: `<state>/peers-seen.json`
+  `{"v":1,"peers":{id:{lastSeenAt,lastAddress}}}`, 0600, atomic; disposable (unreadable or unknown version: warn and
+  start empty). Recorded on attach (saved before `peer.connected`), every 5 min per live connection, on detach and at
+  shutdown. `SetPeers` only deletes records and marks them dirty (it runs under `node.mu`); `Run` writes. Lock order
+  `seenMu` then `mu`, snapshot taken inside `seenMu`. Status shows the recorded value even while connected.
 - **Peer features (v0.2.0, A1).** The hello carries `features`: sorted wire-feature names, the same names as
   `v1.capabilities` features. There is **no separate features control message**: they are known the moment the
   connection attaches. The receiver sanitizes them (`transport.CleanFeatures`: names `[a-z0-9][a-z0-9.-]{0,63}`,
@@ -440,7 +448,12 @@ format or reason.
     (a kick during a pass runs one more), 25 ms between sends. Order is per (peer, topic): `no receiver` or
     `invalid message` blocks that topic for the pass; `topic not available` drops the message; rate limit, no ack
     or a lost connection end the pass.
-  - *Ending:* exactly one of `app.delivered` or `app.expired` (`expired`, `cancelled`, `topic not available`).
+  - *Ending:* exactly one of `app.delivered` or `app.expired` (`expired`, `cancelled`, `topic not available`,
+    `peer removed`).
+  - *Removal* (A11): `commit` calls `DropPeers` after `apply` (peers already untrusted) and publishes after the
+    peer events. `enqueue` checks, under `qmu`, the per-peer removal count taken when the send began and
+    `Peers.IsTrusted`. Lock order: node `mu` -> `qmu` -> peer manager `mu`. `load` deletes the queue files of
+    unconfigured peers; `startNetwork` applies edits made while the network was starting.
     A message cancelled or expired while in flight may still arrive and gets no `app.delivered`. Expired messages
     found at load are reported by the first 1 s sweep, not at load.
   - *Locks:* `qmu` = queue and files; `mu` = flusher bookkeeping, never held during I/O, so `OnConnected` never

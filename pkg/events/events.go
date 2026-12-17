@@ -176,8 +176,9 @@ type PeerConnectedData struct {
 
 // PeerDisconnectedData is the payload of PeerDisconnected.
 type PeerDisconnectedData struct {
-	DeviceID string `json:"deviceId"`
-	Reason   string `json:"reason"`
+	DeviceID   string    `json:"deviceId"`
+	Reason     string    `json:"reason"`
+	LastSeenAt time.Time `json:"lastSeenAt" desc:"RFC 3339 UTC time of the disconnect."`
 }
 
 // PeerRejectedData is the payload of PeerRejected: a device that is not
@@ -528,7 +529,7 @@ type AppExpiredData struct {
 	ID       string `json:"id" desc:"Message ID returned by v1.app.send."`
 	DeviceID string `json:"deviceId" desc:"The destination peer."`
 	Topic    string `json:"topic"`
-	Reason   string `json:"reason" desc:"expired, cancelled or 'topic not available'; more values may be added."`
+	Reason   string `json:"reason" desc:"expired, cancelled, 'topic not available' or 'peer removed'; more values may be added."`
 }
 
 // EventTopic implements TopicEvent.

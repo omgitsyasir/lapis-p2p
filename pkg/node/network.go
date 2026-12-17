@@ -107,6 +107,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		Self:          n.DeviceID(),
 		Peers:         cfg.Peers,
 		Bus:           n.bus,
+		SeenFile:      filepath.Join(n.paths.StateDir, "peers-seen.json"),
 		Logger:        n.logger.With("component", "peers"),
 		Lookup:        lookup,
 		PunchAddrs:    func() []string { return nw.nat.PunchAddrs() },
@@ -340,9 +341,14 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 	wg.Go(func() { tr.Serve(ctx, handleInbound) })
 	wg.Go(func() { nw.peers.Run(ctx) })
 
+	// The control socket already serves: apply what was edited since cfg was
+	// read, which commit could not do while n.net was nil.
 	n.mu.Lock()
 	n.net = nw
+	nw.apply(n.cfg)
+	dropQueued := nw.appmsg.DropPeers(removedPeers(cfg.Peers, n.cfg.Peers))
 	n.mu.Unlock()
+	dropQueued()
 	return nw, nil
 }
 

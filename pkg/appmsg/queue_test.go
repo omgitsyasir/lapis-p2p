@@ -21,6 +21,7 @@ import (
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
+	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
 )
 
 // atomicClock is a settable clock that flushers may read concurrently.
@@ -468,5 +469,200 @@ func TestQueueFlushAndShutdown(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(dir, peer.String()+".json"))
 	if err != nil || !strings.Contains(string(raw), ids[5]) {
 		t.Fatalf("queue file after stop: %s, %v", raw, err)
+	}
+}
+
+// expiredBy returns the reason of each app.expired on sub by message ID and
+// fails on a second event for one ID or on any app.delivered.
+func expiredBy(t *testing.T, sub *events.Subscription) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, e := range drain(sub) {
+		switch d := e.Data.(type) {
+		case events.AppExpiredData:
+			if _, dup := out[d.ID]; dup {
+				t.Errorf("second app.expired for %s", d.ID)
+			}
+			out[d.ID] = d.Reason
+		case events.AppDeliveredData:
+			t.Errorf("app.delivered for %s", d.ID)
+		}
+	}
+	return out
+}
+
+func noQueueFile(t *testing.T, dir string, peer identity.DeviceID) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(dir, peer.String()+".json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("queue file of a removed peer: %v", err)
+	}
+}
+
+func TestQueueDropPeers(t *testing.T) {
+	dir := t.TempDir()
+	bus := events.NewBus()
+	sub := bus.Subscribe(64)
+	fp := &fakePeers{}
+	m := queueManager(t, Options{Peers: fp, StateDir: dir, Bus: bus, SendPace: time.Millisecond})
+	a, b := testID(t), testID(t)
+	l := &ackLink{fakeLink: newFakeLink(a), m: m}
+	online := connectable(m, l)
+	a1 := mustQueue(t, m, a, "t.a", `1`, 0)
+	b1 := mustQueue(t, m, b, "t.a", `2`, 0)
+	a2 := mustQueue(t, m, a, "t.b", `3`, 0)
+
+	// The first message of a is in flight when a is removed, and is then
+	// acknowledged.
+	var publish func()
+	l.answer = func(string) *reply {
+		fp.setTrusted(a, false)
+		publish = m.DropPeers([]identity.DeviceID{a})
+		return &reply{ack: true}
+	}
+	m.wg.Wait() // the flushers started by queueing found no connection
+	online.Store(true)
+	m.kick(a)
+	m.wg.Wait()
+
+	if got := l.ids(); !slices.Equal(got, []string{a1}) {
+		t.Fatalf("sent %v, want only the in-flight one", got)
+	}
+	if got := pendingIDs(m, identity.EmptyDeviceID); !slices.Equal(got, []string{b1}) {
+		t.Fatalf("pending %v, want %v", got, b1)
+	}
+	noQueueFile(t, dir, a)
+	if got := expiredBy(t, sub); len(got) != 0 {
+		t.Fatalf("events before publish: %v", got)
+	}
+	publish()
+	got := expiredBy(t, sub)
+	if len(got) != 2 || got[a1] != ExpiredPeerRemoved || got[a2] != "peer removed" {
+		t.Fatalf("app.expired: %v", got)
+	}
+	m.DropPeers(nil)()
+	m.DropPeers([]identity.DeviceID{a})()
+	if got := expiredBy(t, sub); len(got) != 0 {
+		t.Fatalf("events for an empty queue: %v", got)
+	}
+}
+
+func TestQueueSendRacingRemoval(t *testing.T) {
+	type setup struct {
+		m    *Manager
+		fp   *fakePeers
+		peer identity.DeviceID
+		dir  string
+	}
+	start := func(t *testing.T) setup {
+		s := setup{fp: &fakePeers{}, peer: testID(t), dir: t.TempDir()}
+		s.m = queueManager(t, Options{Peers: s.fp, StateDir: s.dir, AckTimeout: 20 * time.Millisecond})
+		return s
+	}
+	remove := func(s setup) {
+		s.fp.setTrusted(s.peer, false)
+		s.m.DropPeers([]identity.DeviceID{s.peer})()
+	}
+	check := func(t *testing.T, s setup, err error) {
+		t.Helper()
+		if !errors.Is(err, peers.ErrNotTrusted) {
+			t.Fatalf("send across a removal: %v", err)
+		}
+		if p := s.m.Pending(s.peer); len(p) != 0 {
+			t.Fatalf("pending: %+v", p)
+		}
+		noQueueFile(t, s.dir, s.peer)
+	}
+	req := SendRequest{Topic: "t.a", Data: json.RawMessage(`1`), Queue: true}
+
+	for _, readd := range []bool{false, true} {
+		name := "removed while waiting"
+		if readd {
+			name = "removed and added again while waiting"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := start(t)
+			s.fp.wait = func() {
+				remove(s)
+				s.fp.setTrusted(s.peer, readd)
+			}
+			r := req
+			r.ConnectTimeout = 20 * time.Millisecond
+			_, err := s.m.Send(t.Context(), s.peer, r)
+			check(t, s, err)
+			if readd {
+				mustQueue(t, s.m, s.peer, "t.a", `2`, 0)
+			}
+		})
+	}
+	t.Run("removed during transmit", func(t *testing.T) {
+		s := start(t)
+		l := &ackLink{fakeLink: newFakeLink(s.peer), m: s.m}
+		l.answer = func(string) *reply { remove(s); return nil }
+		// transmit is reached through the queued path of a topic that is
+		// not blocked, so drive the same steps as Send.
+		since := s.m.removalCount(s.peer)
+		if err := s.m.transmit(t.Context(), l, "ID1", "t.a", json.RawMessage(`1`)); !errors.Is(err, ErrNoAck) {
+			t.Fatalf("transmit: %v", err)
+		}
+		s.fp.setTrusted(s.peer, true) // the count alone must refuse it
+		check(t, s, s.m.enqueue(s.peer, since, "ID1", "t.a", json.RawMessage(`1`), time.Hour))
+	})
+	t.Run("concurrent", func(t *testing.T) {
+		s := start(t)
+		done := make(chan struct{})
+		first := make(chan struct{})
+		var once sync.Once
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					_, err := s.m.Send(t.Context(), s.peer, req)
+					switch {
+					case err == nil:
+						once.Do(func() { close(first) })
+					case errors.Is(err, peers.ErrNotTrusted):
+					case !errors.Is(err, ErrQueueFull):
+						t.Errorf("send: %v", err)
+						return
+					}
+				}
+			})
+		}
+		<-first
+		remove(s)
+		close(done)
+		wg.Wait()
+		check(t, s, peers.ErrNotTrusted)
+	})
+}
+
+func TestQueueLoadDropsUnconfiguredPeer(t *testing.T) {
+	dir := t.TempDir()
+	keep, gone := testID(t), testID(t)
+	seed := queueManager(t, Options{StateDir: dir})
+	kept := mustQueue(t, seed, keep, "t.a", `1`, 0)
+	lost := mustQueue(t, seed, gone, "t.a", `2`, 0)
+
+	bus := events.NewBus()
+	sub := bus.Subscribe(16)
+	fp := &fakePeers{}
+	fp.setTrusted(gone, false)
+	m := queueManager(t, Options{Peers: fp, StateDir: dir, Bus: bus})
+	if got := pendingIDs(m, identity.EmptyDeviceID); !slices.Equal(got, []string{kept}) {
+		t.Fatalf("pending %v, want %v", got, kept)
+	}
+	noQueueFile(t, dir, gone)
+	m.sweep()
+	if got := expiredBy(t, sub); len(got) != 1 || got[lost] != ExpiredPeerRemoved {
+		t.Fatalf("app.expired: %v", got)
+	}
+	m.sweep()
+	if got := expiredBy(t, sub); len(got) != 0 {
+		t.Fatalf("reported twice: %v", got)
 	}
 }

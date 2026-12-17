@@ -104,6 +104,10 @@ type Options struct {
 	// OnConnected is called for every connection that becomes a peer's
 	// current one (including upgrades). It must not block.
 	OnConnected func(c *transport.Conn)
+	// SeenFile persists when each peer was last seen; empty keeps it in
+	// memory only.
+	SeenFile    string
+	SeenRefresh time.Duration // presence refresh while connected; default 5m
 }
 
 // Status is a snapshot of one peer.
@@ -131,6 +135,8 @@ type Status struct {
 	DiscoveredAddresses []string              `json:"discoveredAddresses,omitempty"`
 	LastError           string                `json:"lastError,omitempty"`
 	NextDialAt          *time.Time            `json:"nextDialAt,omitempty"`
+	LastSeenAt          *time.Time            `json:"lastSeenAt,omitempty" desc:"RFC 3339 UTC time this peer was last seen: set on connect, every 5 minutes while connected and on disconnect. Absent if never."`
+	LastAddress         string                `json:"lastAddress,omitempty" desc:"host:port of the connection at lastSeenAt (relayed: the relay's address)."`
 }
 
 type peer struct {
@@ -170,6 +176,12 @@ type Manager struct {
 	stopped bool
 	wg      sync.WaitGroup
 
+	// seen holds the presence records; guarded by mu, as is seenDirty.
+	// seenMu serialises file writes and is taken before mu.
+	seen      map[identity.DeviceID]seenRecord
+	seenDirty bool
+	seenMu    sync.Mutex
+
 	pingID    atomic.Uint64
 	pingMu    sync.Mutex // guards pending and punchAcks
 	pending   map[uint64]chan struct{}
@@ -198,6 +210,7 @@ func New(opts Options) *Manager {
 	opts.ReplaceGrace = cmp.Or(opts.ReplaceGrace, 2*time.Second)
 	opts.RetireMax = cmp.Or(opts.RetireMax, time.Hour)
 	opts.DialTimeout = cmp.Or(opts.DialTimeout, 10*time.Second)
+	opts.SeenRefresh = cmp.Or(opts.SeenRefresh, defaultSeenRefresh)
 	m := &Manager{
 		opts:      opts,
 		wake:      make(chan struct{}, 1),
@@ -208,9 +221,11 @@ func New(opts Options) *Manager {
 		connCh:    make(chan struct{}),
 		pending:   map[uint64]chan struct{}{},
 		punchAcks: map[uint64]chan []string{},
+		seen:      map[identity.DeviceID]seenRecord{},
 	}
 	m.handlers[msgPunch] = m.handlePunch
 	m.handlers[msgPunchAck] = m.handlePunchAck
+	m.loadSeen()
 	m.SetPeers(opts.Peers)
 	return m
 }
@@ -251,6 +266,13 @@ func (m *Manager) SetPeers(list []config.PeerConfig) {
 				drop = append(drop, p.conn)
 			}
 			delete(m.peers, id)
+		}
+	}
+	// No I/O here (the caller may hold locks): the signal below makes Run save.
+	for id := range m.seen {
+		if !keep[id] {
+			delete(m.seen, id)
+			m.seenDirty = true
 		}
 	}
 	m.mu.Unlock()
@@ -334,10 +356,14 @@ func (m *Manager) Run(ctx context.Context) error {
 			c.Close("shutting down")
 		}
 		m.wg.Wait()
+		m.saveSeen()
 	}()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	refresh := time.NewTicker(m.opts.SeenRefresh)
+	defer refresh.Stop()
 	for {
+		m.saveSeen()
 		dials, upgrades := m.due()
 		for _, id := range dials {
 			m.wg.Go(func() { m.dial(ctx, id) })
@@ -351,6 +377,8 @@ func (m *Manager) Run(ctx context.Context) error {
 			return nil
 		case <-timer.C:
 		case <-m.wake:
+		case <-refresh.C:
+			m.refreshSeen()
 		}
 	}
 }
@@ -567,6 +595,7 @@ func (m *Manager) Attach(c *transport.Conn) {
 	p.upBackoff = m.opts.UpgradeMin
 	p.nextUpgrade = time.Now().Add(jitter(p.upBackoff))
 	p.rtt, p.rttOK = 0, false
+	m.markSeen(c)
 	state := p.state
 	close(m.connCh)
 	m.connCh = make(chan struct{})
@@ -575,6 +604,7 @@ func (m *Manager) Attach(c *transport.Conn) {
 	m.wg.Add(1)
 	m.mu.Unlock()
 
+	m.saveSeen()
 	m.opts.Logger.Info("peer connected", "device", id, "transport", c.Transport(), "remote", c.RemoteAddr(), "outbound", c.Outbound(), "upgrade", upgraded)
 	m.opts.Bus.Publish(events.PeerConnected, events.PeerConnectedData{
 		DeviceID: id.String(), Name: c.Hello().DeviceName, State: string(state),
@@ -778,14 +808,16 @@ func (m *Manager) detach(c *transport.Conn) {
 	p.rtt, p.rttOK = 0, false
 	// Reconnect soon, but not in a tight loop if the peer keeps dropping us.
 	p.nextDial = time.Now().Add(p.backoff)
+	seenAt := m.markSeen(c)
 	m.mu.Unlock()
+	m.saveSeen()
 
 	reason := "connection closed"
 	if err := c.Err(); err != nil {
 		reason = err.Error()
 	}
 	m.opts.Logger.Info("peer disconnected", "device", id, "reason", reason)
-	m.opts.Bus.Publish(events.PeerDisconnected, events.PeerDisconnectedData{DeviceID: id.String(), Reason: reason})
+	m.opts.Bus.Publish(events.PeerDisconnected, events.PeerDisconnectedData{DeviceID: id.String(), Reason: reason, LastSeenAt: seenAt})
 	m.signal()
 }
 
@@ -881,6 +913,10 @@ func (m *Manager) status(p *peer) Status {
 	s := StatusFromConfig(p.cfg)
 	s.State = p.state
 	s.LastError = p.lastErr
+	if r, ok := m.seen[p.cfg.DeviceID]; ok {
+		at := r.LastSeenAt
+		s.LastSeenAt, s.LastAddress = &at, r.LastAddress
+	}
 	if p.cfg.HasDynamic() {
 		s.DiscoveredAddresses = m.opts.Lookup(p.cfg.DeviceID)
 	}

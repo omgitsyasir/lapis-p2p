@@ -329,6 +329,12 @@ func (l *Node) RemovePeer(ctx context.Context, id DeviceID) error {
 	return l.Call(ctx, "v1.peers.remove", node.PeerParams{DeviceID: id}, nil)
 }
 
+// RemovePeerIfRole is RemovePeer that fails with reason role-mismatch unless
+// the peer's effective role is role (empty: any role).
+func (l *Node) RemovePeerIfRole(ctx context.Context, id DeviceID, role Role) error {
+	return l.Call(ctx, "v1.peers.remove", node.PeerRemoveParams{DeviceID: id, IfRole: role}, nil)
+}
+
 // Peers lists trusted peers with their connection state.
 func (l *Node) Peers(ctx context.Context) ([]PeerStatus, error) {
 	var out []PeerStatus
@@ -370,8 +376,15 @@ func (l *Node) Remote(ctx context.Context, id DeviceID) (*control.Client, error)
 // StartPairing opens a single-use pairing session and returns the code or
 // invite to show the other device.
 func (l *Node) StartPairing(ctx context.Context, mode PairMode, ttl time.Duration) (PairingSession, error) {
+	return l.StartPairingLimited(ctx, mode, ttl, 0)
+}
+
+// StartPairingLimited is StartPairing with a longest allowed invite URI in
+// bytes (0: no limit); addresses are dropped by priority to fit, and reason
+// invite-too-large means that not even one does. Code mode ignores maxBytes.
+func (l *Node) StartPairingLimited(ctx context.Context, mode PairMode, ttl time.Duration, maxBytes int) (PairingSession, error) {
 	var info PairingSession
-	return info, l.Call(ctx, "v1.pair.start", node.PairStartParams{Mode: string(mode), TTLSeconds: int(ttl.Seconds())}, &info)
+	return info, l.Call(ctx, "v1.pair.start", node.PairStartParams{Mode: string(mode), TTLSeconds: int(ttl.Seconds()), MaxBytes: maxBytes}, &info)
 }
 
 // AcceptPairing pairs with the device that showed code (short code or

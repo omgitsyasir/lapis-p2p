@@ -9,6 +9,7 @@ package pairing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -379,5 +380,126 @@ func TestStartAndAcceptErrorSentinels(t *testing.T) {
 	_, err = acc.m.Accept(t.Context(), inv.URI(), "")
 	if !errors.Is(err, ErrUnreachable) || !strings.Contains(err.Error(), "pairing: could not reach ") {
 		t.Fatalf("unreachable host: %v", err)
+	}
+}
+
+func TestFitInvite(t *testing.T) {
+	id, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := Invite{DeviceID: id.DeviceID(), SessionID: randomToken(10), Secret: randomToken(inviteSecret), Name: "alice"}
+	// One address of every class, worst first, so that order and priority differ.
+	perClass := []string{
+		"relay://relay.example:22067/?id=X",
+		"quic://8.8.8.8:1", "quic://192.168.1.2:1", "quic://[2001:4860::1]:1",
+		"tcp://8.8.8.8:1", "tcp://10.0.0.2:1", "tcp://[2001:4860::1]:1",
+		"quic://[fd00::1]:1", "tcp://100.64.0.1:1",
+	}
+	for c, a := range perClass {
+		if got := addressClass(a); got != c {
+			t.Errorf("addressClass(%s) = %d, want %d", a, got, c)
+		}
+	}
+	for _, a := range []string{"quic://127.0.0.1:1", "quic://[fe80::1]:1", "quic://host.example:1", "quic://100.127.0.1:1"} {
+		if got := addressClass(a); got != 7 {
+			t.Errorf("addressClass(%s) = %d, want 7", a, got)
+		}
+	}
+	reversed := slices.Clone(perClass)
+	slices.Reverse(reversed)
+	inv.Addresses = slices.Clone(reversed)
+	for i := range 91 {
+		inv.Addresses = append(inv.Addresses, fmt.Sprintf("tcp://[fd00::%x]:40000", i+2))
+	}
+	size := func(name string, addrs ...string) int {
+		s := inv
+		s.Name, s.Addresses = name, addrs
+		return len(s.URI())
+	}
+	fit := func(t *testing.T, in Invite, limit int) Invite {
+		t.Helper()
+		out, err := fitInvite(in, limit)
+		if err != nil {
+			t.Fatalf("limit %d: %v", limit, err)
+		}
+		uri := out.URI()
+		if limit > 0 && len(uri) > limit {
+			t.Fatalf("limit %d: %d bytes", limit, len(uri))
+		}
+		back, err := ParseInvite(uri)
+		if err != nil || back.DeviceID != in.DeviceID || back.SessionID != in.SessionID || back.Secret != in.Secret {
+			t.Fatalf("limit %d: %v", limit, err)
+		}
+		i := 0 // the kept addresses are a subsequence of the input
+		for _, a := range out.Addresses {
+			for i < len(in.Addresses) && in.Addresses[i] != a {
+				i++
+			}
+			if i == len(in.Addresses) {
+				t.Fatalf("limit %d: order changed: %v", limit, out.Addresses)
+			}
+			i++
+		}
+		return out
+	}
+
+	for _, limit := range []int{0, len(inv.URI()), 1 << 20} {
+		if got := fit(t, inv, limit).URI(); got != inv.URI() {
+			t.Errorf("limit %d changed the invite", limit)
+		}
+	}
+	out := fit(t, inv, 2048)
+	if out.Name != "alice" || len(out.Addresses) >= len(inv.Addresses) {
+		t.Fatalf("2048: %q, %d addresses", out.Name, len(out.Addresses))
+	}
+	for _, a := range perClass {
+		if !slices.Contains(out.Addresses, a) {
+			t.Errorf("2048 dropped %s", a)
+		}
+	}
+	// Room for exactly the two best keeps those two.
+	if got := fit(t, inv, size("alice", perClass[0], perClass[1])).Addresses; !slices.Equal(got, []string{perClass[1], perClass[0]}) {
+		t.Errorf("two best: %v", got)
+	}
+
+	long := inv
+	long.Name, long.Addresses = strings.Repeat("n", 200), []string{"quic://192.168.100.100:40000", "quic://8.8.8.8:1"}
+	withName := len(long.URI()) - 10 // one address short of everything
+	if got := fit(t, long, withName); got.Name != long.Name || len(got.Addresses) != 1 {
+		t.Errorf("name dropped although an address fits with it: %+v", got)
+	}
+	if got := fit(t, long, size("", long.Addresses...)); got.Name != "" || len(got.Addresses) != 2 {
+		t.Errorf("name not dropped: %+v", got)
+	}
+
+	_, err = fitInvite(long, 10)
+	var tooLarge *InviteTooLargeError
+	if !errors.Is(err, ErrInviteTooLarge) || !errors.As(err, &tooLarge) || tooLarge.MaxBytes != 10 ||
+		tooLarge.MinBytes != size("", "quic://8.8.8.8:1") {
+		t.Fatalf("impossible limit: %v", err)
+	}
+	fit(t, long, tooLarge.MinBytes)
+	if _, err := fitInvite(long, tooLarge.MinBytes-1); !errors.Is(err, ErrInviteTooLarge) {
+		t.Fatalf("MinBytes-1: %v", err)
+	}
+}
+
+func TestStartInviteTooLarge(t *testing.T) {
+	a := newNode(t, "alice", newLAN())
+	if _, err := a.m.StartLimited(ModeInvite, time.Minute, 10); !errors.Is(err, ErrInviteTooLarge) {
+		t.Fatalf("StartLimited: %v", err)
+	}
+	if l := a.m.Sessions(); len(l) != 0 {
+		t.Fatalf("sessions: %+v", l)
+	}
+	select {
+	case e := <-a.sub.C():
+		t.Fatalf("event %s", e.Type)
+	default:
+	}
+	info, err := a.m.StartLimited(ModeCode, time.Minute, 10)
+	if err != nil || info.Code == "" {
+		t.Fatalf("code mode: %+v, %v", info, err)
 	}
 }

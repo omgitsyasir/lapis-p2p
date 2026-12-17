@@ -37,6 +37,8 @@ const (
 	// Config.
 	ReasonVersionMismatch = "version-mismatch"
 	ReasonExists          = "exists"
+	ReasonRoleMismatch    = "role-mismatch"
+	ReasonInviteTooLarge  = "invite-too-large"
 
 	// Peers.
 	ReasonPeerNotConnected = "peer-not-connected"
@@ -86,6 +88,7 @@ var reasonCatalogue = []ReasonInfo{
 	{Reason: ReasonPeerNotConnected, Code: CodeUnavailable, Description: "The peer is trusted but has no live connection (after any connect wait)."},
 	{Reason: ReasonPeerUnsupported, Code: CodeUnavailable, Description: "The connected peer did not announce the wire feature; data.feature names it.", Data: []string{"feature"}},
 	{Reason: ReasonLANDisabled, Code: CodeUnavailable, Description: "LAN discovery is disabled, so short codes cannot be used; use an invite."},
+	{Reason: ReasonInviteTooLarge, Code: CodeUnavailable, Description: "Not even one address fits into the invite within maxBytes; data.minBytes is the smallest limit that works.", Data: []string{"minBytes"}},
 	{Reason: ReasonNoAddresses, Code: CodeUnavailable, Description: "This device has no reachable address to put in an invite."},
 	{Reason: ReasonUnsupportedTransport, Code: CodeUnavailable, Description: "The method needs a persistent connection or an event bus that this transport does not have."},
 	{Reason: ReasonAddressInUse, Code: CodeConflict, Description: "A socket could not be bound because the address or port is already in use (EADDRINUSE on Unix, WSAEADDRINUSE on Windows)."},
@@ -94,6 +97,7 @@ var reasonCatalogue = []ReasonInfo{
 	{Reason: ReasonAlreadyPaired, Code: CodeConflict, Description: "This device already trusts the device that issued the invite."},
 	{Reason: ReasonAlreadySubscribed, Code: CodeConflict, Description: "The connection already has an event subscription."},
 	{Reason: ReasonVersionMismatch, Code: CodeConflict, Description: "The config changed since the version given in ifVersion; data.currentVersion is the current one.", Data: []string{"currentVersion"}},
+	{Reason: ReasonRoleMismatch, Code: CodeConflict, Description: "The peer does not have the role given in ifRole; data.currentRole is its effective role.", Data: []string{"currentRole"}},
 	{Reason: ReasonExists, Code: CodeConflict, Description: "An object with this name already exists (use replace to overwrite)."},
 	{Reason: ReasonWrongCode, Code: CodeAuthFailed, Description: "The pairing code or invite secret is wrong."},
 	{Reason: ReasonHostNotFound, Code: CodeAuthFailed, Description: "No device on the LAN advertises this pairing code."},

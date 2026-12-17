@@ -17,6 +17,7 @@ import (
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/lapis"
 	"github.com/omgitsyasir/lapis-p2p/pkg/node"
+	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
 )
 
 // cliJSON runs the CLI with --json, requires exit code want and decodes stdout.
@@ -209,4 +210,40 @@ func TestCLIServicesListDefault(t *testing.T) {
 	if len(keys) != 3 || len(l.Exposed) != 1 || l.Exposed[0].Name != "web" || l.Available == nil || l.Forwards == nil {
 		t.Fatalf("shape: %s", short)
 	}
+}
+
+func TestPeersRemoveIfRoleCLI(t *testing.T) {
+	id := testDeviceID(t).String()
+	// check runs the same steps offline and through a daemon.
+	check := func(t *testing.T) {
+		cliJSON[peers.Status](t, ExitOK, "peers", "add", id)
+		list := func() []peers.Status { return cliJSON[[]peers.Status](t, ExitOK, "peers", "list") }
+		cliFails(t, ExitError, "error", "role-mismatch", "peers", "remove", id, "--if-role", "admin")
+		if len(list()) != 1 {
+			t.Fatalf("peer not kept: %+v", list())
+		}
+		cliJSON[map[string]bool](t, ExitOK, "peers", "remove", id, "--if-role", "restricted")
+		if len(list()) != 0 {
+			t.Fatalf("peer not removed: %+v", list())
+		}
+	}
+	t.Run("offline", func(t *testing.T) {
+		cfgHome(t, true)
+		check(t)
+	})
+	t.Run("daemon", func(t *testing.T) {
+		home := cfgHome(t, false)
+		n, err := lapis.Open(filepath.Join(home, "default"), lapis.WithControlSocket(true), lapis.WithConfig(func(c *lapis.Config) error {
+			c.Listen.Addresses = []string{"quic://127.0.0.1:0", "tcp://127.0.0.1:0"}
+			c.Discovery.Local.Enabled = false
+			c.NAT.UPnP, c.NAT.NATPMP = false, false
+			return nil
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { n.Close() })
+		check(t)
+		cliFails(t, ExitError, "error", "invite-too-large", "pair", "--invite", "--no-wait", "--max-bytes", "10")
+	})
 }

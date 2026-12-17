@@ -31,6 +31,7 @@ type tnode struct {
 	sub *events.Subscription
 
 	dialer Dialer // defaults to tr
+	stop   func() // stops the manager and transport; also run at cleanup
 }
 
 func newTNode(t *testing.T, name string, mods ...func(*tnode, *Options)) *tnode {
@@ -68,7 +69,8 @@ func newTNode(t *testing.T, name string, mods ...func(*tnode, *Options)) *tnode 
 	done := make(chan struct{}, 2)
 	go func() { n.tr.Serve(ctx, n.m.Attach); done <- struct{}{} }()
 	go func() { n.m.Run(ctx); done <- struct{}{} }()
-	t.Cleanup(func() { cancel(); <-done; <-done })
+	n.stop = sync.OnceFunc(func() { cancel(); <-done; <-done })
+	t.Cleanup(n.stop)
 	return n
 }
 

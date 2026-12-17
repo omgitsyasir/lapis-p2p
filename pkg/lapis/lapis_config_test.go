@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/lapis"
 	"github.com/omgitsyasir/lapis-p2p/pkg/node"
@@ -144,5 +145,35 @@ func TestLapisShares(t *testing.T) {
 	}
 	if err := n.RemoveShare(ctx, "a"); lapis.ReasonOf(err) != "not-found" {
 		t.Fatalf("RemoveShare unknown: %v", err)
+	}
+}
+
+func TestLapisFriendsSafety(t *testing.T) {
+	n := open(t, t.TempDir(), "alice")
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	id := identity.NewDeviceID([]byte("bob"))
+	if err := n.EditConfig(ctx, func(c *lapis.Config) error {
+		next, err := c.AddPeer(config.PeerConfig{DeviceID: id, Role: lapis.RoleFull})
+		if err == nil {
+			*c = *next
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := n.RemovePeerIfRole(ctx, id, lapis.RoleRestricted)
+	if lapis.ReasonOf(err) != "role-mismatch" {
+		t.Fatalf("mismatch: %v", err)
+	}
+	if err := n.RemovePeerIfRole(ctx, id, lapis.RoleFull); err != nil || len(n.Config().Peers) != 0 {
+		t.Fatalf("matching role: %v", err)
+	}
+	if _, err := n.StartPairingLimited(ctx, lapis.PairInvite, time.Minute, 10); lapis.ReasonOf(err) != "invite-too-large" {
+		t.Fatalf("tiny limit: %v", err)
+	}
+	s, err := n.StartPairingLimited(ctx, lapis.PairInvite, time.Minute, 2048)
+	if err != nil || s.URI == "" || len(s.URI) > 2048 {
+		t.Fatalf("2048: %q, %v", s.URI, err)
 	}
 }

@@ -14,10 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/netip"
 	"net/url"
 	"strings"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
+	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
 )
 
 // Short codes look like "4821-K7QM-9TZD": a 4-digit room number that only
@@ -131,6 +133,124 @@ func ParseInvite(s string) (Invite, error) {
 		return Invite{}, errors.New("pairing: invite has no addresses")
 	}
 	return inv, nil
+}
+
+// ErrInviteTooLarge matches an InviteTooLargeError.
+var ErrInviteTooLarge = errors.New("pairing: the invite does not fit the size limit")
+
+// InviteTooLargeError says that not even one address fits into the limit.
+type InviteTooLargeError struct {
+	MaxBytes int // the limit asked for
+	MinBytes int // the smallest limit that would work
+}
+
+func (e *InviteTooLargeError) Error() string {
+	return fmt.Sprintf("%v: %d bytes allowed, at least %d needed", ErrInviteTooLarge, e.MaxBytes, e.MinBytes)
+}
+
+// Is reports that the error is ErrInviteTooLarge.
+func (e *InviteTooLargeError) Is(target error) bool { return target == ErrInviteTooLarge }
+
+// fitInvite shortens inv until its URI has at most maxBytes (0 or less: no
+// limit). Only addresses and the name are dropped, never the device ID, the
+// session or the secret. Addresses are picked by priority (see addressClass),
+// one of every class before a second of any; the name goes only if no address
+// fits with it. The kept addresses stay in their original order.
+func fitInvite(inv Invite, maxBytes int) (Invite, error) {
+	if maxBytes <= 0 || len(inv.URI()) <= maxBytes {
+		return inv, nil
+	}
+	var classes [addressClasses][]int
+	for i, a := range inv.Addresses {
+		c := addressClass(a)
+		classes[c] = append(classes[c], i)
+	}
+	var priority []int
+	for k := 0; len(priority) < len(inv.Addresses); k++ {
+		for _, c := range classes {
+			if k < len(c) {
+				priority = append(priority, c[k])
+			}
+		}
+	}
+	for _, name := range []string{inv.Name, ""} {
+		out, found := inv, false
+		out.Name = name
+		keep := make([]bool, len(inv.Addresses))
+		kept := func() []string {
+			var s []string
+			for i, a := range inv.Addresses {
+				if keep[i] {
+					s = append(s, a)
+				}
+			}
+			return s
+		}
+		for _, i := range priority {
+			keep[i] = true
+			out.Addresses = kept()
+			if len(out.URI()) > maxBytes {
+				keep[i] = false
+			} else {
+				found = true
+			}
+		}
+		if found {
+			out.Addresses = kept()
+			return out, nil
+		}
+	}
+	smallest := inv
+	smallest.Name = ""
+	minBytes := 0
+	for _, a := range inv.Addresses {
+		smallest.Addresses = []string{a}
+		if n := len(smallest.URI()); minBytes == 0 || n < minBytes {
+			minBytes = n
+		}
+	}
+	return Invite{}, &InviteTooLargeError{MaxBytes: maxBytes, MinBytes: minBytes}
+}
+
+// addressClasses is the number of classes of addressClass.
+const addressClasses = 9
+
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// addressClass ranks an invite address, lowest first: relay; QUIC to a public
+// IPv4, private IPv4 or public IPv6 address; the same for TCP; then other QUIC
+// and other TCP (ULA, CGNAT, link-local, loopback, host names, anything else).
+func addressClass(a string) int {
+	u, err := url.Parse(a)
+	if err != nil {
+		return 8
+	}
+	base, other := 1, 7
+	switch u.Scheme {
+	case transport.SchemeRelay:
+		return 0
+	case "quic":
+	case "tcp":
+		base, other = 4, 8
+	default:
+		return 8
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return other
+	}
+	ip = ip.Unmap()
+	switch {
+	case !ip.IsGlobalUnicast() || cgnat.Contains(ip):
+		return other
+	case ip.Is4() && ip.IsPrivate():
+		return base + 1
+	case ip.Is4():
+		return base
+	case ip.IsPrivate():
+		return other
+	}
+	return base + 2
 }
 
 func (i Invite) password() []byte { return passwordFor("invite", i.Secret) }

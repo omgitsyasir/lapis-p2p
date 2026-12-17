@@ -62,8 +62,8 @@ A listener that cannot bind does not fail `Open`: `Status.Listen` has the bound 
 | Area | Methods |
 |---|---|
 | node | `ID`, `Status`, `Config`, `ConfigVersion`, `EditConfig`, `UpdateConfig`, `Events`, `Call`, `Node` (the underlying `*node.Node`) |
-| peers | `AddPeer`, `RemovePeer`, `Peers`, `SetRole`, `SetPeer`, `Permissions`, `WaitConnected`, `Remote` (admin client on a peer) |
-| pairing | `StartPairing`, `AcceptPairing` |
+| peers | `AddPeer`, `RemovePeer`, `RemovePeerIfRole`, `Peers`, `SetRole`, `SetPeer`, `Permissions`, `WaitConnected`, `Remote` (admin client on a peer) |
+| pairing | `StartPairing`, `StartPairingLimited` (cap the invite URI length), `AcceptPairing` |
 | services | `Expose`, `Unexpose`, `AllowService`, `Connect`, `Disconnect`, `DialService` |
 | shares | `Shares`, `AddShare`, `RemoveShare`, `AllowShare` |
 | transfers | `Send`, `SendWith`, `Pull`, `PullFrom`, `PullWith`, `AddSources`, `Transfers`, `ListTransfers`, `GetTransfer`, `ApproveTransfer`, `CancelTransfer`, `WaitTransfer`, `TransferRoutes`, `SetTransferRoute`, `RemoveTransferRoute` |
@@ -152,6 +152,9 @@ sub := n.Events().Subscribe(64, "peer.*")
 
 `peer.*` includes `peer.added`, `peer.removed` and `peer.updated`, so a parent can keep its peer list current
 without polling `v1.peers.list` (re-read it after `events.dropped`).
+
+`PeerStatus.LastSeenAt` and `LastAddress` say when and where a peer was last seen (nil and empty if never; kept
+across restarts). `peer.disconnected` carries the same time.
 
 ## Control socket (any language)
 

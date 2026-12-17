@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -180,17 +181,43 @@ func TestUnescapeHTML(t *testing.T) {
 
 // fakePeers has no connections: it records WaitConn calls.
 type fakePeers struct {
+	mu           sync.Mutex
 	waits, wakes int
+	untrusted    map[identity.DeviceID]bool // everyone else is a peer
+	// wait, if set, runs inside WaitConn before it blocks.
+	wait func()
+}
+
+func (f *fakePeers) IsTrusted(id identity.DeviceID) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.untrusted[id]
+}
+
+func (f *fakePeers) setTrusted(id identity.DeviceID, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.untrusted == nil {
+		f.untrusted = map[identity.DeviceID]bool{}
+	}
+	f.untrusted[id] = !ok
 }
 
 func (f *fakePeers) Conn(identity.DeviceID) *transport.Conn { return nil }
 func (f *fakePeers) WaitConn(ctx context.Context, id identity.DeviceID) (*transport.Conn, error) {
 	f.waits++
+	if f.wait != nil {
+		f.wait()
+	}
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
 func (f *fakePeers) HandleControl(string, peers.ControlHandler) {}
-func (f *fakePeers) Wake(identity.DeviceID)                     { f.wakes++ }
+func (f *fakePeers) Wake(identity.DeviceID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.wakes++
+}
 
 func TestSendConnectWait(t *testing.T) {
 	fp := &fakePeers{}

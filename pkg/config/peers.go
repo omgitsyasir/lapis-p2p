@@ -9,6 +9,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 )
@@ -18,6 +19,16 @@ var (
 	ErrPeerExists   = errors.New("peer already configured")
 	ErrPeerNotFound = errors.New("peer not configured")
 )
+
+// RoleMismatchError reports that a peer does not have the role an edit
+// required.
+type RoleMismatchError struct {
+	Current string // the peer's effective role
+}
+
+func (e *RoleMismatchError) Error() string {
+	return fmt.Sprintf("the peer's role is %s", e.Current)
+}
 
 // Peer returns the configured peer with the given ID.
 func (c *Config) Peer(id identity.DeviceID) (PeerConfig, bool) {
@@ -63,4 +74,23 @@ func (c *Config) RemovePeer(id identity.DeviceID) (*Config, error) {
 		}
 	}
 	return nil, fmt.Errorf("%w: %s", ErrPeerNotFound, id)
+}
+
+// RemovePeerIfRole is RemovePeer that only removes a peer whose effective role
+// is role. An empty role removes any peer.
+func (c *Config) RemovePeerIfRole(id identity.DeviceID, role string) (*Config, error) {
+	if role == "" {
+		return c.RemovePeer(id)
+	}
+	if !slices.Contains(Roles, role) {
+		return nil, &FieldError{Path: "ifRole", Message: fmt.Sprintf("unknown role %q", role)}
+	}
+	p, ok := c.Peer(id)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrPeerNotFound, id)
+	}
+	if cur := p.EffectiveRole(); cur != role {
+		return nil, &RoleMismatchError{Current: cur}
+	}
+	return c.RemovePeer(id)
 }

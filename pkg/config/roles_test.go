@@ -8,6 +8,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -131,5 +132,42 @@ func TestOldConfigGetsHostDefaults(t *testing.T) {
 	}
 	if got.RelayServer.MaxCircuitsPerPeer != DefaultMaxCircuitsPerPeer || got.RelayServer.Enabled || got.DiscoveryServer.Enabled || got.ExitNode.Enabled {
 		t.Fatalf("defaults: %+v %+v %+v", got.RelayServer, got.DiscoveryServer, got.ExitNode)
+	}
+}
+
+func TestRemovePeerIfRole(t *testing.T) {
+	r, f := roleID(1), roleID(2)
+	c := Default()
+	c.Peers = []PeerConfig{
+		{DeviceID: r, Addresses: []string{"dynamic"}},
+		{DeviceID: f, Addresses: []string{"dynamic"}, Role: RoleFull},
+	}
+	c.Proxy.Exit = f
+	for _, tc := range []struct {
+		name string
+		id   identity.DeviceID
+		role string
+	}{{"empty role", f, ""}, {"matching", f, RoleFull}, {"implicit restricted", r, RoleRestricted}} {
+		out, err := c.RemovePeerIfRole(tc.id, tc.role)
+		if err != nil || len(out.Peers) != 1 || out.Peers[0].DeviceID == tc.id {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if tc.id == f && !out.Proxy.Exit.IsEmpty() {
+			t.Errorf("%s: proxy.exit kept", tc.name)
+		}
+	}
+	var mismatch *RoleMismatchError
+	if out, err := c.RemovePeerIfRole(f, RoleAdmin); out != nil || !errors.As(err, &mismatch) || mismatch.Current != RoleFull {
+		t.Fatalf("mismatch: %v", err)
+	}
+	if len(c.Peers) != 2 || c.Proxy.Exit != f {
+		t.Fatalf("input changed: %+v", c.Peers)
+	}
+	if _, err := c.RemovePeerIfRole(roleID(9), RoleFull); !errors.Is(err, ErrPeerNotFound) {
+		t.Fatalf("unknown peer: %v", err)
+	}
+	var field *FieldError
+	if _, err := c.RemovePeerIfRole(f, "root"); !errors.As(err, &field) {
+		t.Fatalf("bogus role: %v", err)
 	}
 }

@@ -24,18 +24,21 @@ import (
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/events"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
+	"github.com/omgitsyasir/lapis-p2p/pkg/peers"
 	"github.com/omgitsyasir/lapis-p2p/pkg/transport"
 )
 
 // The queue holds messages sent with Queue until the destination peer
-// acknowledges them, they expire, are cancelled or the peer refuses the topic.
+// acknowledges them, they expire, are cancelled, the peer refuses the topic or
+// the peer is removed (DropPeers).
 // There is one file per destination peer in Options.StateDir, rewritten after
 // every change. Order is kept per (peer, topic).
 //
 // Locking: qmu guards the queue and its files and is the only lock held during
 // file I/O. mu guards the flusher bookkeeping and is never held during I/O, so
-// OnConnected never blocks. Neither is held while publishing or while calling
-// into the peer manager.
+// OnConnected never blocks. Neither is held while publishing. The only call
+// into the peer manager under qmu is IsTrusted (lock order qmu, then the peer
+// manager), which makes "still a peer" and the append one step.
 
 // Queue defaults.
 const (
@@ -53,6 +56,7 @@ const (
 	ExpiredTTL               = "expired"
 	ExpiredCancelled         = "cancelled"
 	ExpiredTopicNotAvailable = NackTopicNotAvailable
+	ExpiredPeerRemoved       = "peer removed"
 )
 
 const queueVersion = 1
@@ -83,6 +87,12 @@ type queued struct {
 
 func (q queued) size() int                  { return len(q.Data) + len(q.Topic) }
 func (q queued) expired(now time.Time) bool { return !now.Before(q.ExpiresAt) }
+
+// orphan is a message that is dropped and still needs its app.expired.
+type orphan struct {
+	peer      identity.DeviceID
+	id, topic string
+}
 
 type queueFile struct {
 	V        int      `json:"v"`
@@ -145,14 +155,62 @@ func (m *Manager) Cancel(id string) error {
 	return fmt.Errorf("%w: no queued message %q", ErrNotFound, id)
 }
 
+// DropPeers discards the queued messages of removed peers, from memory and
+// disk, and makes sends to them that are still under way fail instead of
+// queueing. A message being sent at this moment may still be delivered, but
+// gets no app.delivered. The returned function publishes app.expired for the
+// dropped messages; call it once, when the removal itself has been announced.
+func (m *Manager) DropPeers(ids []identity.DeviceID) (publish func()) {
+	if len(ids) == 0 {
+		return func() {}
+	}
+	m.qmu.Lock()
+	defer m.qmu.Unlock()
+	if m.ctx.Err() != nil {
+		return func() {} // the files are dropped at the next load
+	}
+	var gone []orphan
+	for _, peer := range ids {
+		m.removals[peer]++
+		msgs := m.queue[peer]
+		if len(msgs) == 0 {
+			continue
+		}
+		if err := m.save(peer, nil); err != nil {
+			m.opts.Logger.Warn("app queue not removed", "peer", peer.Short(), "err", err)
+		}
+		delete(m.queue, peer)
+		for _, q := range msgs {
+			gone = append(gone, orphan{peer, q.ID, q.Topic})
+		}
+	}
+	return func() { m.publishDropped(gone) }
+}
+
+func (m *Manager) publishDropped(gone []orphan) {
+	for _, g := range gone {
+		m.publishExpired(g.peer, g.id, g.topic, ExpiredPeerRemoved)
+	}
+}
+
+// removalCount is how often peer has been dropped.
+func (m *Manager) removalCount(peer identity.DeviceID) uint64 {
+	m.qmu.Lock()
+	defer m.qmu.Unlock()
+	return m.removals[peer]
+}
+
 // enqueue appends a message to the peer's queue and writes it to disk before
-// returning.
-func (m *Manager) enqueue(peer identity.DeviceID, id, topic string, data json.RawMessage, ttl time.Duration) error {
+// returning. since is the removalCount at the start of the send.
+func (m *Manager) enqueue(peer identity.DeviceID, since uint64, id, topic string, data json.RawMessage, ttl time.Duration) error {
 	lim := m.queueLimits()
 	m.qmu.Lock()
 	defer m.qmu.Unlock()
 	if m.ctx.Err() != nil {
 		return ErrNotRunning
+	}
+	if m.removals[peer] != since || !m.opts.Peers.IsTrusted(peer) {
+		return fmt.Errorf("%w: peer removed", peers.ErrNotTrusted)
 	}
 	now := m.opts.Now().UTC().Round(0)
 	q := queued{ID: id, Topic: topic, Data: data, CreatedAt: now, ExpiresAt: now.Add(ttl)}
@@ -238,21 +296,19 @@ func (m *Manager) queuePeers() []identity.DeviceID {
 	return slices.SortedFunc(maps.Keys(m.queue), func(a, b identity.DeviceID) int { return bytes.Compare(a[:], b[:]) })
 }
 
-// sweep expires messages past their TTL.
+// sweep expires messages past their TTL and reports those that load dropped.
 func (m *Manager) sweep() {
-	type gone struct {
-		peer      identity.DeviceID
-		id, topic string
-	}
-	var expired []gone
+	var expired []orphan
 	now := m.opts.Now()
 	m.qmu.Lock()
+	dropped := m.orphans
+	m.orphans = nil
 	for _, peer := range m.queuePeers() {
 		var rest []queued
 		n := len(expired)
 		for _, q := range m.queue[peer] {
 			if q.expired(now) {
-				expired = append(expired, gone{peer, q.ID, q.Topic})
+				expired = append(expired, orphan{peer, q.ID, q.Topic})
 			} else {
 				rest = append(rest, q)
 			}
@@ -266,6 +322,7 @@ func (m *Manager) sweep() {
 		m.store(peer, rest)
 	}
 	m.qmu.Unlock()
+	m.publishDropped(dropped)
 	for _, g := range expired {
 		m.publishExpired(g.peer, g.id, g.topic, ExpiredTTL)
 	}
@@ -411,7 +468,8 @@ func (m *Manager) save(peer identity.DeviceID, msgs []queued) error {
 }
 
 // load reads the queue directory. Expired messages are kept: the first sweep
-// reports them, when subscribers can see it.
+// reports them, when subscribers can see it. The file of a peer that is no
+// longer configured (removed while the daemon was down) is deleted.
 func (m *Manager) load() {
 	if m.opts.StateDir == "" {
 		return
@@ -441,6 +499,15 @@ func (m *Manager) load() {
 			m.opts.Logger.Warn("unreadable app queue file set aside", "file", name+".corrupt", "err", err)
 			if err := os.Rename(path, path+".corrupt"); err != nil {
 				m.opts.Logger.Warn("app queue file not renamed", "file", name, "err", err)
+			}
+			continue
+		}
+		if !m.opts.Peers.IsTrusted(peer) {
+			for _, q := range msgs {
+				m.orphans = append(m.orphans, orphan{peer, q.ID, q.Topic})
+			}
+			if err := os.Remove(path); err != nil {
+				m.opts.Logger.Warn("app queue not removed", "peer", peer.Short(), "err", err)
 			}
 			continue
 		}

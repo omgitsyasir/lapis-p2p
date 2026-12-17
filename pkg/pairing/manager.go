@@ -134,6 +134,14 @@ func New(opts Options) *Manager {
 
 // Start opens a session of the given mode for ttl.
 func (m *Manager) Start(mode string, ttl time.Duration) (Info, error) {
+	return m.StartLimited(mode, ttl, 0)
+}
+
+// StartLimited is Start with a longest allowed invite URI in bytes (0: no
+// limit). Addresses are dropped by priority until it fits; if none fits, no
+// session is opened and the error is an *InviteTooLargeError. Code mode
+// ignores maxBytes.
+func (m *Manager) StartLimited(mode string, ttl time.Duration, maxBytes int) (Info, error) {
 	ttl = cmp.Or(ttl, 10*time.Minute)
 	s := &session{info: Info{SessionID: randomToken(10), Mode: mode, ExpiresAt: time.Now().Add(ttl).UTC().Truncate(time.Second)}}
 	switch mode {
@@ -149,6 +157,10 @@ func (m *Manager) Start(mode string, ttl time.Duration) (Info, error) {
 			return Info{}, ErrNoAddresses
 		}
 		inv := Invite{DeviceID: m.opts.Self, SessionID: s.info.SessionID, Secret: randomToken(inviteSecret), Name: m.opts.Name(), Addresses: addrs}
+		inv, err := fitInvite(inv, maxBytes)
+		if err != nil {
+			return Info{}, err
+		}
 		s.info.URI, s.tag, s.pw = inv.URI(), inv.SessionID, inv.password()
 	default:
 		return Info{}, errtag.Tag(fmt.Errorf("pairing: unknown mode %q", mode), ErrInvalidMode)

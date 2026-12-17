@@ -82,11 +82,12 @@ func (m *Manager) Send(ctx context.Context, peer identity.DeviceID, req SendRequ
 	if m.ctx.Err() != nil {
 		return SendResult{}, ErrNotRunning
 	}
+	since := m.removalCount(peer) // before anything that can block
 	id := rand.Text()
 	// queue stores the message; the kick covers a connection that appeared in
 	// the meantime.
 	queue := func() (SendResult, error) {
-		if err := m.enqueue(peer, id, req.Topic, data, ttl); err != nil {
+		if err := m.enqueue(peer, since, id, req.Topic, data, ttl); err != nil {
 			return SendResult{}, err
 		}
 		m.kick(peer)
