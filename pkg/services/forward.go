@@ -260,8 +260,8 @@ func (m *Manager) bind(f *forward) error {
 		return errors.New("services: no protocols")
 	}
 	for attempt := 0; ; attempt++ {
-		err = m.bindPorts(f, ip, first, last)
-		if err == nil || first != 0 || attempt == 5 {
+		err = m.bindPorts(f, ip, first, last, pickOrder(f.cfg.Protocols, attempt))
+		if err == nil || first != 0 || attempt == bindAttempts-1 {
 			break
 		}
 	}
@@ -272,12 +272,29 @@ func (m *Manager) bind(f *forward) error {
 	return nil
 }
 
-func (m *Manager) bindPorts(f *forward, ip netip.Addr, first, last uint16) error {
+// bindAttempts bounds how often a port-0 forward asks for another port.
+const bindAttempts = 20
+
+// pickOrder is the order protocols are bound in. With port 0 the first one
+// picks the port and the rest must take the same number, so attempts alternate:
+// UDP picks, then TCP picks. Windows hands out TCP ports in sequence and can
+// reserve a whole run of them for UDP, so letting only TCP pick can fail every
+// time.
+func pickOrder(protocols []string, attempt int) []string {
+	order := slices.Clone(protocols)
+	slices.Sort(order) // tcp, udp
+	if attempt%2 == 0 {
+		slices.Reverse(order)
+	}
+	return order
+}
+
+func (m *Manager) bindPorts(f *forward, ip netip.Addr, first, last uint16, protocols []string) error {
 	f.close()
 	f.tcp, f.udp = nil, nil
 	port := first
 	for i := 0; i <= int(last-first); i++ {
-		for _, proto := range f.cfg.Protocols {
+		for _, proto := range protocols {
 			ap := netip.AddrPortFrom(ip, port+uint16(i))
 			switch proto {
 			case "tcp":
