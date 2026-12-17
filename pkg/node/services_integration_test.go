@@ -31,11 +31,13 @@ import (
 )
 
 // echoTargets starts an HTTP echo server (TCP) and a UDP echo server on the
-// same loopback port and returns that port.
+// same loopback port and returns that port. It picks random ports like
+// reserveUDPPorts: an OS-assigned TCP port is not good enough, because Windows
+// hands them out in sequence and a whole run of them can be reserved for UDP.
 func echoTargets(t *testing.T) int {
 	t.Helper()
-	for range 20 {
-		if port, ok := echoAt(t, 0); ok {
+	for range 200 {
+		if port, ok := echoAt(t, 20000+mrand.IntN(12000)); ok {
 			return port
 		}
 	}
@@ -43,7 +45,7 @@ func echoTargets(t *testing.T) int {
 	return 0
 }
 
-// echoAt starts the echo servers on port (0 = any) and reports success.
+// echoAt starts the echo servers on port and reports success.
 func echoAt(t *testing.T, port int) (int, bool) {
 	t.Helper()
 	{
