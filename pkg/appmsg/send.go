@@ -27,10 +27,19 @@ type SendRequest struct {
 	// connected: it wakes the dialer (on-demand dial). Zero fails at once and
 	// leaves the dialer alone.
 	ConnectTimeout time.Duration
+	// Queue keeps the message on disk and sends it later when it cannot be
+	// delivered now.
+	Queue bool
+	// TTL bounds how long a queued message is kept (0 = DefaultTTL, at most
+	// MaxTTL). Ignored without Queue.
+	TTL time.Duration
 }
 
 // Delivery states of a SendResult.
-const StateDelivered = "delivered"
+const (
+	StateDelivered = "delivered"
+	StateQueued    = "queued"
+)
 
 // SendResult describes an accepted message.
 type SendResult struct {
@@ -49,27 +58,68 @@ type pendingAck struct {
 	ch   chan reply
 }
 
-// Send delivers one message to a connected peer and waits for its answer:
-// nil error means the receiver handed the message to a live subscription.
+// Send delivers one message to a peer and waits for its answer: state
+// StateDelivered means the receiver handed the message to a live
+// subscription. With req.Queue, a message that cannot be delivered now is
+// stored and the state is StateQueued; only a refused topic and a connected
+// peer without the feature are still errors.
 func (m *Manager) Send(ctx context.Context, peer identity.DeviceID, req SendRequest) (SendResult, error) {
 	data, err := Validate(req.Topic, req.Data)
 	if err != nil {
 		return SendResult{}, err
 	}
+	ttl := req.TTL
+	if req.Queue {
+		switch {
+		case m.opts.StateDir == "":
+			return SendResult{}, fmt.Errorf("%w: no queue directory is configured", ErrInvalid)
+		case ttl == 0:
+			ttl = DefaultTTL
+		case ttl < 0 || ttl > MaxTTL:
+			return SendResult{}, fmt.Errorf("%w: ttl must be positive and at most %s", ErrInvalid, MaxTTL)
+		}
+	}
 	if m.ctx.Err() != nil {
 		return SendResult{}, ErrNotRunning
 	}
+	id := rand.Text()
+	// queue stores the message; the kick covers a connection that appeared in
+	// the meantime.
+	queue := func() (SendResult, error) {
+		if err := m.enqueue(peer, id, req.Topic, data, ttl); err != nil {
+			return SendResult{}, err
+		}
+		m.kick(peer)
+		return SendResult{ID: id, State: StateQueued}, nil
+	}
+
+	if req.Queue && req.ConnectTimeout <= 0 && m.live(peer) == nil {
+		res, err := queue()
+		if err == nil {
+			m.opts.Peers.Wake(peer)
+		}
+		return res, err
+	}
 	c, err := m.connect(ctx, peer, req.ConnectTimeout)
 	if err != nil {
+		if req.Queue && errors.Is(err, peers.ErrNotConnected) {
+			return queue()
+		}
 		return SendResult{}, err
 	}
 	if !c.HasFeature(Feature) {
 		return SendResult{}, &peers.UnsupportedError{Feature: Feature}
 	}
-	id := rand.Text()
+	if req.Queue && m.hasQueued(peer, req.Topic) {
+		return queue() // never ahead of the topic's queued messages
+	}
 	if err := m.transmit(ctx, connLink{c}, id, req.Topic, data); err != nil {
+		if req.Queue && (errors.Is(err, ErrNoReceiver) || errors.Is(err, ErrRateLimited) || errors.Is(err, ErrNoAck)) {
+			return queue()
+		}
 		return SendResult{}, err
 	}
+	m.publishDelivered(peer, id, req.Topic)
 	return SendResult{ID: id, State: StateDelivered}, nil
 }
 

@@ -275,12 +275,42 @@ interpreted and never logged.
   answered `no receiver` is not remembered. Delivery is at-least-once, also across a receiver restart.
 - **Size.** The compact JSON encoding of `data` may be at most 65536 bytes.
 - **Feature.** Peers announce `app.messages` in their hello; sending to a connected peer that did not fails at
-  once with `peer-unsupported`.
+  once with `peer-unsupported`, also with `queue`.
 - **Subscribing by topic.** `v1.events.subscribe {types?, topics?}` and `GET /v1/events?topics=` filter `app.*`
   events by topic: exact names or `prefix.*`. `prefix.*` matches topics below the prefix and **not** the bare
   prefix, so to follow `com.example.friends` and `com.example.friends.own` subscribe to
   `["com.example.friends", "com.example.friends.*"]`. With `topics` and no `types`, types default to `app.*`;
   other event types are never affected by `topics`.
+
+### Queued messages
+
+For messages that must arrive, send with `queue: true` (`app send --queue`). A message that cannot be delivered
+now is stored on the **sender** and the call returns `state: "queued"` instead of an error: the peer is not
+connected (after `connectTimeoutSeconds`; 0 queues at once and wakes the dialer), it answers `no receiver` or
+`rate limited`, or it does not acknowledge in time. A refused topic (`topic-not-available`) and a connected peer
+without the feature (`peer-unsupported`) are still errors.
+
+- **Where.** `<state dir>/app-queue/<DeviceID>.json`, one file per destination peer, readable by the owner only.
+  Message data is stored **unencrypted**. Every change rewrites that peer's file (up to 4 MiB by default) before
+  the call returns, so the queue survives restarts and crashes. A file that cannot be read is renamed to
+  `*.corrupt` and logged, never overwritten.
+- **Bounds.** Per destination peer, `app.queue.maxMessagesPerPeer` (256) and `app.queue.maxBytesPerPeer` (4 MiB,
+  data plus topic); beyond either the send fails with `queue-full`.
+- **Sending.** The queue is flushed when the peer connects, after a new message is queued and every 60 seconds
+  while it is connected, at no more than 40 messages per second.
+- **Order** is kept per peer and topic among `queue: true` messages: a topic nobody listens on waits without
+  blocking other topics, and new queued messages for it go behind the older ones. A send without `queue` is not
+  ordered against the queue and can arrive first.
+- **End.** Each queued message ends with exactly one event on the sender: `app.delivered`, or `app.expired` with
+  `reason` `expired` (the TTL, `ttlSeconds`, default 24 hours, at most 7 days, ran out), `cancelled`
+  (`v1.app.cancel`) or `topic not available` (the peer refused it; not retried). A message cancelled or expired
+  while it is being sent may still arrive. Removing a peer does not remove its queued messages; cancel them or
+  let them expire. An `invalid message` answer (a receiver with stricter limits) is retried until the TTL and
+  holds back later messages of that topic. If the queue file cannot be written while a message expires or is
+  removed, a restart can report or send it again.
+- **At least once.** If an acknowledgement is lost, the message is sent again under the same id. The receiver
+  drops repeats for 10 minutes (1024 ids per peer, in memory); a later retry or a receiver restart can deliver it
+  twice, so receivers should be idempotent.
 
 ## Roles and host modules
 
@@ -323,7 +353,8 @@ Every peer has a role on *your* device:
 - **No enumeration:** unknown and forbidden services, shares and seed requests get the same answer
   (`service not available` / `share not available`); unknown and forbidden app topics get `topic not available`.
 - **App messages are allow-listed:** a topic must be configured and allow the sender. The sender is always the
-  authenticated connection, never a field of the payload, and the data is never interpreted.
+  authenticated connection, never a field of the payload, and the data is never interpreted. Queued outgoing
+  messages are stored unencrypted in the sender's state directory.
 - **Loopback only:** forwards, the proxy, SOCKS5 UDP relays and the HTTP API refuse non-loopback addresses. The
   HTTP API also requires a bearer token, rejects any `Origin` header and checks `Host`.
 - **Transfers stay inside their destination:** see the manifest rules above; shares resolve symlinks and must

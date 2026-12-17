@@ -50,7 +50,9 @@ func mapError(err error) *control.Error {
 		reason = control.ReasonRateLimited
 	case errors.Is(err, appmsg.ErrInvalid):
 		reason = control.ReasonInvalid
-	case errors.Is(err, config.ErrAppTopicNotFound):
+	case errors.Is(err, appmsg.ErrQueueFull):
+		reason = control.ReasonQueueFull
+	case errors.Is(err, appmsg.ErrNotFound), errors.Is(err, config.ErrAppTopicNotFound):
 		reason = control.ReasonNotFound
 	case errors.Is(err, transfer.ErrNotFound):
 		reason = control.ReasonNotFound

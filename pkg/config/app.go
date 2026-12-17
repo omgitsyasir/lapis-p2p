@@ -20,10 +20,23 @@ import (
 // accepted from one peer.
 const DefaultAppRateLimitPerPeer = 50
 
+// Default limits of the outgoing app message queue of one peer.
+const (
+	DefaultAppQueueMaxMessages = 256
+	DefaultAppQueueMaxBytes    = 4 << 20
+)
+
 // AppConfig configures app messages (v1.app.*).
 type AppConfig struct {
 	Topics           []AppTopicConfig `json:"topics" desc:"Topics this device accepts app messages on, and from whom. A topic that is not listed is refused."`
 	RateLimitPerPeer int              `json:"rateLimitPerPeer" desc:"App messages accepted per second from one peer (1-10000, default 50); excess messages are refused with rate-limited."`
+	Queue            AppQueueConfig   `json:"queue" desc:"Limits of this device's own queue of messages waiting for a peer (sends with queue: true)."`
+}
+
+// AppQueueConfig bounds the outgoing queue of one destination peer.
+type AppQueueConfig struct {
+	MaxMessagesPerPeer int `json:"maxMessagesPerPeer" desc:"Queued messages per destination peer (1-10000, default 256); beyond it a send fails with queue-full."`
+	MaxBytesPerPeer    int `json:"maxBytesPerPeer" desc:"Queued bytes (data and topic) per destination peer (65536-268435456, default 4194304)."`
 }
 
 // AppTopicConfig is one accepted app message topic.
@@ -93,6 +106,12 @@ func (c *Config) normalizeApp() {
 	if c.App.RateLimitPerPeer == 0 {
 		c.App.RateLimitPerPeer = DefaultAppRateLimitPerPeer
 	}
+	if c.App.Queue.MaxMessagesPerPeer == 0 {
+		c.App.Queue.MaxMessagesPerPeer = DefaultAppQueueMaxMessages
+	}
+	if c.App.Queue.MaxBytesPerPeer == 0 {
+		c.App.Queue.MaxBytesPerPeer = DefaultAppQueueMaxBytes
+	}
 }
 
 func (v *validator) app(a AppConfig) {
@@ -125,5 +144,12 @@ func (v *validator) app(a AppConfig) {
 	}
 	if a.RateLimitPerPeer < 1 || a.RateLimitPerPeer > 10000 {
 		v.add("app.rateLimitPerPeer", "must be between 1 and 10000")
+	}
+	if n := a.Queue.MaxMessagesPerPeer; n < 1 || n > 10000 {
+		v.add("app.queue.maxMessagesPerPeer", "must be between 1 and 10000")
+	}
+	// The lower bound lets one message of maximum size fit.
+	if n := a.Queue.MaxBytesPerPeer; n < 64<<10 || n > 256<<20 {
+		v.add("app.queue.maxBytesPerPeer", "must be between 65536 and 268435456")
 	}
 }

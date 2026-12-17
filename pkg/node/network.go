@@ -115,6 +115,7 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 			nw.host.onConnected(ctx, wg, c)
 			nw.services.OnConnected(c)
 			nw.transfers.OnConnected(c)
+			nw.appmsg.OnConnected(c)
 			if r := nw.router; r != nil {
 				nw.announceIPv4(c)
 				wg.Go(func() { r.Attach(ctx, c.RemoteID(), c) })
@@ -129,6 +130,12 @@ func (n *Node) startNetwork(ctx context.Context, wg *sync.WaitGroup) (*network, 
 		RateLimit:  func() int { return n.snap.Load().App.RateLimitPerPeer },
 		AckTimeout: n.testAppAckTimeout,
 		Mute:       n.testAppMute,
+		StateDir:   filepath.Join(n.paths.StateDir, "app-queue"),
+		Config: func() appmsg.QueueLimits {
+			q := n.snap.Load().App.Queue
+			return appmsg.QueueLimits{Messages: q.MaxMessagesPerPeer, Bytes: q.MaxBytesPerPeer}
+		},
+		RetryInterval: n.testAppRetry,
 	})
 	nw.host = newHost(n, nw)
 	nw.host.ctx, nw.host.wg = ctx, wg

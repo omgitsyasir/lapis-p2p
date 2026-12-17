@@ -85,6 +85,9 @@ type Node struct {
 	// the receiver answer nothing. Never set outside tests.
 	testAppAckTimeout time.Duration
 	testAppMute       bool
+	// testAppRetry shortens the app message queue's retry interval. Never set
+	// outside tests.
+	testAppRetry time.Duration
 	// testListenHook is passed to transport.Options.BindHook. Never set
 	// outside tests.
 	testListenHook func(network, hostPort string) error

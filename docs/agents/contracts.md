@@ -106,6 +106,13 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   `app.denied {deviceId, topic}`; reasons `no-ack`, `no-receiver` (-32003), `topic-not-available` (-32005),
   `rate-limited` (-32002); wire feature `app.messages`; config `app.{topics[], rateLimitPerPeer}`. Additive.
 
+  v0.2.0 adds (A2b): events `app.delivered {id, deviceId, topic}` (direct and queued sends) and
+  `app.expired {id, deviceId, topic, reason}` (queued only; `expired`/`cancelled`/`topic not available`); reason
+  `queue-full` (-32002); config `app.queue.{maxMessagesPerPeer, maxBytesPerPeer}`; `v1.app.send` gained `queue?`,
+  `ttlSeconds?` (0/absent = 86400, max 604800) and `state: "queued"`; `v1.app.pending {peer?}` ->
+  `[{id, peer, topic, bytes, createdAt, expiresAt}]` (oldest first); `v1.app.cancel {id}` -> `{ok}` (`not-found`
+  for an unknown, expired or delivered id). State file `<state>/app-queue/<DeviceID>.json`. Additive.
+
   Embedders may add methods via `Node.Mux()` in their own `vN.<app>.` namespace.
 
 ### HTTP API (optional, `control.http.enabled`, default off)
@@ -129,7 +136,7 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   (discovery/relay/exit/admin), reason, target?}`, `admin.request {deviceId, method, allowed, error?}`,
   `circuit.opened`, `circuit.closed {from, to, bytes?}`; milestone 8: `transfer.source {id, deviceId, share?,
   state, reason?}`, `peer.unintroduced` (payload of `peer.introduced`); v0.2.0: `peer.connected` gained
-  `features?`; `daemon.started` gained `listenErrors?` (A8); `app.message`, `app.denied` (A2a, §8.10). Types and fields are a
+  `features?`; `daemon.started` gained `listenErrors?` (A8); `app.message`, `app.denied` (A2a, §8.10); `app.delivered`, `app.expired` (A2b). Types and fields are a
   public contract: add freely, never rename or remove without bumping `version.EventsSchema`.
 
 ### CLI
@@ -153,7 +160,8 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   because `accept` is the pairing verb.
   App messages (A2a): `app send <peer> <topic> <json> [--timeout 30s]` (daemon only; `--timeout 0` = do not wait),
   `app topics [list]` (daemon or config file), `app topics set <topic> [--allow id ...] [--role r,...] [--all-trusted]`
-  and `app topics remove <topic>` (daemon-or-offline like `peers`), `events --topic t,p.*`.
+  and `app topics remove <topic>` (daemon-or-offline like `peers`), `events --topic t,p.*`. A2b: `app send` gained
+  `[--queue] [--ttl 24h]` (1s-168h); `app pending [peer]` and `app cancel <id>` (daemon only).
   `peers add/remove` go through the daemon when it holds the lock, otherwise edit config offline (same rule as
   `config set`). Don't add stub commands before they work.
 - `--json`: stdout carries **only** machine output, either one JSON object or NDJSON for streams (`daemon --json`
@@ -211,6 +219,7 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   | `shares[]` | `{name, path (absolute), allow: [DeviceID], allowAllTrusted}` (default `[]`) |
   | `transfer.directory` | `""` = `<state dir>/received` (absolute when set) |
   | `app.topics[]`, `app.rateLimitPerPeer` | `[]`, `50`: `{topic, allow: [DeviceID], allowAllTrusted?, roles?: ["restricted"|"full"|"admin"]}` (§8.10) |
+  | `app.queue` | `{maxMessagesPerPeer: 256, maxBytesPerPeer: 4194304}` (sender side; 1-10000, 64 KiB-256 MiB) |
   | `bridges[]` | `{name, port, group?, inject?, peers: [DeviceID]}` (empty peers = all connected trusted) |
   | `extensions` | `{}` keyed by reverse-DNS name, opaque |
 

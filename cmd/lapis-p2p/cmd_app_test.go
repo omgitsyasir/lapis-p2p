@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/lapis"
@@ -119,5 +120,99 @@ func TestAppCLI(t *testing.T) {
 	// send needs the daemon.
 	if code, _, _ := do("app", "send", "x", "t", "{}", "--json"); code != ExitNotRunning {
 		t.Fatalf("send without a daemon: exit %d", code)
+	}
+}
+
+// TestAppCLIQueue drives the queue commands against an offline peer.
+func TestAppCLIQueue(t *testing.T) {
+	home, err := os.MkdirTemp("", "lp2p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	t.Setenv("LAPIS_P2P_HOME", home)
+	t.Setenv("LAPIS_P2P_PROFILE", "")
+
+	quiet := func(c *lapis.Config) error {
+		c.Listen.Addresses = []string{"quic://127.0.0.1:0"}
+		c.Discovery.Local.Enabled = false
+		c.NAT.UPnP, c.NAT.NATPMP = false, false
+		return nil
+	}
+	// The other node only lends its identity; it is offline.
+	other, err := lapis.Open(filepath.Join(home, "other"), lapis.WithConfig(quiet))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerID := other.ID()
+	other.Close()
+
+	n, err := lapis.Open(filepath.Join(home, "default"), lapis.WithControlSocket(true), lapis.WithConfig(quiet))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close() })
+	if _, err := n.AddPeer(t.Context(), lapis.PeerSpec{ID: peerID, Name: "bob", Addresses: []string{"quic://127.0.0.1:1"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	do := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		code := run(args, &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+
+	code, out, e := do("app", "send", "bob", "com.example.app", `{"a":1}`, "--queue", "--ttl", "2h", "--timeout", "0s", "--json")
+	var res struct{ ID, State string }
+	if code != ExitOK || json.Unmarshal([]byte(out), &res) != nil || res.State != "queued" || res.ID == "" {
+		t.Fatalf("send --queue: %d %q %q", code, out, e)
+	}
+	if code, out, e := do("app", "send", "bob", "com.example.app", "2", "--queue", "--timeout", "0s"); code != ExitOK || !strings.HasPrefix(out, "Queued ") {
+		t.Fatalf("human send: %d %q %q", code, out, e)
+	}
+
+	code, out, e = do("app", "pending", "--json")
+	var list []struct {
+		ID, Peer, Topic      string
+		CreatedAt, ExpiresAt time.Time
+	}
+	if code != ExitOK || json.Unmarshal([]byte(out), &list) != nil || len(list) != 2 || list[0].ID != res.ID || list[0].Peer != peerID.String() {
+		t.Fatalf("pending: %d %q %q", code, out, e)
+	}
+	if ttl := list[0].ExpiresAt.Sub(list[0].CreatedAt); ttl != 2*time.Hour {
+		t.Fatalf("ttl %v", ttl)
+	}
+	if code, out, e := do("app", "pending", "bob"); code != ExitOK || !strings.Contains(out, res.ID) {
+		t.Fatalf("human pending: %d %q %q", code, out, e)
+	}
+
+	if code, out, e := do("app", "cancel", res.ID, "--json"); code != ExitOK {
+		t.Fatalf("cancel: %d %q %q", code, out, e)
+	}
+	list = nil
+	code, out, e = do("app", "pending", "--json")
+	if code != ExitOK || json.Unmarshal([]byte(out), &list) != nil || len(list) != 1 || list[0].ID == res.ID {
+		t.Fatalf("pending after cancel: %d %q %q", code, out, e)
+	}
+
+	errOf := func(out string) (kind, reason string) {
+		var v struct {
+			Error struct{ Kind, Reason string }
+		}
+		if err := json.Unmarshal([]byte(out), &v); err != nil {
+			t.Fatalf("not a JSON error: %q", out)
+		}
+		return v.Error.Kind, v.Error.Reason
+	}
+	code, out, _ = do("app", "cancel", "nope", "--json")
+	if _, reason := errOf(out); code != ExitInvalidConfig || reason != "not-found" {
+		t.Fatalf("cancel nope: %d %q", code, out)
+	}
+	for _, ttl := range []string{"200h", "0s"} {
+		code, out, _ = do("app", "send", "bob", "com.example.app", "1", "--queue", "--ttl", ttl, "--json")
+		if kind, _ := errOf(out); code != ExitInvalidConfig || kind != "invalid" {
+			t.Fatalf("--ttl %s: %d %q", ttl, code, out)
+		}
 	}
 }

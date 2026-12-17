@@ -149,3 +149,33 @@ func TestAppConfigAbsentInOldFile(t *testing.T) {
 		t.Fatal("unknown key under app accepted")
 	}
 }
+
+func TestAppQueueConfigValidate(t *testing.T) {
+	c := Default()
+	if c.App.Queue.MaxMessagesPerPeer != 256 || c.App.Queue.MaxBytesPerPeer != 4194304 {
+		t.Fatalf("defaults: %+v", c.App.Queue)
+	}
+	c.App.Queue = AppQueueConfig{}
+	c.normalize()
+	if c.App.Queue.MaxMessagesPerPeer != 256 || c.App.Queue.MaxBytesPerPeer != 4194304 {
+		t.Fatalf("0 normalized to %+v", c.App.Queue)
+	}
+	for _, tc := range []struct {
+		messages, bytes int
+		ok              bool
+	}{
+		{-1, 65536, false}, {10001, 65536, false}, {1, -1, false}, {1, 65535, false}, {1, 268435457, false},
+		{1, 65536, true}, {10000, 268435456, true},
+	} {
+		c := Default()
+		c.App.Queue = AppQueueConfig{MaxMessagesPerPeer: tc.messages, MaxBytesPerPeer: tc.bytes}
+		c.normalize()
+		err := c.Validate()
+		if (err == nil) != tc.ok {
+			t.Errorf("queue %d/%d: %v", tc.messages, tc.bytes, err)
+		}
+		if err != nil && !strings.Contains(err.Error(), "app.queue.") {
+			t.Errorf("error does not name the queue path: %v", err)
+		}
+	}
+}

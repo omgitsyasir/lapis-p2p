@@ -48,7 +48,7 @@ pkg/services/           exposed services, manifests, service streams + datagram 
 pkg/bridge/             UDP broadcast/multicast discovery bridge (capture, inject, reply path, rate limits)
 pkg/proxy/              loopback SOCKS5 + HTTP proxy to <peer>.lapis / mesh only (proxy tag; stub otherwise)
 pkg/transfer/           FastCDC chunker, BLAKE3 manifests, offers/consent/shares, resumable receive, bulk-stream serving
-pkg/appmsg/             app messages: send with ack/nack, receiver (rate limit, topic check, dedupe, counted publish)
+pkg/appmsg/             app messages: send with ack/nack, receiver (rate limit, topic check, dedupe, counted publish), persistent queue
 pkg/node/               composition root for one profile: Init, Open, Run, RPC methods, RPCSchema;
                         access.go (roles, admin), host.go (offers, rendezvous, introductions), circuit.go, exit.go,
                         features.go (wire-feature registry, requirePeerFeature), errors.go (sentinel -> reason table, `fail`),

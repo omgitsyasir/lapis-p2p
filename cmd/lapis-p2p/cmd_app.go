@@ -16,6 +16,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/omgitsyasir/lapis-p2p/pkg/appmsg"
 	"github.com/omgitsyasir/lapis-p2p/pkg/config"
 	"github.com/omgitsyasir/lapis-p2p/pkg/identity"
 	"github.com/omgitsyasir/lapis-p2p/pkg/node"
@@ -24,8 +25,10 @@ import (
 // AppMsgCmd sends app messages to peers and manages the topics this device
 // accepts them on.
 type AppMsgCmd struct {
-	Send   AppSendCmd   `cmd:"" help:"Send a JSON message to a connected peer on a topic and wait for its acknowledgement."`
-	Topics AppTopicsCmd `cmd:"" help:"List, set and remove the topics this device accepts app messages on."`
+	Send    AppSendCmd    `cmd:"" help:"Send a JSON message to a peer on a topic and wait for its acknowledgement, or queue it (--queue)."`
+	Pending AppPendingCmd `cmd:"" help:"List queued messages."`
+	Cancel  AppCancelCmd  `cmd:"" help:"Remove a queued message."`
+	Topics  AppTopicsCmd  `cmd:"" help:"List, set and remove the topics this device accepts app messages on."`
 }
 
 // AppSendCmd sends one app message.
@@ -34,11 +37,16 @@ type AppSendCmd struct {
 	Topic   string        `arg:"" help:"Topic (a-z, 0-9, '.', '-'); the peer must allow it for this device."`
 	Data    string        `arg:"" help:"Any JSON value, e.g. '{\"seq\":1}' (max 64 KiB compact)."`
 	Timeout time.Duration `default:"30s" help:"How long to wait for a connection to the peer; 0 does not wait."`
+	Queue   bool          `help:"Store the message and send it later when it cannot be delivered now."`
+	TTL     time.Duration `name:"ttl" default:"24h" help:"How long a queued message is kept (1s to 168h)."`
 }
 
 func (c *AppSendCmd) Run(app *App) error {
 	if !json.Valid([]byte(c.Data)) {
 		return &exitErr{code: ExitInvalidConfig, kind: "invalid", err: errors.New("data is not valid JSON")}
+	}
+	if c.TTL < time.Second || c.TTL > appmsg.MaxTTL {
+		return &exitErr{code: ExitInvalidConfig, kind: "invalid", err: errors.New("--ttl must be between 1s and 168h")}
 	}
 	ctx := context.Background()
 	cl, err := app.dial(ctx)
@@ -52,10 +60,67 @@ func (c *AppSendCmd) Run(app *App) error {
 	}
 	var res node.AppSendResult
 	p := node.AppSendParams{Peer: c.Peer, Topic: c.Topic, Data: json.RawMessage(c.Data), ConnectTimeoutSeconds: &secs}
+	if c.Queue {
+		p.Queue, p.TTLSeconds = true, int((c.TTL+time.Second-1)/time.Second)
+	}
 	if err := cl.Call(ctx, "v1.app.send", p, &res); err != nil {
 		return err
 	}
-	return app.output(res, func(w io.Writer) { fmt.Fprintf(w, "Delivered %s.\n", res.ID) })
+	return app.output(res, func(w io.Writer) {
+		if res.State == appmsg.StateQueued {
+			fmt.Fprintf(w, "Queued %s.\n", res.ID)
+			return
+		}
+		fmt.Fprintf(w, "Delivered %s.\n", res.ID)
+	})
+}
+
+// AppPendingCmd lists queued app messages.
+type AppPendingCmd struct {
+	Peer string `arg:"" optional:"" help:"Only this peer (name, short ID or DeviceID)."`
+}
+
+func (c *AppPendingCmd) Run(app *App) error {
+	ctx := context.Background()
+	cl, err := app.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	list := []node.AppPendingMessage{}
+	if err := cl.Call(ctx, "v1.app.pending", node.AppPendingParams{Peer: c.Peer}, &list); err != nil {
+		return err
+	}
+	return app.output(list, func(w io.Writer) {
+		if len(list) == 0 {
+			fmt.Fprintln(w, "No queued messages.")
+			return
+		}
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "ID\tPEER\tTOPIC\tBYTES\tEXPIRES")
+		for _, m := range list {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n", m.ID, m.Peer.Short(), m.Topic, m.Bytes, m.ExpiresAt.Local().Format(time.RFC3339))
+		}
+		tw.Flush()
+	})
+}
+
+// AppCancelCmd removes one queued app message.
+type AppCancelCmd struct {
+	ID string `arg:"" name:"id" help:"ID of a queued message."`
+}
+
+func (c *AppCancelCmd) Run(app *App) error {
+	ctx := context.Background()
+	cl, err := app.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	if err := cl.Call(ctx, "v1.app.cancel", node.AppCancelParams{ID: c.ID}, nil); err != nil {
+		return err
+	}
+	return app.output(map[string]bool{"ok": true}, func(w io.Writer) { fmt.Fprintf(w, "Cancelled %s.\n", c.ID) })
 }
 
 // AppTopicsCmd manages accepted topics. With a running daemon, changes go

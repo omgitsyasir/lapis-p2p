@@ -238,6 +238,8 @@ func TestMapErrorApp(t *testing.T) {
 		{appmsg.ErrRateLimited, control.ReasonRateLimited},
 		{appmsg.ErrInvalid, control.ReasonInvalid},
 		{appmsg.ErrNotRunning, control.ReasonNotRunning},
+		{appmsg.ErrQueueFull, control.ReasonQueueFull},
+		{appmsg.ErrNotFound, control.ReasonNotFound},
 		{config.ErrAppTopicNotFound, control.ReasonNotFound},
 	} {
 		for _, err := range []error{tc.err, fmt.Errorf("wrapped: %w", tc.err)} {

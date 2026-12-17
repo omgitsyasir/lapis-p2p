@@ -35,7 +35,7 @@ type Config struct {
 	Proxy      ProxyConfig     `json:"proxy"`
 	Shares     []ShareConfig   `json:"shares" desc:"Local files or directories peers may pull (lapis-p2p pull)."`
 	Transfer   TransferConfig  `json:"transfer"`
-	App        AppConfig       `json:"app" desc:"App messages: topics peers may send on and the per-peer rate limit."`
+	App        AppConfig       `json:"app" desc:"App messages: topics peers may send on, the per-peer rate limit and the outgoing queue limits."`
 	// Peer-hosted modules this device offers to its peers (off by default;
 	// who may use them follows each peer's role and overrides).
 	DiscoveryServer DiscoveryServerConfig `json:"discoveryServer"`

@@ -84,7 +84,7 @@ if _, err := n.Connect(ctx, lapis.ConnectOptions{Peer: peer, Service: "web", Lis
 }
 ```
 
-**App messages.** Small JSON messages to a connected peer, on topics the peer has allowed:
+**App messages.** Small JSON messages to a paired peer, on topics the peer has allowed:
 
 ```go
 // Receiver: accept a topic from one peer, then listen.
@@ -106,6 +106,12 @@ reachable right now; `no-ack` means it may or may not have received the message 
 `topic-not-available` means it is not allowed; `rate-limited` means slow down. Gate on the peer's
 `PeerStatus.Features` containing `app.messages`. An `AppMessages` subscription is a receiver for as long as its
 context lives.
+
+For messages that must arrive, add `lapis.AppQueue(ttl)` (0 = 24h, at most 7 days): `SendApp` then returns
+`State == "queued"` when the peer is offline or not listening, `AppPending(ctx, peer)` lists what is waiting and
+`CancelApp(ctx, id)` removes one. Each queued message ends with an `app.delivered` or `app.expired` event, and
+`queue-full` means the `app.queue` limit is reached. See
+[Queued messages](architecture.md#queued-messages).
 
 **Lower level** (`n.Node()` or `pkg/node` directly):
 
@@ -145,7 +151,8 @@ children; with `topics` and no `types`, types default to `app.*`. The subscripti
 receiver: the sender's `v1.app.send` succeeds only while at least one live subscription (any unfiltered
 `events` stream, `daemon --json` or a remote admin's subscription included, but not one whose buffer is full)
 matches. It ends when the socket or pipe closes (including when your process dies) or on the first failed write,
-and for the HTTP API when the request ends. Send with `{"method":"v1.app.send","params":{"peer":"…","topic":"…","data":{…},"connectTimeoutSeconds":0}}`.
+and for the HTTP API when the request ends. Send with `{"method":"v1.app.send","params":{"peer":"…","topic":"…","data":{…},"connectTimeoutSeconds":0}}`. Add `"queue":true` to have it
+stored and sent later when the peer cannot take it now, and watch `app.delivered` / `app.expired`.
 
 The method list, params and results are in `lapis-p2p schema rpc`; events in
 `lapis-p2p schema events`. See the [CLI reference](cli-reference.md#control-api-json-rpc) for error codes.

@@ -68,6 +68,8 @@ type (
 	AppSendResult  = node.AppSendResult
 	AppTopic       = config.AppTopicConfig
 	AppMessage     = events.AppMessageData
+
+	AppPendingMessage = node.AppPendingMessage
 	// RPCError is the error type returned for control-method failures; its
 	// Code is one of the control.Code* constants and Reason() (or ReasonOf)
 	// the machine-readable data.reason. Call and the typed methods that go through
@@ -508,11 +510,44 @@ func AppConnectTimeout(d time.Duration) AppSendOption {
 	}
 }
 
+// AppQueue keeps the message on disk when it cannot be delivered now and
+// sends it later, for at most ttl (0: 24h; rounded up to whole seconds; more
+// than 7 days is invalid). SendApp then returns State "queued" instead of
+// peer-not-connected, no-receiver, rate-limited or no-ack; app.delivered or
+// app.expired (see Events) reports the end.
+func AppQueue(ttl time.Duration) AppSendOption {
+	return func(p *node.AppSendParams) {
+		p.Queue = true
+		s := int(ttl / time.Second)
+		if ttl%time.Second > 0 {
+			s++
+		}
+		if ttl < 0 {
+			s = -1
+		}
+		p.TTLSeconds = s
+	}
+}
+
+// AppPending lists the queued app messages for peer ("" = every peer), oldest
+// first.
+func (l *Node) AppPending(ctx context.Context, peer string) ([]AppPendingMessage, error) {
+	var out []AppPendingMessage
+	return out, l.Call(ctx, "v1.app.pending", node.AppPendingParams{Peer: peer}, &out)
+}
+
+// CancelApp removes a queued app message. One that is being sent right now may
+// still arrive. An unknown, expired or delivered ID has reason "not-found".
+func (l *Node) CancelApp(ctx context.Context, id string) error {
+	return l.Call(ctx, "v1.app.cancel", node.AppCancelParams{ID: id}, nil)
+}
+
 // SendApp sends data (any JSON-encodable value, at most 64 KiB encoded) to a
-// connected peer on a topic and waits until the peer acknowledges that a
-// local subscription received it. Failures carry a reason (see ReasonOf):
-// peer-not-connected, peer-unsupported, no-receiver, no-ack,
-// topic-not-available, rate-limited, invalid or unknown-peer.
+// peer on a topic and waits until the peer acknowledges that a local
+// subscription received it (State "delivered"), or queues it (AppQueue).
+// Failures carry a reason (see ReasonOf): peer-not-connected,
+// peer-unsupported, no-receiver, no-ack, topic-not-available, rate-limited,
+// queue-full, invalid or unknown-peer.
 func (l *Node) SendApp(ctx context.Context, peer, topic string, data any, opts ...AppSendOption) (AppSendResult, error) {
 	b, err := json.Marshal(data)
 	if err != nil {

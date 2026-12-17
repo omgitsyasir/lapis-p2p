@@ -34,7 +34,8 @@ a lock file).
 | control socket | `$XDG_RUNTIME_DIR/lapis-p2p/<profile>.sock` | `\\.\pipe\lapis-p2p-<hash>-<profile>` |
 | with `--home H` | `H/<profile>/`, state in `state/`, socket `control.sock` | same layout |
 
-Files: `config.json`, `cert.pem`, `key.pem`, `api-token`, `daemon.lock`, and `state/http-address` while the
+Files: `config.json`, `cert.pem`, `key.pem`, `api-token`, `daemon.lock`, `state/app-queue/<DeviceID>.json`
+(queued app messages) and `state/http-address` while the
 HTTP API runs. `lapis-p2p config path` prints the config location.
 
 ## Commands
@@ -130,21 +131,23 @@ identical content, or that refuse, are reported per source and never used.
 
 | Command | Purpose |
 |---|---|
-| `app send <peer> <topic> <json> [--timeout 30s]` | Send a JSON value to a connected peer and wait for its acknowledgement; `--timeout 0` does not wait for a connection |
+| `app send <peer> <topic> <json> [--timeout 30s] [--queue] [--ttl 24h]` | Send a JSON value to a peer and wait for its acknowledgement; `--timeout 0` does not wait for a connection. `--queue` stores it when it cannot be delivered now, for at most `--ttl` (1s to 168h) |
+| `app pending [peer]` | List queued messages, oldest first (`--json`: the `v1.app.pending` array) |
+| `app cancel <id>` | Remove a queued message |
 | `app topics [list]` | List the topics this device accepts app messages on |
 | `app topics set <topic> [--allow ID …] [--role R,…] [--all-trusted]` | Accept a topic from the listed peers and roles (replaces the topic's entry) |
 | `app topics remove <topic>` | Stop accepting a topic |
 | `events [-t types] [--topic topics]` | `--topic a,p.*` limits `app.*` events to those topics (other events are unaffected) |
 
-`app send` prints `Delivered <id>.` (`--json`: `{"id", "state":"delivered"}`). Delivered means a live subscription on
+`app send` prints `Delivered <id>.` or, with `--queue`, `Queued <id>.` (`--json`: `{"id", "state"}`). Delivered means a live subscription on
 the peer received it, so a peer that allows the topic but is not listening answers `no-receiver`; see
 [App messages](architecture.md#app-messages). `app topics set` needs `--allow`, `--role` or `--all-trusted`
-(usage error otherwise), and `app send` needs a running daemon.
+(usage error otherwise), and `app send`, `app pending` and `app cancel` need a running daemon.
 
 ### Which commands need the daemon
 
 - **Daemon only:** `connect`, `disconnect`, `exit`, `peer call`, `pair`, `accept`, every transfer command, `app send`,
-  `events`, `status`.
+  `app pending`, `app cancel`, `events`, `status`.
 - **Either:** `config set/unset`, `peers add/remove`, `peer role/set`, `expose/unexpose`, `app topics` (list, set, remove) edit `config.json`
   directly when the daemon is stopped, and go through the daemon when it is running so the change applies (and
   is announced) at once.
@@ -267,16 +270,20 @@ authoritative list with schemas.
 | services | `v1.services.list`, `v1.services.expose`, `v1.services.unexpose`, `v1.services.connect`, `v1.services.disconnect`, `v1.bridges.list` |
 | exit | `v1.exit.use`, `v1.exit.status` |
 | transfers | `v1.transfer.send`, `v1.transfer.pull`, `v1.transfer.sources`, `v1.transfer.list`, `v1.transfer.approve`, `v1.transfer.reject`, `v1.transfer.cancel` |
-| app messages | `v1.app.send`, `v1.app.topics.set`, `v1.app.topics.remove`, `v1.app.topics.list` |
+| app messages | `v1.app.send`, `v1.app.pending`, `v1.app.cancel`, `v1.app.topics.set`, `v1.app.topics.remove`, `v1.app.topics.list` |
 
 Multi-source parameters: `v1.transfer.pull {peer, share, directory?, sources?: ["<peer>" | "<peer>=<share>[/<path>]"],
 autoSources?}` and `v1.transfer.sources {id, sources?, autoSources?}` (at most 16 sources; `-32002` when the
 transfer is not incoming or already finished). `transfer.Status` reports `sources: [{peer, share, auto?, state
 (active/unavailable/mismatch/refused/failed), bytes, error?}]` and `autoSources`.
 
-App message parameters: `v1.app.send {peer, topic, data, connectTimeoutSeconds?}` → `{id, state: "delivered"}`
+App message parameters: `v1.app.send {peer, topic, data, connectTimeoutSeconds?, queue?, ttlSeconds?}` →
+`{id, state: "delivered" | "queued"}`
 (`data` is any JSON value, `null` included, required, at most 65536 bytes compact; `connectTimeoutSeconds` is 0 to
-3600, default 30, and 0 neither waits nor wakes the dialer). `v1.app.topics.set {topic, allow?, allowAllTrusted?,
+3600, default 30, and 0 neither waits nor, without `queue`, wakes the dialer; `ttlSeconds` is 1 to 604800, 0 or
+absent means 86400; see [Queued messages](architecture.md#queued-messages)). `v1.app.pending {peer?}` →
+`[{id, peer, topic, bytes, createdAt, expiresAt}]`, oldest first. `v1.app.cancel {id}` → `{ok}` (`not-found` for
+an unknown, expired or delivered id). `v1.app.topics.set {topic, allow?, allowAllTrusted?,
 roles?}` replaces the topic's entry and needs at least one of the three (use `v1.app.topics.remove {topic}` to
 revoke; `-32602` `not-found` for an unknown topic) and returns the stored entry; `v1.app.topics.list` returns
 the entries. Edits go through the serialized config editor, so concurrent callers never lose each other's
@@ -332,6 +339,7 @@ to the code. Parse, invalid-request and method-not-found errors happen before a 
 | `no-receiver` | -32003 | The peer allows the topic but no subscription on it is listening right now. |
 | `topic-not-available` | -32005 | The peer refused the topic: unknown to it or not allowed for this device (the two cases are indistinguishable by design). |
 | `rate-limited` | -32002 | The peer's per-peer app message rate limit (`app.rateLimitPerPeer`) was exceeded. |
+| `queue-full` | -32002 | This device's queue for that peer reached `app.queue`. |
 | `internal` | -32603 | Unexpected failure (I/O or an unclassified error). |
 
 `address-in-use` is what `v1.services.connect` returns when the requested loopback port is taken, so a client can
@@ -361,7 +369,7 @@ Envelope `{seq, time, type, data}`; `seq` grows by one per event, and a slow sub
 | services | `services.manifest`, `service.denied`, `forward.failed`, `bridge.dropped` |
 | transfers | `transfer.offered`, `transfer.accepted`, `transfer.progress`, `transfer.source`, `transfer.completed`, `transfer.failed` |
 | host modules | `host.denied`, `admin.request`, `circuit.opened`, `circuit.closed` |
-| app messages | `app.message`, `app.denied` |
+| app messages | `app.message`, `app.denied`, `app.delivered`, `app.expired` |
 
 `daemon.started` carries `listenAddresses` (the bound listeners) and, when any listener could not bind as
 configured, `listenErrors` (same shape as in `v1.status`: `{address, reason, message, fallback?}`).
@@ -374,6 +382,8 @@ list of wire features the peer announced (absent for v0.1.0 peers). Additive; th
 
 `app.message {id, deviceId, topic, data, receivedAt}` is a message accepted from a peer (`deviceId` comes from the
 authenticated connection; `data` is the sender's JSON, compact and uninterpreted; `receivedAt` is RFC 3339 UTC);
-`app.denied {deviceId, topic}` is a message refused because the topic is unknown or not allowed for that peer. Both
-carry a topic, so `topics` filters on them. `v1.events.subscribe` / `lapis-p2p events --topic` constrain only these
-two types.
+`app.denied {deviceId, topic}` is a message refused because the topic is unknown or not allowed for that peer.
+`app.delivered {id, deviceId, topic}` reports that a message this device sent was acknowledged.
+`app.expired {id, deviceId, topic, reason}` reports a queued message dropped undelivered (`reason`: `expired`,
+`cancelled` or `topic not available`). All four carry a topic, so `topics` filters on them.
+`v1.events.subscribe` / `lapis-p2p events --topic` constrain only these types.

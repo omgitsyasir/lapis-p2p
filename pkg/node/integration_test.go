@@ -56,6 +56,7 @@ type daemonOpts struct {
 	// the receiver answer nothing.
 	appAckTimeout time.Duration
 	appMute       bool
+	appRetry      time.Duration // app queue retry interval
 }
 
 // initProfile initializes a profile without starting it, so a test can
@@ -109,6 +110,7 @@ func startDaemonWith(t *testing.T, name string, o daemonOpts) *daemon {
 	n.testListenHook = o.listenHook
 	n.testAppAckTimeout = o.appAckTimeout
 	n.testAppMute = o.appMute
+	n.testAppRetry = o.appRetry
 	d := &daemon{n: n, sub: n.Events().Subscribe(1024)}
 	started := n.Events().Subscribe(4, string(events.DaemonStarted))
 	defer started.Close()

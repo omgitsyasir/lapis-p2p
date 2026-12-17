@@ -690,7 +690,7 @@ func TestAppSubscriptionCleanup(t *testing.T) {
 // the generated schemas, with descriptions.
 func TestAppRPCSchema(t *testing.T) {
 	methods := RPCSchema()["x-methods"].(map[string]any)
-	for _, name := range []string{"v1.app.send", "v1.app.topics.set", "v1.app.topics.remove", "v1.app.topics.list"} {
+	for _, name := range []string{"v1.app.send", "v1.app.pending", "v1.app.cancel", "v1.app.topics.set", "v1.app.topics.remove", "v1.app.topics.list"} {
 		m, ok := methods[name].(map[string]any)
 		if !ok {
 			t.Fatalf("schema lacks %s", name)
@@ -700,7 +700,7 @@ func TestAppRPCSchema(t *testing.T) {
 		}
 	}
 	b, _ := json.Marshal(methods["v1.app.send"])
-	for _, p := range []string{"peer", "topic", "data", "connectTimeoutSeconds"} {
+	for _, p := range []string{"peer", "topic", "data", "connectTimeoutSeconds", "queue", "ttlSeconds"} {
 		var props map[string]any
 		var doc struct {
 			Params struct {
@@ -716,19 +716,19 @@ func TestAppRPCSchema(t *testing.T) {
 		}
 	}
 	reasons, _ := json.Marshal(RPCSchema()["x-errorReasons"])
-	for _, r := range []string{"no-ack", "no-receiver", "topic-not-available", "rate-limited"} {
+	for _, r := range []string{"no-ack", "no-receiver", "topic-not-available", "rate-limited", "queue-full"} {
 		if !strings.Contains(string(reasons), `"`+r+`"`) {
 			t.Errorf("x-errorReasons lacks %s", r)
 		}
 	}
 	ev, _ := json.Marshal(events.JSONSchema())
-	for _, s := range []string{`"app.message"`, `"app.denied"`} {
+	for _, s := range []string{`"app.message"`, `"app.denied"`, `"app.delivered"`, `"app.expired"`} {
 		if !strings.Contains(string(ev), s) {
 			t.Errorf("events schema lacks %s", s)
 		}
 	}
 	cfg, _ := json.Marshal(config.JSONSchema())
-	for _, s := range []string{`"topics"`, `"rateLimitPerPeer"`, `"allowAllTrusted"`} {
+	for _, s := range []string{`"topics"`, `"rateLimitPerPeer"`, `"maxMessagesPerPeer"`, `"maxBytesPerPeer"`, `"allowAllTrusted"`} {
 		if !strings.Contains(string(cfg), s) {
 			t.Errorf("config schema lacks %s", s)
 		}

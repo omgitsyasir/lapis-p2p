@@ -45,6 +45,8 @@ var (
 	ErrRateLimited       = errors.New("the peer's app message rate limit was exceeded")
 	ErrInvalid           = errors.New("invalid app message")
 	ErrNotRunning        = errors.New("app messages are not running")
+	ErrNotFound          = errors.New("not found")
+	ErrQueueFull         = errors.New("the app message queue for this peer is full")
 )
 
 // Peers is the part of the peer manager appmsg needs.
@@ -52,6 +54,8 @@ type Peers interface {
 	Conn(id identity.DeviceID) *transport.Conn
 	WaitConn(ctx context.Context, id identity.DeviceID) (*transport.Conn, error)
 	HandleControl(typ string, h peers.ControlHandler)
+	// Wake resets the peer's dial backoff.
+	Wake(id identity.DeviceID)
 }
 
 // Options configures a Manager.
@@ -69,6 +73,18 @@ type Options struct {
 	// AckTimeout is how long Send waits for the receiver's answer
 	// (default DefaultAckTimeout).
 	AckTimeout time.Duration
+	// StateDir holds the persistent queue, one file per destination peer.
+	// Empty disables queueing.
+	StateDir string
+	// Config returns the current per-peer queue limits; nil or zero values
+	// mean the defaults.
+	Config func() QueueLimits
+	// RetryInterval (default DefaultRetryInterval), SweepInterval (default
+	// DefaultSweepInterval) and SendPace (default DefaultSendPace) time the
+	// queue; only tests change them.
+	RetryInterval time.Duration
+	SweepInterval time.Duration
+	SendPace      time.Duration
 	// Mute makes the receiver answer nothing (tests only).
 	Mute bool
 	// Now is the clock (tests only).
@@ -81,8 +97,14 @@ type Manager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu      sync.Mutex
-	pending map[string]*pendingAck
+	mu       sync.Mutex
+	pending  map[string]*pendingAck
+	flushing map[identity.DeviceID]bool // peers with a flusher; true: run one more pass
+	stopped  bool
+	wg       sync.WaitGroup
+
+	qmu   sync.Mutex // the queue and its files; see queue.go
+	queue map[identity.DeviceID][]queued
 
 	rxMu  sync.Mutex // check + publish + record of a received message is atomic
 	seen  map[identity.DeviceID]*seenSet
@@ -105,24 +127,61 @@ func New(opts Options) *Manager {
 	if opts.RateLimit == nil {
 		opts.RateLimit = func() int { return 50 }
 	}
+	if opts.RetryInterval <= 0 {
+		opts.RetryInterval = DefaultRetryInterval
+	}
+	if opts.SweepInterval <= 0 {
+		opts.SweepInterval = DefaultSweepInterval
+	}
+	if opts.SendPace <= 0 {
+		opts.SendPace = DefaultSendPace
+	}
 	m := &Manager{
-		opts:    opts,
-		pending: map[string]*pendingAck{},
-		seen:    map[identity.DeviceID]*seenSet{},
-		limit:   newLimiter(opts.Now),
+		opts:     opts,
+		pending:  map[string]*pendingAck{},
+		flushing: map[identity.DeviceID]bool{},
+		queue:    map[identity.DeviceID][]queued{},
+		seen:     map[identity.DeviceID]*seenSet{},
+		limit:    newLimiter(opts.Now),
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
+	m.load()
 	opts.Peers.HandleControl(msgMessage, m.handleMessage)
 	opts.Peers.HandleControl(msgAck, m.handleAck)
 	opts.Peers.HandleControl(msgNack, m.handleNack)
 	return m
 }
 
-// Run blocks until ctx is done, then releases waiting senders.
+// Run expires and retries queued messages until ctx is done. It then releases
+// waiting senders and returns once every flusher has ended.
 func (m *Manager) Run(ctx context.Context) error {
-	<-ctx.Done()
+	sweep := time.NewTicker(m.opts.SweepInterval)
+	defer sweep.Stop()
+	retry := time.NewTicker(m.opts.RetryInterval)
+	defer retry.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			m.stop()
+			return nil
+		case <-sweep.C:
+			m.sweep()
+		case <-retry.C:
+			m.retryAll()
+		}
+	}
+}
+
+// stop refuses new flushers, cancels, and waits, in this order.
+func (m *Manager) stop() {
+	m.mu.Lock()
+	m.stopped = true
+	m.mu.Unlock()
 	m.cancel()
-	return nil
+	m.wg.Wait()
+	// Writers check m.ctx under qmu: once qmu was free here, none writes again.
+	m.qmu.Lock()
+	defer m.qmu.Unlock()
 }
 
 // PendingAcks returns the number of sends waiting for an answer (tests).

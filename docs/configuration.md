@@ -30,7 +30,7 @@ prints the full JSON Schema with descriptions.
 | `peers` | live | roles, overrides, introducers |
 | `services` / `forwards` / `bridges` | live | |
 | `shares` / `transfer` | live | |
-| `app` | live | topics and the rate limit are read per message; nothing to restart |
+| `app` | live | topics, rate limit and queue limits are read per message; nothing to restart |
 | `discoveryServer` / `relayServer` / `exitNode` | live | limits such as `maxBytesPerSec` and `maxCircuitsPerPeer` included |
 | `extensions` | live | opaque to lapis-p2p |
 
@@ -145,6 +145,8 @@ Names are DNS labels, ranges span at most 256 ports, and `mode: "datagram"` requ
 |---|---|---|
 | `app.topics[]` | `[]` | `{topic, allow: [DeviceID], allowAllTrusted, roles}`: the topics this device accepts app messages on, and from whom |
 | `app.rateLimitPerPeer` | `50` | messages per second accepted from one peer (1-10000); excess messages are answered `rate-limited` |
+| `app.queue.maxMessagesPerPeer` | `256` | queued outgoing messages per destination peer (1-10000); beyond it: `queue-full` |
+| `app.queue.maxBytesPerPeer` | `4194304` | queued outgoing bytes (data and topic) per destination peer (65536-268435456) |
 
 A topic is `^[a-z0-9][a-z0-9.-]{0,63}$`. A peer may send on it if it is in `allow`, if `allowAllTrusted` is true, or
 if its **current** role is in `roles` (`restricted`, `full`, `admin`; a role change or a peer paired later is
@@ -154,7 +156,8 @@ that is not listed is refused exactly like one that does not allow the sender. E
 set|remove` or `v1.app.topics.set|remove`; a hand-edited entry that allows nobody is valid and admits no one.
 
 ```json
-"app": { "topics": [ { "topic": "com.example.app", "roles": ["full", "admin"], "allow": ["<laptop DeviceID>"] } ], "rateLimitPerPeer": 50 }
+"app": { "topics": [ { "topic": "com.example.app", "roles": ["full", "admin"], "allow": ["<laptop DeviceID>"] } ], "rateLimitPerPeer": 50,
+         "queue": { "maxMessagesPerPeer": 256, "maxBytesPerPeer": 4194304 } }
 ```
 
 ### Extensions

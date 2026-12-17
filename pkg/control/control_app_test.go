@@ -170,6 +170,7 @@ func TestAppReasonCodes(t *testing.T) {
 		ReasonNoReceiver:        CodeUnavailable,
 		ReasonTopicNotAvailable: CodeForbidden,
 		ReasonRateLimited:       CodeConflict,
+		ReasonQueueFull:         CodeConflict,
 	} {
 		if got, ok := ReasonCode(reason); !ok || got != want {
 			t.Errorf("ReasonCode(%s) = %d, %v; want %d", reason, got, ok, want)

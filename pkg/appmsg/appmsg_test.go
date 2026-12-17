@@ -180,7 +180,7 @@ func TestUnescapeHTML(t *testing.T) {
 
 // fakePeers has no connections: it records WaitConn calls.
 type fakePeers struct {
-	waits int
+	waits, wakes int
 }
 
 func (f *fakePeers) Conn(identity.DeviceID) *transport.Conn { return nil }
@@ -190,6 +190,7 @@ func (f *fakePeers) WaitConn(ctx context.Context, id identity.DeviceID) (*transp
 	return nil, ctx.Err()
 }
 func (f *fakePeers) HandleControl(string, peers.ControlHandler) {}
+func (f *fakePeers) Wake(identity.DeviceID)                     { f.wakes++ }
 
 func TestSendConnectWait(t *testing.T) {
 	fp := &fakePeers{}

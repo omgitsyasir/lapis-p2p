@@ -378,10 +378,9 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   handlers in-process (`Node.Call`), so there is one implementation of every operation. No new dependencies.
 
 ### 8.10 App messages (v0.2.0, A2; `pkg/appmsg`, core)
-A2 ships in two commits. **A2a (implemented)**: direct send with ack/nack, the receiver, topics, topic-filtered
-subscriptions, rate limit, dedupe. **A2b (not built)**: the persistent queue (`queue`/`ttlSeconds` send params,
-`app.queue` config, `queue-full`, `<state>/app-queue`, retry loop, `v1.app.pending/cancel`, `app.delivered` and
-`app.expired`). A2b must not change any A2a wire format or reason; A2a must not add any of those names.
+A2 shipped in two commits, both implemented. **A2a**: direct send with ack/nack, the receiver, topics,
+topic-filtered subscriptions, rate limit, dedupe. **A2b**: the persistent queue (below); it changed no A2a wire
+format or reason.
 - **Wire (feature `app.messages`, first entry of `wireFeatures`):** control messages `app.message {id, topic, data}`,
   `app.ack {id}`, `app.nack {id, reason}`. `id` = `crypto/rand.Text()` from the sender, accepted as
   `^[A-Za-z0-9_-]{1,64}$`; `data` = the compact JSON of any value (`null` ok, absent not), at most **65536 bytes
@@ -422,10 +421,30 @@ subscriptions, rate limit, dedupe. **A2b (not built)**: the persistent queue (`q
   feature, the **same id** is sent again there (`Manager.transmit`; at most `maxResends` = 4 resends, all inside
   the one `AckTimeout` deadline, which a resend does not restart); the receiver's per-peer dedupe makes that
   safe. Without another live connection the loss is `no-ack` ("connection lost"). Sentinels (`ErrNoAck`, `ErrNoReceiver`, `ErrTopicNotAvailable`, `ErrRateLimited`, `ErrInvalid`,
-  `ErrNotRunning`) are mapped in `pkg/node/errors.go`; `ErrNotFound` (pending id) is A2b. `app.delivered` is A2b.
+  `ErrNotRunning`, `ErrNotFound` for a pending id, `ErrQueueFull`) are mapped in `pkg/node/errors.go`. Every
+  delivered message, direct or queued, publishes `app.delivered`.
+- **Queue** (`pkg/appmsg/queue.go`; sender side only, nothing new on the wire). `<state>/app-queue/<DeviceID>.json`
+  (`{v:1, peer, messages[]}`, 0600 in a 0700 dir, `WriteFileAtomic` after **every** change, removed when empty).
+  An unreadable file, unknown `v`, another peer's name inside or any invalid message sets the whole file aside as
+  `.corrupt` (the next enqueue would overwrite it). Limits `app.queue` count unexpired messages, bytes = compact
+  data + topic, read live -> `queue-full`. TTL default 24 h, max 7 d.
+  - *When Send queues:* peer not connected (timeout 0: at once and `Peers.Wake`; positive: after `WaitConn`
+    gives up), `no receiver`, `rate limited`, `no-ack`, or the same topic already queued for that peer. A refused
+    topic and a connected peer without the feature stay errors. A send without `queue` never looks at the queue,
+    so it is not ordered against it.
+  - *Flush:* on `OnConnected`, after an enqueue and every 60 s for connected peers; at most one flusher per peer
+    (a kick during a pass runs one more), 25 ms between sends. Order is per (peer, topic): `no receiver` or
+    `invalid message` blocks that topic for the pass; `topic not available` drops the message; rate limit, no ack
+    or a lost connection end the pass.
+  - *Ending:* exactly one of `app.delivered` or `app.expired` (`expired`, `cancelled`, `topic not available`).
+    A message cancelled or expired while in flight may still arrive and gets no `app.delivered`. Expired messages
+    found at load are reported by the first 1 s sweep, not at load.
+  - *Locks:* `qmu` = queue and files; `mu` = flusher bookkeeping, never held during I/O, so `OnConnected` never
+    blocks. `Run` marks stopped, cancels and waits for flushers in one function.
 - **Tests/hooks:** `Node.testAppAckTimeout`, `testAppMute` (`daemonOpts.appAckTimeout`, `appMute`);
-  `Manager.PendingAcks()`. `pkg/lapis`: `SendApp`, `AppConnectTimeout(d)`, `SetAppTopic`, `RemoveAppTopic`,
+  `Manager.PendingAcks()`, `Node.testAppRetry` (`daemonOpts.appRetry`). `pkg/lapis`: `SendApp`,
+  `AppConnectTimeout(d)`, `AppQueue(ttl)`, `AppPending`, `CancelApp`, `SetAppTopic`, `RemoveAppTopic`,
   `AppTopics`, `AppMessages(ctx, topics...) (<-chan AppMessage, error)` (an in-process subscription is a receiver while ctx
   lives; an invalid filter returns an error with reason `invalid`, no channel).
 - Data is opaque: never interpreted and never logged (only id, topic, peer short ID and size at debug). No
-  encryption at rest concerns in A2a (nothing is stored); A2b's queue files will hold bodies in the state dir.
+  encryption at rest: queue files hold message bodies in the state dir, protected by file mode only.

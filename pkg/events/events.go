@@ -79,8 +79,10 @@ const (
 	CircuitOpened    Type = "circuit.opened"
 	CircuitClosed    Type = "circuit.closed"
 
-	AppMessage Type = "app.message"
-	AppDenied  Type = "app.denied"
+	AppMessage   Type = "app.message"
+	AppDenied    Type = "app.denied"
+	AppDelivered Type = "app.delivered"
+	AppExpired   Type = "app.expired"
 )
 
 // DaemonStartedData is the payload of DaemonStarted.
@@ -196,6 +198,8 @@ var descriptors = []Descriptor{
 	{MeshIPv4Changed, "This device moved to another mesh IPv4 address because a peer with a smaller DeviceID claimed the same one.", MeshIPv4ChangedData{}},
 	{AppMessage, "A peer sent this device an app message on a topic it allows (data is the sender's JSON, never interpreted).", AppMessageData{}},
 	{AppDenied, "A peer sent an app message on a topic that is unknown or not allowed for it.", AppDeniedData{}},
+	{AppDelivered, "A peer acknowledged an app message this device sent, directly or from the queue.", AppDeliveredData{}},
+	{AppExpired, "A queued app message was dropped without being delivered.", AppExpiredData{}},
 }
 
 // NATChangedData is the payload of NATChanged.
@@ -435,3 +439,24 @@ type AppDeniedData struct {
 
 // EventTopic implements TopicEvent.
 func (d AppDeniedData) EventTopic() string { return d.Topic }
+
+// AppDeliveredData is the payload of AppDelivered.
+type AppDeliveredData struct {
+	ID       string `json:"id" desc:"Message ID returned by v1.app.send."`
+	DeviceID string `json:"deviceId" desc:"The destination peer."`
+	Topic    string `json:"topic"`
+}
+
+// EventTopic implements TopicEvent.
+func (d AppDeliveredData) EventTopic() string { return d.Topic }
+
+// AppExpiredData is the payload of AppExpired.
+type AppExpiredData struct {
+	ID       string `json:"id" desc:"Message ID returned by v1.app.send."`
+	DeviceID string `json:"deviceId" desc:"The destination peer."`
+	Topic    string `json:"topic"`
+	Reason   string `json:"reason" desc:"expired, cancelled or 'topic not available'; more values may be added."`
+}
+
+// EventTopic implements TopicEvent.
+func (d AppExpiredData) EventTopic() string { return d.Topic }

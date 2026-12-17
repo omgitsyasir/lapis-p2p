@@ -61,6 +61,7 @@ const (
 	ReasonNoReceiver        = "no-receiver"
 	ReasonTopicNotAvailable = "topic-not-available"
 	ReasonRateLimited       = "rate-limited"
+	ReasonQueueFull         = "queue-full"
 )
 
 // ReasonInfo describes one catalogue entry.
@@ -99,6 +100,7 @@ var reasonCatalogue = []ReasonInfo{
 	{Reason: ReasonNoReceiver, Code: CodeUnavailable, Description: "The peer allows the topic but no subscription on it is listening right now."},
 	{Reason: ReasonTopicNotAvailable, Code: CodeForbidden, Description: "The peer refused the topic (unknown to it or not allowed for this device; the two cases are indistinguishable by design)."},
 	{Reason: ReasonRateLimited, Code: CodeConflict, Description: "The peer's per-peer app message rate limit was exceeded."},
+	{Reason: ReasonQueueFull, Code: CodeConflict, Description: "The per-peer app message queue limit (app.queue) is reached."},
 	{Reason: ReasonNotCompiled, Code: CodeNotCompiled, Description: "The feature is not compiled into this build tier."},
 	{Reason: ReasonInternal, Code: CodeInternalError, Description: "Unexpected failure (I/O or an unclassified error)."},
 }

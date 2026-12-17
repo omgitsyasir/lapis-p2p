@@ -12,8 +12,8 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
 - **State as of 2026-12-11:** every milestone below is implemented and tested on Linux + Windows CI.
   v0.2.0 work is in progress on `dev`; items A1 (peer feature negotiation, §8.6), A7 (typed error reasons, §9) and A8 (listeners that
   never stop the daemon, §8.6), A9 (live `nat.stunServers` + the live/restart table, §8.7, §9) and A10 (`config set
-  --value-stdin`/`--value-file`, §9) are implemented, and A2a (app messages without the queue, §8.10); A2b (the
-  persistent queue) is next.
+  --value-stdin`/`--value-file`, §9) are implemented, and A2 (app messages, A2a, and their persistent queue, A2b;
+  §8.10).
   1. Foundation: identity, config/profiles, events, JSON-RPC control socket + HTTP API, capabilities, CLI.
   2. Transport (QUIC + TLS/TCP/yamux) and LAN discovery, peer manager.
   3. WAN: STUN / NAT-PMP / UPnP, hole punching, global discovery client, relay fallback.
