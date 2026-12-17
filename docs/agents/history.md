@@ -10,12 +10,11 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   is the complete source of truth. A new session needs no earlier conversation: read it end to end, run the §10
   checklist to confirm a green tree, then pick up the next milestone in §14.
 - **State as of 2026-12-11:** every milestone below is implemented and tested on Linux + Windows CI.
-  v0.2.0 work is in progress on `dev`; items A1 (peer feature negotiation, §8.6), A7 (typed error reasons, §9) and A8 (listeners that
-  never stop the daemon, §8.6), A9 (live `nat.stunServers` + the live/restart table, §8.7, §9) and A10 (`config set
-  --value-stdin`/`--value-file`, §9) are implemented, and A2 (app messages, A2a, and their persistent queue, A2b;
-  §8.10), A3 (peer lifecycle events, §8.12) and
-  A5 (transfer tags, receiver routes, `transfer.get`, list filters and retention, §8.13).
-  B7 (from R1b, release gate): incoming transfers never go through a link below the destination directory.
+  **v0.2.0** adds: peer feature negotiation (§8.6), typed error reasons (§9), listeners that never stop the daemon
+  (§8.6), live `nat.stunServers` (§8.7, §9), `config set --value-stdin`/`--value-file` (§9), app messages with a
+  persistent queue (§8.10), peer lifecycle events (§8.12), transfer tags, receiver routes and retention (§8.13),
+  config versions with compare-and-swap, presence `lastSeenAt`, queue drop on peer removal, `pair.start` `maxBytes`
+  and `peers.remove` `ifRole`, and transfers that never write through a link below the destination.
   1. Foundation: identity, config/profiles, events, JSON-RPC control socket + HTTP API, capabilities, CLI.
   2. Transport (QUIC + TLS/TCP/yamux) and LAN discovery, peer manager.
   3. WAN: STUN / NAT-PMP / UPnP, hole punching, global discovery client, relay fallback.
@@ -35,7 +34,7 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
   **v0.1.0 is released** (tag on `release`, 654897a). Since 2026-12-16 the repo has its own orchestrator in the
   Lapis program: it commits through the §10 workflow and pushes to `dev`; tags only on the maintainer's word.
   `-race` runs happen in CI only (the Windows dev box has no C compiler).
-- **Next milestone:** v0.2.0 (§14); its plan is `lapis-program/contracts/p2p-v0.2.0.md` in the Lapis program folder.
+- **Next milestone:** v0.3.0 (§14); the plan is `lapis-program/contracts/p2p-v0.2.0.md` (R1b) in the Lapis program folder.
 - **User docs** live in `README.md` (landing page) and `docs/` (architecture, CLI reference, configuration,
   embedding, deployment). Update them in the same change as any user-visible contract.
 - **Where things are:** layout in §5, settled designs in §8, every public contract (RPC, events, CLI, config) in
@@ -80,7 +79,7 @@ Moved from CLAUDE.md on 2026-12-17; CLAUDE.md links here. Settled: change only w
 
 ---
 
-## 14. Next milestone: v0.2.0 / v0.3.0 (planned 2026-12-16, under review)
+## 14. Next milestone: v0.3.0 (planned 2026-12-16; v0.2.0 is done)
 
 The plan is `contracts/p2p-v0.2.0.md` in the Lapis program folder; its backlog is the program's
 `handover/p2p-*.md` files. R1a = v0.2.0: peer features in `hello`, app messages, peer lifecycle events, presence
